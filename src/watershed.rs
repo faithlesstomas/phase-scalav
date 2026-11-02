@@ -1,13 +1,19 @@
 //! Morphological watershed domain partition and multi-stream dispersion
 //! for Lagrangian phase-space sheet cosmology (Morphological VQZA).
 //!
-//! Replaces the arbitrary cubic grid L_D with physically motivated
-//! topological basins (expanding void basins and collapsing halos)
+//! Replaces the arbitrary cubic grid L_D with physically motivated,
+//! volume-conserving topological basins (expanding void basins and collapsing halos)
+//! via steepest gradient flow + sign-preserving saddle-ridge persistence merging,
 //! and evaluates the Buchert (2001) velocity dispersion tensor.
 
 use crate::kuhn::{eval_tetrahedron, KUHN_TETS};
 use crate::sheet::PhaseSpaceSheet;
 use rayon::prelude::*;
+use std::collections::HashMap;
+
+/// Effective reference dimensionless Hubble constant h_eff = H_0^eff / 100
+/// used in Roukema (2018) to report comoving scales in Mpc / h_eff.
+pub const H_EFF_REF: f64 = 0.6774;
 
 /// Cell-level kinematic quantities computed from 6 Kuhn tetrahedra per cell.
 #[derive(Clone, Copy, Debug)]
@@ -48,7 +54,10 @@ pub fn compute_cell_quantities(sheet: &PhaseSpaceSheet, unit_scale: f64) -> Vec<
                 ],
                 [
                     [sheet.idx(ci_next, cj, ck), sheet.idx(ci_next, cj, ck_next)],
-                    [sheet.idx(ci_next, cj_next, ck), sheet.idx(ci_next, cj_next, ck_next)],
+                    [
+                        sheet.idx(ci_next, cj_next, ck),
+                        sheet.idx(ci_next, cj_next, ck_next),
+                    ],
                 ],
             ];
 
@@ -186,13 +195,15 @@ impl MorphologicalBiscale {
         let mean_ii_v = ii_v / vol_v;
         let mean_iii_v = iii_v / vol_v;
         let q_v = 2.0 * mean_ii_v - (2.0 / 3.0) * mean_i_v * mean_i_v;
-        let sigma2_v = (v2_v / vol_v) - ((vx_v / vol_v).powi(2) + (vy_v / vol_v).powi(2) + (vz_v / vol_v).powi(2));
+        let sigma2_v = (v2_v / vol_v)
+            - ((vx_v / vol_v).powi(2) + (vy_v / vol_v).powi(2) + (vz_v / vol_v).powi(2));
 
         let mean_i_h = i_h / vol_h;
         let mean_ii_h = ii_h / vol_h;
         let mean_iii_h = iii_h / vol_h;
         let q_h = 2.0 * mean_ii_h - (2.0 / 3.0) * mean_i_h * mean_i_h;
-        let sigma2_h = (v2_h / vol_h) - ((vx_h / vol_h).powi(2) + (vy_h / vol_h).powi(2) + (vz_h / vol_h).powi(2));
+        let sigma2_h = (v2_h / vol_h)
+            - ((vx_h / vol_h).powi(2) + (vy_h / vol_h).powi(2) + (vz_h / vol_h).powi(2));
 
         let stokes_i = (i_v + i_h) / tot_vol;
         let stokes_ii = (ii_v + ii_h) / tot_vol;
@@ -218,188 +229,329 @@ impl MorphologicalBiscale {
     }
 }
 
-/// A topological basin defined by steepest gradient flow on the expansion field.
+/// A topological basin defined by steepest gradient flow + saddle-ridge persistence merging.
 #[derive(Debug, Clone)]
 pub struct WatershedBasin {
     pub id: usize,
     pub is_void: bool,
     pub cell_count: usize,
-    pub volume: f64,
+    pub volume: f64,       // comoving volume in Mpc^3 (from GRAFIC dx)
+    pub w_lagrangian: f64, // exact Lagrangian volume fraction V_A / V_box (sums to 1.0)
     pub i_av: f64,
     pub ii_av: f64,
     pub iii_av: f64,
     pub q_backreaction: f64,
-    pub sigma_v: f64, // velocity dispersion (km/s)
-    pub r_eff: f64,   // effective physical radius: (3 V / 4 pi)^(1/3)
+    pub sigma_v: f64,    // 3D internal velocity dispersion (km/s) at t_init
+    pub r_eff: f64,      // effective comoving spherical radius in Mpc
+    pub r_eff_mpch: f64, // effective spherical radius in Mpc / h_eff (h_eff = 0.6774)
+    pub l_eff_mpch: f64, // effective cubic scale V_A^(1/3) in Mpc / h_eff
 }
 
-/// Performs 3D gradient flow watershed segmentation on cell-centered invariant I.
+/// Complete output of volume-conserving 3D watershed segmentation, including cell labels.
+#[derive(Debug, Clone)]
+pub struct WatershedPartition {
+    pub basins: Vec<WatershedBasin>,
+    pub cell_basin_id: Vec<usize>,
+    pub total_volume: f64,
+    pub stokes_i_sum: f64,
+    pub stokes_ii_sum: f64,
+}
+
+#[inline]
+fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while parent[x] != x {
+        let p = parent[x];
+        parent[x] = parent[p];
+        x = p;
+    }
+    x
+}
+
+/// Performs volume-conserving 3D gradient-flow watershed segmentation on cell-centered I
+/// with sign-preserving topological saddle-ridge persistence merging for basins smaller
+/// than `min_basin_cells`.
+pub fn compute_watershed_partition_full(
+    sheet: &PhaseSpaceSheet,
+    cells: &[CellQuantities],
+    min_basin_cells: usize,
+) -> WatershedPartition {
+    let n = sheet.n_grid;
+    let n_total = n * n * n;
+
+    // Step 1: Steepest gradient flow in periodic 26-neighborhood (strictly sign-preserving)
+    let next_cell: Vec<usize> = (0..n_total)
+        .into_par_iter()
+        .map(|idx| {
+            let ci = idx / (n * n);
+            let cj = (idx / n) % n;
+            let ck = idx % n;
+
+            let val = cells[idx].i;
+            let is_void = val > 0.0;
+
+            let mut best_target = idx;
+            let mut best_diff = 0.0_f64;
+
+            for di in [-1isize, 0, 1] {
+                let ni = ((ci as isize + di).rem_euclid(n as isize)) as usize;
+                for dj in [-1isize, 0, 1] {
+                    let nj = ((cj as isize + dj).rem_euclid(n as isize)) as usize;
+                    for dk in [-1isize, 0, 1] {
+                        if di == 0 && dj == 0 && dk == 0 {
+                            continue;
+                        }
+                        let nk = ((ck as isize + dk).rem_euclid(n as isize)) as usize;
+                        let n_idx = (ni * n + nj) * n + nk;
+                        let n_val = cells[n_idx].i;
+
+                        // Sign purity is automatic: if val > 0 and n_val > val then n_val > 0;
+                        // if val <= 0 and n_val < val then n_val < 0.
+                        if is_void {
+                            let diff = n_val - val;
+                            if diff > best_diff {
+                                best_diff = diff;
+                                best_target = n_idx;
+                            }
+                        } else {
+                            let diff = val - n_val;
+                            if diff > best_diff {
+                                best_diff = diff;
+                                best_target = n_idx;
+                            }
+                        }
+                    }
+                }
+            }
+            best_target
+        })
+        .collect();
+
+    // Step 2: Trace trajectories to fixed-point attractors
+    let mut raw_root = vec![usize::MAX; n_total];
+    let mut attractors = Vec::new();
+    let mut path = Vec::with_capacity(64);
+
+    for idx in 0..n_total {
+        if raw_root[idx] != usize::MAX {
+            continue;
+        }
+        path.clear();
+        let mut curr = idx;
+        while raw_root[curr] == usize::MAX {
+            path.push(curr);
+            let nxt = next_cell[curr];
+            if nxt == curr {
+                break;
+            }
+            curr = nxt;
+        }
+        let root_cell = if raw_root[curr] != usize::MAX {
+            raw_root[curr]
+        } else {
+            let new_id = attractors.len();
+            attractors.push(curr);
+            new_id
+        };
+        for &p in &path {
+            raw_root[p] = root_cell;
+        }
+    }
+
+    let n_raw = attractors.len();
+    let mut uf_parent: Vec<usize> = (0..n_raw).collect();
+
+    // Step 3: Sign-preserving saddle-ridge persistence merging for sub-threshold basins.
+    // Every cell remains assigned to a basin so sum_A w_A = 1 identically!
+    if min_basin_cells > 1 && n_raw > 1 {
+        let mut comp_members: Vec<Vec<usize>> = vec![Vec::new(); n_raw];
+        for (cell_idx, &b_id) in raw_root.iter().enumerate() {
+            comp_members[b_id].push(cell_idx);
+        }
+
+        // Iteratively merge sub-threshold components across their strongest same-sign saddle
+        for _pass in 0..8 {
+            let mut merged_any = false;
+            // Process smallest components first
+            let mut order: Vec<usize> = (0..n_raw)
+                .filter(|&b| uf_parent[b] == b && !comp_members[b].is_empty() && comp_members[b].len() < min_basin_cells)
+                .collect();
+            if order.is_empty() {
+                break;
+            }
+            order.sort_by_key(|&b| comp_members[b].len());
+
+            for b in order {
+                let root_b = uf_find(&mut uf_parent, b);
+                if root_b != b || comp_members[root_b].len() >= min_basin_cells {
+                    continue;
+                }
+                let is_void = cells[attractors[root_b]].i > 0.0;
+
+                // Search 26-neighbors of all cells in root_b for same-sign neighboring basins
+                let mut best_neighbor_root = usize::MAX;
+                let mut best_saddle_score = f64::NEG_INFINITY;
+
+                for &c_idx in &comp_members[root_b] {
+                    let ci = c_idx / (n * n);
+                    let cj = (c_idx / n) % n;
+                    let ck = c_idx % n;
+                    let c_val = cells[c_idx].i;
+
+                    for di in [-1isize, 0, 1] {
+                        let ni = ((ci as isize + di).rem_euclid(n as isize)) as usize;
+                        for dj in [-1isize, 0, 1] {
+                            let nj = ((cj as isize + dj).rem_euclid(n as isize)) as usize;
+                            for dk in [-1isize, 0, 1] {
+                                if di == 0 && dj == 0 && dk == 0 {
+                                    continue;
+                                }
+                                let nk = ((ck as isize + dk).rem_euclid(n as isize)) as usize;
+                                let n_idx = (ni * n + nj) * n + nk;
+                                let n_val = cells[n_idx].i;
+                                let n_is_void = n_val > 0.0;
+                                if n_is_void != is_void {
+                                    continue;
+                                }
+                                let n_root = uf_find(&mut uf_parent, raw_root[n_idx]);
+                                if n_root == root_b {
+                                    continue;
+                                }
+                                // Saddle score: highest minimum I across void ridge, or deepest maximum -I across halo valley
+                                let score = if is_void {
+                                    c_val.min(n_val)
+                                } else {
+                                    (-c_val).min(-n_val)
+                                };
+                                if score > best_saddle_score {
+                                    best_saddle_score = score;
+                                    best_neighbor_root = n_root;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if best_neighbor_root != usize::MAX {
+                    // Merge root_b into best_neighbor_root
+                    uf_parent[root_b] = best_neighbor_root;
+                    let moved = std::mem::take(&mut comp_members[root_b]);
+                    comp_members[best_neighbor_root].extend(moved);
+                    merged_any = true;
+                }
+            }
+
+            if !merged_any {
+                break;
+            }
+        }
+    }
+
+    // Compress final labels
+    let mut final_groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for cell_idx in 0..n_total {
+        let root = uf_find(&mut uf_parent, raw_root[cell_idx]);
+        final_groups.entry(root).or_default().push(cell_idx);
+    }
+
+    let total_box_vol: f64 = cells.iter().map(|c| c.volume).sum();
+    let four_pi_thirds = 4.0 * std::f64::consts::PI / 3.0;
+
+    let mut basins_with_members: Vec<(WatershedBasin, Vec<usize>)> = final_groups
+        .into_iter()
+        .map(|(_root, member_indices)| {
+            let is_void = cells[member_indices[0]].i > 0.0;
+            let mut vol_sum = 0.0_f64;
+            let mut i_sum = 0.0_f64;
+            let mut ii_sum = 0.0_f64;
+            let mut iii_sum = 0.0_f64;
+
+            let mut vx_sum = 0.0_f64;
+            let mut vy_sum = 0.0_f64;
+            let mut vz_sum = 0.0_f64;
+            let mut v2_sum = 0.0_f64;
+
+            for &c_idx in &member_indices {
+                let c = &cells[c_idx];
+                let w = c.volume;
+                vol_sum += w;
+                i_sum += w * c.i;
+                ii_sum += w * c.ii;
+                iii_sum += w * c.iii;
+
+                vx_sum += w * c.vx;
+                vy_sum += w * c.vy;
+                vz_sum += w * c.vz;
+                v2_sum += w * (c.vx * c.vx + c.vy * c.vy + c.vz * c.vz);
+            }
+
+            let inv_vol = 1.0 / vol_sum;
+            let i_av = i_sum * inv_vol;
+            let ii_av = ii_sum * inv_vol;
+            let iii_av = iii_sum * inv_vol;
+            let q_backreaction = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
+
+            let vx_mean = vx_sum * inv_vol;
+            let vy_mean = vy_sum * inv_vol;
+            let vz_mean = vz_sum * inv_vol;
+            let sigma2 =
+                (v2_sum * inv_vol) - (vx_mean * vx_mean + vy_mean * vy_mean + vz_mean * vz_mean);
+
+            let r_eff = (vol_sum / four_pi_thirds).powf(1.0 / 3.0);
+            let l_eff = vol_sum.powf(1.0 / 3.0);
+
+            (
+                WatershedBasin {
+                    id: 0,
+                    is_void,
+                    cell_count: member_indices.len(),
+                    volume: vol_sum,
+                    w_lagrangian: vol_sum / total_box_vol,
+                    i_av,
+                    ii_av,
+                    iii_av,
+                    q_backreaction,
+                    sigma_v: sigma2.max(0.0).sqrt(),
+                    r_eff,
+                    r_eff_mpch: r_eff * H_EFF_REF,
+                    l_eff_mpch: l_eff * H_EFF_REF,
+                },
+                member_indices,
+            )
+        })
+        .collect();
+
+    // Sort basins by volume descending and assign deterministic IDs
+    basins_with_members.sort_by(|a, b| b.0.volume.partial_cmp(&a.0.volume).unwrap());
+
+    let mut cell_basin_id = vec![0usize; n_total];
+    let mut basins = Vec::with_capacity(basins_with_members.len());
+    let mut stokes_i_sum = 0.0_f64;
+    let mut stokes_ii_sum = 0.0_f64;
+
+    for (new_id, (mut b, members)) in basins_with_members.into_iter().enumerate() {
+        b.id = new_id;
+        for c_idx in members {
+            cell_basin_id[c_idx] = new_id;
+        }
+        stokes_i_sum += b.w_lagrangian * b.i_av;
+        stokes_ii_sum += b.w_lagrangian * b.ii_av;
+        basins.push(b);
+    }
+
+    WatershedPartition {
+        basins,
+        cell_basin_id,
+        total_volume: total_box_vol,
+        stokes_i_sum,
+        stokes_ii_sum,
+    }
+}
+
+/// Backwards-compatible wrapper returning sorted morphological basins.
 pub fn compute_watershed_partition(
     sheet: &PhaseSpaceSheet,
     cells: &[CellQuantities],
     min_basin_cells: usize,
 ) -> Vec<WatershedBasin> {
-    let n = sheet.n_grid;
-    let n_total = n * n * n;
-    let dx = sheet.box_size / (n as f64);
-
-    // Step 1: Compute step direction for each cell along steepest gradient
-    // For cells with I > 0: steepest ascent (to void peak)
-    // For cells with I <= 0: steepest descent (to halo sink)
-    let mut next_cell = vec![0usize; n_total];
-
-    for idx in 0..n_total {
-        let ci = idx / (n * n);
-        let cj = (idx / n) % n;
-        let ck = idx % n;
-
-        let val = cells[idx].i;
-        let is_void = val > 0.0;
-
-        let mut best_target = idx;
-        let mut best_diff = 0.0_f64;
-
-        // 26-neighborhood
-        for di in [-1isize, 0, 1] {
-            let ni = ((ci as isize + di).rem_euclid(n as isize)) as usize;
-            for dj in [-1isize, 0, 1] {
-                let nj = ((cj as isize + dj).rem_euclid(n as isize)) as usize;
-                for dk in [-1isize, 0, 1] {
-                    if di == 0 && dj == 0 && dk == 0 {
-                        continue;
-                    }
-                    let nk = ((ck as isize + dk).rem_euclid(n as isize)) as usize;
-                    let n_idx = (ni * n + nj) * n + nk;
-                    let n_val = cells[n_idx].i;
-
-                    if is_void {
-                        // Ascend to higher expansion
-                        let diff = n_val - val;
-                        if diff > best_diff {
-                            best_diff = diff;
-                            best_target = n_idx;
-                        }
-                    } else {
-                        // Descend to deeper gravitational collapse (lower I)
-                        let diff = val - n_val;
-                        if diff > best_diff {
-                            best_diff = diff;
-                            best_target = n_idx;
-                        }
-                    }
-                }
-            }
-        }
-
-        next_cell[idx] = best_target;
-    }
-
-    // Step 2: Trace paths to find attractors (fixed points where next_cell[idx] == idx)
-    let mut basin_label = vec![usize::MAX; n_total];
-    for idx in 0..n_total {
-        if basin_label[idx] != usize::MAX {
-            continue;
-        }
-
-        let mut path = Vec::with_capacity(64);
-        let mut curr = idx;
-
-        while basin_label[curr] == usize::MAX {
-            path.push(curr);
-            let nxt = next_cell[curr];
-            if nxt == curr {
-                // Found local attractor
-                break;
-            }
-            curr = nxt;
-        }
-
-        let root = if basin_label[curr] != usize::MAX {
-            basin_label[curr]
-        } else {
-            curr
-        };
-
-        for &p in &path {
-            basin_label[p] = root;
-        }
-    }
-
-    // Step 3: Count and group by attractor
-    let mut attractor_map = std::collections::HashMap::new();
-    for idx in 0..n_total {
-        let root = basin_label[idx];
-        attractor_map.entry(root).or_insert_with(Vec::new).push(idx);
-    }
-
-    // Step 4: Compute basin properties
-    let mut basins = Vec::new();
-    let four_pi_thirds = 4.0 * std::f64::consts::PI / 3.0;
-
-    for (&_root, member_indices) in attractor_map.iter() {
-        if member_indices.len() < min_basin_cells {
-            continue;
-        }
-
-        let is_void = cells[member_indices[0]].i > 0.0;
-        let mut vol_sum = 0.0_f64;
-        let mut i_sum = 0.0_f64;
-        let mut ii_sum = 0.0_f64;
-        let mut iii_sum = 0.0_f64;
-
-        let mut vx_sum = 0.0_f64;
-        let mut vy_sum = 0.0_f64;
-        let mut vz_sum = 0.0_f64;
-        let mut v2_sum = 0.0_f64;
-
-        for &c_idx in member_indices {
-            let c = &cells[c_idx];
-            let w = c.volume;
-            vol_sum += w;
-            i_sum += w * c.i;
-            ii_sum += w * c.ii;
-            iii_sum += w * c.iii;
-
-            vx_sum += w * c.vx;
-            vy_sum += w * c.vy;
-            vz_sum += w * c.vz;
-            v2_sum += w * (c.vx * c.vx + c.vy * c.vy + c.vz * c.vz);
-        }
-
-        let inv_vol = 1.0 / vol_sum;
-        let i_av = i_sum * inv_vol;
-        let ii_av = ii_sum * inv_vol;
-        let iii_av = iii_sum * inv_vol;
-        let q_backreaction = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
-
-        let vx_mean = vx_sum * inv_vol;
-        let vy_mean = vy_sum * inv_vol;
-        let vz_mean = vz_sum * inv_vol;
-        let sigma2 = (v2_sum * inv_vol) - (vx_mean * vx_mean + vy_mean * vy_mean + vz_mean * vz_mean);
-
-        // Effective physical volume: cell_count * dx^3
-        let phys_vol = (member_indices.len() as f64) * dx * dx * dx;
-        let r_eff = (phys_vol / four_pi_thirds).powf(1.0 / 3.0);
-
-        basins.push(WatershedBasin {
-            id: basins.len(),
-            is_void,
-            cell_count: member_indices.len(),
-            volume: vol_sum,
-            i_av,
-            ii_av,
-            iii_av,
-            q_backreaction,
-            sigma_v: sigma2.max(0.0).sqrt(),
-            r_eff,
-        });
-    }
-
-    // Sort basins by volume descending
-    basins.sort_by(|a, b| b.volume.partial_cmp(&a.volume).unwrap());
-    for (i, b) in basins.iter_mut().enumerate() {
-        b.id = i;
-    }
-
-    basins
+    compute_watershed_partition_full(sheet, cells, min_basin_cells).basins
 }

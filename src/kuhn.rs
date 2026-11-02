@@ -102,8 +102,8 @@ mod tests {
 
     #[test]
     fn test_unperturbed_cube_volume() {
-        let box_size = 1.0;
-        let inv_box = 1.0;
+        let box_size = 10.0;
+        let inv_box = 0.1;
         let mut total_vol = 0.0;
 
         for tet in &KUHN_TETS {
