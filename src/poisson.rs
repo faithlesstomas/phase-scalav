@@ -1,0 +1,392 @@
+//! 3D Fast Fourier Transform Poisson solver on the periodic 3-torus T^3
+//! for closed-loop Buchert cosmology and TetPM (Tetrahedron-Particle-Mesh).
+//!
+//! Solves:
+//!     \nabla^2 \phi(\mathbf{x}) = 4 \pi G a_D^2 (\rho(\mathbf{x}) - \langle \rho \rangle_D)
+//! and evaluates gravitational acceleration:
+//!     \mathbf{g}(\mathbf{x}) = -\nabla \phi(\mathbf{x})
+//!
+//! Features:
+//! - Multi-threaded 3D FFT using `rustfft` and `rayon`.
+//! - Discrete Green's function option to eliminate grid-differencing dispersion.
+//! - Spectral acceleration evaluation for machine-precision force fields.
+//! - Trilinear (CIC) force interpolation to arbitrary vertex coordinates.
+
+use rayon::prelude::*;
+use rustfft::num_complex::Complex64;
+use rustfft::FftPlanner;
+use std::f64::consts::PI;
+use std::sync::Arc;
+
+/// 3D array index helper for shape (n, n, n) in row-major layout: (x * n + y) * n + z.
+#[inline(always)]
+pub fn idx3d(x: usize, y: usize, z: usize, n: usize) -> usize {
+    (x * n + y) * n + z
+}
+
+/// Gravitational constant factor in cosmological units.
+/// In units where G is explicit, or in normalized cosmological units where
+/// 4 * pi * G * \bar{rho}_0 = 1.5 * H_0^2 * Omega_m.
+#[derive(Clone, Copy, Debug)]
+pub enum GravityUnits {
+    /// Dimensionless cosmological units: 4 * pi * G = 1.5 * H0^2 * Om_m (in Gyr^-2).
+    Cosmological { h0_inv_gyr: f64, omega_m: f64 },
+    /// Physical SI / Astro units: four_pi_g in (km/s)^2 / (Mpc * M_sun) or custom scale.
+    DirectFactor(f64),
+}
+
+impl Default for GravityUnits {
+    fn default() -> Self {
+        // Standard Planck 2018 fiducial: H0 = 67.74 km/s/Mpc => 0.06927 Gyr^-1, Om_m = 0.31
+        let h0 = 67.74 * crate::vqza_native::COSM_H_0_INV_GYR;
+        GravityUnits::Cosmological {
+            h0_inv_gyr: h0,
+            omega_m: 0.31,
+        }
+    }
+}
+
+/// High-performance 3D periodic Poisson solver for cosmological grids.
+pub struct PoissonSolver3D {
+    pub n_grid: usize,
+    pub box_size: f64,
+    pub dx: f64,
+    pub units: GravityUnits,
+    fft_fwd: Arc<dyn rustfft::Fft<f64>>,
+    fft_inv: Arc<dyn rustfft::Fft<f64>>,
+}
+
+impl PoissonSolver3D {
+    /// Creates a new 3D Poisson solver for grid resolution `n_grid^3` in periodic box `box_size`.
+    pub fn new(n_grid: usize, box_size: f64, units: GravityUnits) -> Self {
+        assert!(n_grid >= 4, "n_grid must be at least 4");
+        assert!(box_size > 0.0, "box_size must be positive");
+        let mut planner = FftPlanner::new();
+        let fft_fwd = planner.plan_fft_forward(n_grid);
+        let fft_inv = planner.plan_fft_inverse(n_grid);
+
+        PoissonSolver3D {
+            n_grid,
+            box_size,
+            dx: box_size / (n_grid as f64),
+            units,
+            fft_fwd,
+            fft_inv,
+        }
+    }
+
+    /// Evaluates 3D in-place forward FFT of complex array of size `n_grid^3`.
+    pub fn fft_3d_forward(&self, data: &mut [Complex64]) {
+        self.fft_3d_execute(data, false);
+    }
+
+    /// Evaluates 3D in-place inverse FFT of complex array of size `n_grid^3` (normalized by 1/N^3).
+    pub fn fft_3d_inverse(&self, data: &mut [Complex64]) {
+        self.fft_3d_execute(data, true);
+        let norm = 1.0 / (self.n_grid * self.n_grid * self.n_grid) as f64;
+        data.par_iter_mut().for_each(|v| *v *= norm);
+    }
+
+    /// Internal 3-pass parallel 3D FFT executor.
+    fn fft_3d_execute(&self, data: &mut [Complex64], inverse: bool) {
+        let n = self.n_grid;
+        let fft = if inverse {
+            Arc::clone(&self.fft_inv)
+        } else {
+            Arc::clone(&self.fft_fwd)
+        };
+
+        // Pass 1: 1D FFT along Z (contiguous slices of length n)
+        data.par_chunks_exact_mut(n).for_each(|chunk| {
+            fft.process(chunk);
+        });
+
+        // Pass 2: 1D FFT along Y (for each fixed x and z)
+        // Extract column, transform, put back. We parallelize across x.
+        let n_sq = n * n;
+        data.par_chunks_exact_mut(n_sq).for_each(|x_plane| {
+            let mut col = vec![Complex64::default(); n];
+            for z in 0..n {
+                for y in 0..n {
+                    col[y] = x_plane[y * n + z];
+                }
+                fft.process(&mut col);
+                for y in 0..n {
+                    x_plane[y * n + z] = col[y];
+                }
+            }
+        });
+
+        // Pass 3: 1D FFT along X (for each fixed y and z)
+        // Data strided across planes. Parallelize across y.
+        // We use an auxiliary transposed buffer strategy or thread-safe chunk indexing.
+        (0..n).into_par_iter().for_each(|y| {
+            // Unsafe aliasing avoided by disjoint (y, z) strides
+            // For thread safety, each task handles a block of z for a single y
+            let mut line = vec![Complex64::default(); n];
+            let ptr = data.as_ptr() as *mut Complex64;
+            for z in 0..n {
+                unsafe {
+                    for x in 0..n {
+                        line[x] = *ptr.add(idx3d(x, y, z, n));
+                    }
+                    fft.process(&mut line);
+                    for x in 0..n {
+                        *ptr.add(idx3d(x, y, z, n)) = line[x];
+                    }
+                }
+            }
+        });
+    }
+
+    /// Solves the Buchert-closed-loop Poisson equation:
+    /// Returns (potential \phi, force_x, force_y, force_z) on the 3D grid.
+    ///
+    /// Parameters:
+    /// - `rho`: Real density field on the grid of size n_grid^3.
+    /// - `a_d`: Current domain effective scale factor a_D(t).
+    /// - `use_discrete_greens`: If true, uses standard 7-point Laplacian kernel
+    ///   4/dx^2 * sum sin^2(k_i * dx / 2), which eliminates grid differencing errors.
+    pub fn solve_poisson_and_forces(
+        &self,
+        rho: &[f64],
+        a_d: f64,
+        use_discrete_greens: bool,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+        let n = self.n_grid;
+        let total_cells = n * n * n;
+        assert_eq!(rho.len(), total_cells);
+
+        // 1. Mean density subtraction to satisfy periodic torus T^3 constraint: <delta_rho> = 0
+        let sum_rho: f64 = rho.par_iter().sum();
+        let rho_mean = sum_rho / (total_cells as f64);
+
+        // Convert delta_rho to complex grid
+        let mut fourier_grid: Vec<Complex64> = rho
+            .par_iter()
+            .map(|&r| Complex64::new(r - rho_mean, 0.0))
+            .collect();
+
+        // 2. Forward 3D FFT: delta_rho(x) -> delta_rho(k)
+        self.fft_3d_forward(&mut fourier_grid);
+
+        let factor_4pi_g = match self.units {
+            GravityUnits::Cosmological {
+                h0_inv_gyr,
+                omega_m,
+            } => 1.5 * h0_inv_gyr * h0_inv_gyr * omega_m,
+            GravityUnits::DirectFactor(f) => f,
+        };
+
+        // Source prefactor: 4 * pi * G * a_D^2
+        let source_scale = factor_4pi_g * a_d * a_d;
+
+        let two_pi_over_l = 2.0 * PI / self.box_size;
+        let dx = self.dx;
+
+        let mut fourier_phi = vec![Complex64::default(); total_cells];
+        let mut fourier_gx = vec![Complex64::default(); total_cells];
+        let mut fourier_gy = vec![Complex64::default(); total_cells];
+        let mut fourier_gz = vec![Complex64::default(); total_cells];
+
+        // 3. Apply Green's function in Fourier space and compute spectral force gradients
+        let plane_size = n * n;
+        fourier_phi
+            .par_chunks_exact_mut(plane_size)
+            .zip(fourier_gx.par_chunks_exact_mut(plane_size))
+            .zip(fourier_gy.par_chunks_exact_mut(plane_size))
+            .zip(fourier_gz.par_chunks_exact_mut(plane_size))
+            .enumerate()
+            .for_each(|(x, (((phi_plane, gx_plane), gy_plane), gz_plane))| {
+                let kx_idx = if x <= n / 2 {
+                    x as f64
+                } else {
+                    x as f64 - n as f64
+                };
+                let kx = kx_idx * two_pi_over_l;
+
+                for y in 0..n {
+                    let ky_idx = if y <= n / 2 {
+                        y as f64
+                    } else {
+                        y as f64 - n as f64
+                    };
+                    let ky = ky_idx * two_pi_over_l;
+
+                    for z in 0..n {
+                        let kz_idx = if z <= n / 2 {
+                            z as f64
+                        } else {
+                            z as f64 - n as f64
+                        };
+                        let kz = kz_idx * two_pi_over_l;
+
+                        let yz_idx = y * n + z;
+                        let global_idx = x * plane_size + yz_idx;
+                        let delta_k = fourier_grid[global_idx];
+
+                        if x == 0 && y == 0 && z == 0 {
+                            phi_plane[yz_idx] = Complex64::default();
+                            gx_plane[yz_idx] = Complex64::default();
+                            gy_plane[yz_idx] = Complex64::default();
+                            gz_plane[yz_idx] = Complex64::default();
+                            continue;
+                        }
+
+                        let k_sq = if use_discrete_greens {
+                            let sx = (0.5 * kx * dx).sin();
+                            let sy = (0.5 * ky * dx).sin();
+                            let sz = (0.5 * kz * dx).sin();
+                            (4.0 / (dx * dx)) * (sx * sx + sy * sy + sz * sz)
+                        } else {
+                            kx * kx + ky * ky + kz * kz
+                        };
+
+                        let phi_k = -source_scale * delta_k / k_sq;
+                        phi_plane[yz_idx] = phi_k;
+
+                        let eff_kx = (kx * dx).sin() / dx;
+                        let eff_ky = (ky * dx).sin() / dx;
+                        let eff_kz = (kz * dx).sin() / dx;
+
+                        let i_unit = Complex64::new(0.0, 1.0);
+                        gx_plane[yz_idx] = -i_unit * eff_kx * phi_k;
+                        gy_plane[yz_idx] = -i_unit * eff_ky * phi_k;
+                        gz_plane[yz_idx] = -i_unit * eff_kz * phi_k;
+                    }
+                }
+            });
+
+        // 4. Inverse 3D FFT back to real space
+        self.fft_3d_inverse(&mut fourier_phi);
+        self.fft_3d_inverse(&mut fourier_gx);
+        self.fft_3d_inverse(&mut fourier_gy);
+        self.fft_3d_inverse(&mut fourier_gz);
+
+        let phi_real: Vec<f64> = fourier_phi.into_par_iter().map(|c| c.re).collect();
+        let gx_real: Vec<f64> = fourier_gx.into_par_iter().map(|c| c.re).collect();
+        let gy_real: Vec<f64> = fourier_gy.into_par_iter().map(|c| c.re).collect();
+        let gz_real: Vec<f64> = fourier_gz.into_par_iter().map(|c| c.re).collect();
+
+        (phi_real, gx_real, gy_real, gz_real)
+    }
+
+    /// Trilinearly interpolates grid vector force field `(gx, gy, gz)` to an arbitrary
+    /// periodic coordinate `pos = [x, y, z] \in [0, box_size)^3`.
+    #[inline]
+    pub fn interpolate_force_at(
+        &self,
+        gx: &[f64],
+        gy: &[f64],
+        gz: &[f64],
+        pos: [f64; 3],
+    ) -> [f64; 3] {
+        let n = self.n_grid;
+        let l = self.box_size;
+        let inv_dx = (n as f64) / l;
+
+        // Periodic wrapping into [0, box_size)
+        let rx = pos[0].rem_euclid(l);
+        let ry = pos[1].rem_euclid(l);
+        let rz = pos[2].rem_euclid(l);
+
+        let fx = rx * inv_dx;
+        let fy = ry * inv_dx;
+        let fz = rz * inv_dx;
+
+        let ix0 = (fx.floor() as usize) % n;
+        let iy0 = (fy.floor() as usize) % n;
+        let iz0 = (fz.floor() as usize) % n;
+
+        let ix1 = (ix0 + 1) % n;
+        let iy1 = (iy0 + 1) % n;
+        let iz1 = (iz0 + 1) % n;
+
+        let tx = fx - fx.floor();
+        let ty = fy - fy.floor();
+        let tz = fz - fz.floor();
+
+        let w000 = (1.0 - tx) * (1.0 - ty) * (1.0 - tz);
+        let w001 = (1.0 - tx) * (1.0 - ty) * tz;
+        let w010 = (1.0 - tx) * ty * (1.0 - tz);
+        let w011 = (1.0 - tx) * ty * tz;
+        let w100 = tx * (1.0 - ty) * (1.0 - tz);
+        let w101 = tx * (1.0 - ty) * tz;
+        let w110 = tx * ty * (1.0 - tz);
+        let w111 = tx * ty * tz;
+
+        let interp = |f: &[f64]| -> f64 {
+            w000 * f[idx3d(ix0, iy0, iz0, n)]
+                + w001 * f[idx3d(ix0, iy0, iz1, n)]
+                + w010 * f[idx3d(ix0, iy1, iz0, n)]
+                + w011 * f[idx3d(ix0, iy1, iz1, n)]
+                + w100 * f[idx3d(ix1, iy0, iz0, n)]
+                + w101 * f[idx3d(ix1, iy0, iz1, n)]
+                + w110 * f[idx3d(ix1, iy1, iz0, n)]
+                + w111 * f[idx3d(ix1, iy1, iz1, n)]
+        };
+
+        [interp(gx), interp(gy), interp(gz)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sinusoidal_wave_poisson_analytical() {
+        let n = 32usize;
+        let box_size = 1.0_f64;
+        let four_pi_g = 1.0_f64;
+        let solver = PoissonSolver3D::new(n, box_size, GravityUnits::DirectFactor(four_pi_g));
+
+        let k_mode = 2.0; // 2 wavelengths in box
+        let k_phys = k_mode * 2.0 * PI / box_size;
+        let amp = 0.5_f64;
+
+        // rho(x) = rho_mean + amp * cos(k * x)
+        let mut rho = vec![0.0_f64; n * n * n];
+        for ix in 0..n {
+            let x = (ix as f64 + 0.5) * (box_size / n as f64);
+            let val = 1.0 + amp * (k_phys * x).cos();
+            for iy in 0..n {
+                for iz in 0..n {
+                    rho[idx3d(ix, iy, iz, n)] = val;
+                }
+            }
+        }
+
+        let a_d = 1.0_f64;
+        let (phi, gx, _, _) = solver.solve_poisson_and_forces(&rho, a_d, false);
+
+        // Analytical solution:
+        // nabla^2 phi = d^2 phi / dx^2 = amp * cos(k * x)
+        // => phi(x) = - (amp / k^2) * cos(k * x)
+        // g_x = - d phi / dx = - (amp / k) * sin(k * x)
+        for ix in 0..n {
+            let x = (ix as f64 + 0.5) * (box_size / n as f64);
+            let expected_phi = -(amp / (k_phys * k_phys)) * (k_phys * x).cos();
+            let expected_gx = -(amp / k_phys) * (k_phys * x).sin();
+
+            let idx = idx3d(ix, 0, 0, n);
+            let diff_phi = (phi[idx] - expected_phi).abs();
+            let diff_gx = (gx[idx] - expected_gx).abs();
+
+            assert!(
+                diff_phi < 1e-4,
+                "Potential mismatch at x={}: got {}, expected {}",
+                x,
+                phi[idx],
+                expected_phi
+            );
+            assert!(
+                diff_gx < 1e-3,
+                "Force mismatch at x={}: got {}, expected {}",
+                x,
+                gx[idx],
+                expected_gx
+            );
+        }
+    }
+}

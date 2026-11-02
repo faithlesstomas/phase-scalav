@@ -1,7 +1,10 @@
+pub mod deposit;
 pub mod grafic;
 pub mod inhomog;
+pub mod integrator;
 pub mod kuhn;
 pub mod observables;
+pub mod poisson;
 pub mod sheet;
 pub mod vqza_native;
 pub mod watershed;

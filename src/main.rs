@@ -1,4 +1,6 @@
+use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::inhomog::run_vqza;
+use phase_scalav::integrator::TetPmSimulation;
 use phase_scalav::observables::{
     compute_dressed_lightcone, compute_dressed_lightcone_at_tbare, compute_sachs_lightcone,
     LightConeObservables,
@@ -6,6 +8,7 @@ use phase_scalav::observables::{
 use phase_scalav::sheet::PhaseSpaceSheet;
 use phase_scalav::vqza_native::{
     solve_vqza_native, solve_vqza_native_with_tmax, DomainInput, NativeVqzaHistory, VqzaMode,
+    COSM_H_0_INV_GYR,
 };
 use phase_scalav::watershed::{
     compute_cell_quantities, compute_watershed_partition_full, MorphologicalBiscale, H_EFF_REF,
@@ -30,6 +33,8 @@ fn print_usage() {
     println!("  --compare-log <log>                         Replay RAMSES invariants through libinhomog");
     println!("  --paper-suite <ic_dir> <out_dir> <tag> [ramses_log] [min_cells]");
     println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
+    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size]");
+    println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
 }
 
 fn test_stokes() {
@@ -1144,6 +1149,112 @@ fn run_paper_suite(
     println!("{}", summary_json);
 }
 
+fn run_tetpm_simulation(
+    ic_dir: &Path,
+    out_dir: &Path,
+    tag: &str,
+    n_steps: usize,
+    custom_box_size: Option<f64>,
+) {
+    fs::create_dir_all(out_dir).expect("Failed to create output directory");
+    println!("==================================================================");
+    println!(" Running phase-scalav TetPM N-body Simulation (v0.3.0)           ");
+    println!(" Closed-loop Buchert cosmology (no rigid FLRW background metric) ");
+    println!(" IC: {:?} | Tag: {} | Steps: {}", ic_dir, tag, n_steps);
+    println!("==================================================================");
+
+    let t_start = Instant::now();
+    let sheet = PhaseSpaceSheet::from_grafic_dir(ic_dir).expect("Failed to read GRAFIC files");
+    let hdr = phase_scalav::grafic::read_grafic_header(&ic_dir.join("ic_velcx")).unwrap();
+    let n_grid = sheet.n_grid;
+    let box_size = custom_box_size.unwrap_or(sheet.box_size);
+    let h0_inv_gyr = hdr.h0 * COSM_H_0_INV_GYR;
+
+    println!(
+        "Grid: {}^3 = {} vertices, Box size: {:.3} Mpc (dx = {:.3} Mpc)",
+        n_grid,
+        n_grid * n_grid * n_grid,
+        box_size,
+        box_size / n_grid as f64
+    );
+
+    let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+    let n_tets = tets.len();
+    println!("Simplicial Kuhn Mesh: {} tetrahedra initialized", n_tets);
+
+    for p in &mut pos {
+        p[0] *= box_size;
+        p[1] *= box_size;
+        p[2] *= box_size;
+    }
+
+    let n_total = pos.len();
+    let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
+    for i in 0..n_total {
+        vel[i] = [sheet.vx[i], sheet.vy[i], sheet.vz[i]];
+    }
+
+    let total_mass = 1.0e12_f64;
+
+    let mut sim = TetPmSimulation::new(
+        n_grid,
+        box_size,
+        total_mass,
+        pos,
+        vel,
+        tets,
+        h0_inv_gyr,
+        hdr.omegam,
+    );
+
+    let history_path = out_dir.join(format!("{}_tetpm_history.csv", tag));
+    let mut w_hist = BufWriter::new(File::create(&history_path).expect("Failed to create history CSV"));
+    writeln!(
+        w_hist,
+        "step,t_cosmic_gyr,tau_supercomoving,dtau,dt_gyr,a_d,h_d_kmsmpc,om_m,om_r,max_vel_kms,max_accel,total_vol"
+    )
+    .unwrap();
+
+    for step in 1..=n_steps {
+        let diag = sim.step(None);
+        writeln!(
+            w_hist,
+            "{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6},{:.4},{:.4},{:.4},{:.4},{:.6e},{:.6e}",
+            diag.step,
+            diag.t_cosmic_gyr,
+            diag.tau_supercomoving,
+            diag.dtau,
+            diag.dt_gyr,
+            diag.a_d,
+            diag.h_d_kmsmpc,
+            diag.om_m,
+            diag.om_r,
+            diag.max_velocity_kms,
+            diag.max_accel,
+            diag.total_volume
+        )
+        .unwrap();
+
+        if step % 5 == 0 || step == 1 || step == n_steps {
+            println!(
+                "Step {:4} | t = {:6.3} Gyr | a_D = {:6.4} | H_D = {:6.2} km/s/Mpc | Om_R = {:+6.3} | max_v = {:6.1} km/s",
+                diag.step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                diag.h_d_kmsmpc,
+                diag.om_r,
+                diag.max_velocity_kms
+            );
+        }
+    }
+
+    let elapsed = t_start.elapsed().as_secs_f64();
+    println!("==================================================================");
+    println!(" TetPM Simulation completed in {:.2} s ({:.3} s/step)", elapsed, elapsed / n_steps as f64);
+    println!(" History saved to: {:?}", history_path);
+    println!("==================================================================");
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -1239,6 +1350,26 @@ fn main() {
                 None
             };
             run_paper_suite(ic_dir, out_dir, tag, ramses_log, min_cells);
+        }
+        "--tetpm" => {
+            if args.len() < 5 {
+                eprintln!("Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc]");
+                return;
+            }
+            let ic_dir = Path::new(&args[2]);
+            let out_dir = Path::new(&args[3]);
+            let tag = &args[4];
+            let n_steps = if args.len() >= 6 {
+                args[5].parse::<usize>().unwrap_or(20)
+            } else {
+                20
+            };
+            let custom_box_size = if args.len() >= 7 {
+                args[6].parse::<f64>().ok()
+            } else {
+                None
+            };
+            run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size);
         }
         _ => {
             eprintln!("Unknown mode: {}", args[1]);
