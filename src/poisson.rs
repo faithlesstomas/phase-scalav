@@ -160,23 +160,31 @@ impl PoissonSolver3D {
         // 1. Mean density subtraction to satisfy periodic torus T^3 constraint: <delta_rho> = 0
         let sum_rho: f64 = rho.par_iter().sum();
         let rho_mean = sum_rho / (total_cells as f64);
+        let inv_mean = if rho_mean > 1e-30 { 1.0 / rho_mean } else { 1.0 };
 
-        // Convert delta_rho to complex grid
+        let (factor_4pi_g, normalize_by_mean) = match self.units {
+            GravityUnits::Cosmological {
+                h0_inv_gyr,
+                omega_m,
+            } => (1.5 * h0_inv_gyr * h0_inv_gyr * omega_m, true),
+            GravityUnits::DirectFactor(f) => (f, false),
+        };
+
+        // Convert delta_rho to complex grid (dimensionless contrast delta when Cosmological)
         let mut fourier_grid: Vec<Complex64> = rho
             .par_iter()
-            .map(|&r| Complex64::new(r - rho_mean, 0.0))
+            .map(|&r| {
+                let d = if normalize_by_mean {
+                    (r - rho_mean) * inv_mean
+                } else {
+                    r - rho_mean
+                };
+                Complex64::new(d, 0.0)
+            })
             .collect();
 
         // 2. Forward 3D FFT: delta_rho(x) -> delta_rho(k)
         self.fft_3d_forward(&mut fourier_grid);
-
-        let factor_4pi_g = match self.units {
-            GravityUnits::Cosmological {
-                h0_inv_gyr,
-                omega_m,
-            } => 1.5 * h0_inv_gyr * h0_inv_gyr * omega_m,
-            GravityUnits::DirectFactor(f) => f,
-        };
 
         // Source prefactor: 4 * pi * G * a_D^2
         let source_scale = factor_4pi_g * a_d * a_d;

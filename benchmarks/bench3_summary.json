@@ -1,0 +1,6 @@
+{
+  "max_volume_error": 3.330669e-16,
+  "max_stokes_divergence": 2.319176e-18,
+  "max_hamiltonian_residual": 0.000000e0,
+  "mean_hamiltonian_residual": 0.000000e0
+}

@@ -1,3 +1,7 @@
+use phase_scalav::benchmarks::{
+    run_benchmark_ramses_compare, run_benchmark_stokes_hamilton, run_benchmark_tophat,
+    run_benchmark_zeldovich,
+};
 use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::inhomog::run_vqza;
 use phase_scalav::integrator::TetPmSimulation;
@@ -8,7 +12,7 @@ use phase_scalav::observables::{
 use phase_scalav::sheet::PhaseSpaceSheet;
 use phase_scalav::vqza_native::{
     solve_vqza_native, solve_vqza_native_with_tmax, DomainInput, NativeVqzaHistory, VqzaMode,
-    COSM_H_0_INV_GYR,
+    COSM_H_0_INV_GYR, KMS_PER_MPCGYR,
 };
 use phase_scalav::watershed::{
     compute_cell_quantities, compute_watershed_partition_full, MorphologicalBiscale, H_EFF_REF,
@@ -35,6 +39,11 @@ fn print_usage() {
     println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
     println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size]");
     println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
+    println!("  --bench-all <out_dir> [ic_dir] [ramses_log] Run full 4-benchmark suite and export publication CSVs");
+    println!("  --bench-zeldovich <out_dir> [n_grid] [steps] Run Benchmark 1 (1D Zel'dovich Pancake collapse)");
+    println!("  --bench-tophat <out_dir> [n_grid] [steps]    Run Benchmark 2 (3D Top-Hat spherical collapse)");
+    println!("  --bench-stokes <out_dir> [n_grid] [steps]    Run Benchmark 3 (Stokes zero-leakage & Hamiltonian constraint)");
+    println!("  --bench-ramses <out_dir> <ic_dir> <log> [steps] Run Benchmark 4 (Confrontation with RAMSES-SCALAV)");
 }
 
 fn test_stokes() {
@@ -1191,7 +1200,11 @@ fn run_tetpm_simulation(
     let n_total = pos.len();
     let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
     for i in 0..n_total {
-        vel[i] = [sheet.vx[i], sheet.vy[i], sheet.vz[i]];
+        vel[i] = [
+            sheet.vx[i] / KMS_PER_MPCGYR,
+            sheet.vy[i] / KMS_PER_MPCGYR,
+            sheet.vz[i] / KMS_PER_MPCGYR,
+        ];
     }
 
     let total_mass = 1.0e12_f64;
@@ -1206,6 +1219,10 @@ fn run_tetpm_simulation(
         h0_inv_gyr,
         hdr.omegam,
     );
+
+    sim.a_d = hdr.astart;
+    sim.a_d_prev = hdr.astart;
+    sim.t_cosmic_gyr = 0.0521;
 
     let history_path = out_dir.join(format!("{}_tetpm_history.csv", tag));
     let mut w_hist = BufWriter::new(File::create(&history_path).expect("Failed to create history CSV"));
@@ -1370,6 +1387,112 @@ fn main() {
                 None
             };
             run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size);
+        }
+        "--bench-zeldovich" => {
+            let out_dir = if args.len() >= 3 {
+                Path::new(&args[2])
+            } else {
+                Path::new("benchmarks")
+            };
+            let n_grid = if args.len() >= 4 {
+                args[3].parse::<usize>().unwrap_or(64)
+            } else {
+                64
+            };
+            let n_steps = if args.len() >= 5 {
+                args[4].parse::<usize>().unwrap_or(30)
+            } else {
+                30
+            };
+            run_benchmark_zeldovich(out_dir, n_grid, n_steps);
+        }
+        "--bench-tophat" => {
+            let out_dir = if args.len() >= 3 {
+                Path::new(&args[2])
+            } else {
+                Path::new("benchmarks")
+            };
+            let n_grid = if args.len() >= 4 {
+                args[3].parse::<usize>().unwrap_or(32)
+            } else {
+                32
+            };
+            let n_steps = if args.len() >= 5 {
+                args[4].parse::<usize>().unwrap_or(50)
+            } else {
+                50
+            };
+            run_benchmark_tophat(out_dir, n_grid, n_steps);
+        }
+        "--bench-stokes" => {
+            let out_dir = if args.len() >= 3 {
+                Path::new(&args[2])
+            } else {
+                Path::new("benchmarks")
+            };
+            let n_grid = if args.len() >= 4 {
+                args[3].parse::<usize>().unwrap_or(32)
+            } else {
+                32
+            };
+            let n_steps = if args.len() >= 5 {
+                args[4].parse::<usize>().unwrap_or(40)
+            } else {
+                40
+            };
+            run_benchmark_stokes_hamilton(out_dir, n_grid, n_steps);
+        }
+        "--bench-ramses" => {
+            let out_dir = if args.len() >= 3 {
+                Path::new(&args[2])
+            } else {
+                Path::new("benchmarks")
+            };
+            let ic_dir = if args.len() >= 4 {
+                Path::new(&args[3])
+            } else {
+                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
+            };
+            let log_path = if args.len() >= 5 {
+                Path::new(&args[4])
+            } else {
+                Path::new("/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")
+            };
+            let n_steps = if args.len() >= 6 {
+                args[5].parse::<usize>().unwrap_or(40)
+            } else {
+                40
+            };
+            run_benchmark_ramses_compare(ic_dir, log_path, out_dir, n_steps);
+        }
+        "--bench-all" => {
+            let out_dir = if args.len() >= 3 {
+                Path::new(&args[2])
+            } else {
+                Path::new("benchmarks")
+            };
+            let ic_dir = if args.len() >= 4 {
+                Path::new(&args[3])
+            } else {
+                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
+            };
+            let log_path = if args.len() >= 5 {
+                Path::new(&args[4])
+            } else {
+                Path::new("/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")
+            };
+            println!("============================================================");
+            println!(" Running Complete phase-scalav TetPM Verification Suite     ");
+            println!(" Target Directory: {:?}", out_dir);
+            println!("============================================================");
+            let t0 = Instant::now();
+            run_benchmark_zeldovich(out_dir, 64, 30);
+            run_benchmark_tophat(out_dir, 32, 50);
+            run_benchmark_stokes_hamilton(out_dir, 32, 40);
+            run_benchmark_ramses_compare(ic_dir, log_path, out_dir, 40);
+            println!("============================================================");
+            println!(" All 4 Benchmarks completed in {:.2} s!", t0.elapsed().as_secs_f64());
+            println!("============================================================");
         }
         _ => {
             eprintln!("Unknown mode: {}", args[1]);

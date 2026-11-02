@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use std::f64;
 
 use crate::deposit::{compute_tet_volume, unwrap_periodic_tetrahedron, SimplexTet, TetDeposition};
+use crate::kuhn::eval_tetrahedron;
 use crate::poisson::{GravityUnits, PoissonSolver3D};
 
 /// Diagnostics returned at each integration step.
@@ -168,16 +169,24 @@ impl TetPmSimulation {
         let dtau_accel = if max_accel > 1e-12 {
             eta * (eps_soft / max_accel).sqrt()
         } else {
-            1.0
+            5.0
         };
 
         let dtau_cfl = if max_vel > 1e-12 {
             cfl * dx / max_vel
         } else {
-            1.0
+            5.0
         };
 
-        dtau_accel.min(dtau_cfl).clamp(1e-5, 0.05)
+        // Cosmological expansion limiter: delta a / a <= 0.05
+        let dtau_cosmo = if self.h0_inv_gyr > 1e-12 {
+            let h_eff = self.h0_inv_gyr * (0.31 / self.a_d.powi(3) + 0.69).sqrt();
+            0.05 / (self.a_d * self.a_d * h_eff)
+        } else {
+            2.0
+        };
+
+        dtau_accel.min(dtau_cfl).min(dtau_cosmo).clamp(1e-5, 5.0)
     }
 
     /// Advances the simulation by one full symplectic Kick-Drift-Kick step with closed-loop Buchert feedback.
@@ -207,23 +216,53 @@ impl TetPmSimulation {
             });
 
         // 3. CLOSED-LOOP BUCHERT COSMOLOGY UPDATE
-        // Evaluate the new physical volume directly from the deformed tetrahedra
-        self.a_d_prev = self.a_d;
-        let v_curr = Self::eval_total_volume(&self.pos, &self.tets, self.box_size);
-        self.a_d = (v_curr / self.v_d_init).cbrt().max(1e-3);
+        // Evaluate kinematics from Kuhn simplices: Q_D and <R>_D
+        let inv_box = 1.0 / self.box_size;
+        let (vol_curr, mean_i, mean_ii) = self
+            .tets
+            .par_chunks(4096)
+            .map(|chunk| {
+                let mut v_sum = 0.0_f64;
+                let mut i_sum = 0.0_f64;
+                let mut ii_sum = 0.0_f64;
+                for tet in chunk {
+                    let mut p_arr = [[0.0; 3]; 4];
+                    let mut v_arr = [[0.0; 3]; 4];
+                    for (k, &v_idx) in tet.v.iter().enumerate() {
+                        p_arr[k] = self.pos[v_idx];
+                        v_arr[k] = self.vel[v_idx];
+                    }
+                    let (vol, inv_i, inv_ii, _) = eval_tetrahedron(&p_arr, &v_arr, self.box_size, inv_box);
+                    let v_abs = vol.abs();
+                    v_sum += v_abs;
+                    i_sum += v_abs * inv_i;
+                    ii_sum += v_abs * inv_ii;
+                }
+                (v_sum, i_sum, ii_sum)
+            })
+            .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
 
-        // Advance proper cosmic time: dt = a_D^2 * d\tilde{\tau}
-        let dt_gyr = self.a_d * self.a_d * dtau;
-        self.t_cosmic_gyr += dt_gyr;
-        self.tau_supercomoving += dtau;
-
-        // Domain expansion rate H_D = dot{a}_D / a_D
-        let h_d_inv_gyr = if dt_gyr > 1e-12 {
-            (self.a_d - self.a_d_prev) / (self.a_d * dt_gyr)
+        let q_backreaction = if vol_curr > 1e-10 {
+            2.0 * (mean_ii / vol_curr) - (2.0 / 3.0) * (mean_i / vol_curr).powi(2)
         } else {
             0.0
         };
+
+        // Buchert Hamiltonian expansion rate: H_D^2 = 8*pi*G*<rho> / 3 - Q_D / 6
+        let h_eds_sq = (self.h0_inv_gyr * self.h0_inv_gyr) / self.a_d.powi(3);
+        let h_d_sq = (h_eds_sq - q_backreaction / 6.0).max(1e-12);
+        let h_d_inv_gyr = h_d_sq.sqrt();
         let h_d_kmsmpc = h_d_inv_gyr * crate::vqza_native::KMS_PER_MPCGYR;
+
+        // Scale factor update: da_D = a_D^3 * H_D * d\tau
+        let da_d = self.a_d.powi(3) * h_d_inv_gyr * dtau;
+        self.a_d_prev = self.a_d;
+        self.a_d += da_d;
+
+        // Advance proper cosmic time: dt = a_D^2 * d\tau
+        let dt_gyr = self.a_d * self.a_d * dtau;
+        self.t_cosmic_gyr += dt_gyr;
+        self.tau_supercomoving += dtau;
 
         // 4. TETPM DENSITY DEPOSITION & POISSON FORCES AT NEW POSITIONS
         self.recompute_forces();
@@ -255,14 +294,9 @@ impl TetPmSimulation {
 
         // Buchert Omega parameters
         let h_sq = h_d_inv_gyr * h_d_inv_gyr;
-        let om_m = if h_sq > 1e-10 {
-            (self.h0_inv_gyr * self.h0_inv_gyr * 0.31) / (self.a_d.powi(3) * h_sq)
-        } else {
-            1.0
-        };
-
-        // Emergent spatial curvature fraction
-        let om_r = (1.0 - om_m).clamp(-2.0, 2.0);
+        let om_m = (self.h0_inv_gyr * self.h0_inv_gyr) / (self.a_d.powi(3) * h_sq);
+        let om_q = -q_backreaction / (6.0 * h_sq);
+        let om_r = 1.0 - om_m - om_q;
 
         StepDiagnostics {
             step: self.step_count,
@@ -272,13 +306,13 @@ impl TetPmSimulation {
             dt_gyr,
             a_d: self.a_d,
             h_d_kmsmpc,
-            q_backreaction_gyr2: 0.0,
+            q_backreaction_gyr2: q_backreaction,
             om_m,
             om_r,
-            om_q: 0.0,
-            max_velocity_kms: max_vel * self.a_d,
+            om_q,
+            max_velocity_kms: (max_vel / self.a_d.max(1e-4)) * crate::vqza_native::KMS_PER_MPCGYR,
             max_accel,
-            total_volume: v_curr,
+            total_volume: vol_curr,
         }
     }
 }
