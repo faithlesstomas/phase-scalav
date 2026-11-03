@@ -42,14 +42,12 @@ pub fn run_benchmark_zeldovich(out_dir: &Path, n_grid: usize, n_steps: usize) ->
     let box_size = 100.0_f64; // Mpc
     let dx = box_size / n_grid as f64;
     let kx = 2.0 * PI / box_size;
-    let amp_disp = 0.35 * box_size / (2.0 * PI); // displacement amplitude
-    let amp_vel = 120.0_f64; // km/s peculiar velocity
+    let center_x = 0.5 * box_size; // 50.0 Mpc
 
     let (mut pos, tets) = generate_kuhn_mesh(n_grid);
     let n_total = pos.len();
 
-    // Scale to physical coordinates and apply 1D sinusoidal perturbation along X
-    let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
+    // Scale to physical coordinates
     for p in &mut pos {
         p[0] *= box_size;
         p[1] *= box_size;
@@ -60,10 +58,28 @@ pub fn run_benchmark_zeldovich(out_dir: &Path, n_grid: usize, n_steps: usize) ->
     let mut qx = vec![0.0; n_total];
     for i in 0..n_total {
         qx[i] = pos[i][0];
-        // Perturb position and velocity along X
-        let phase = kx * qx[i];
-        pos[i][0] = (pos[i][0] - amp_disp * phase.sin()).rem_euclid(box_size);
-        vel[i][0] = -amp_vel * phase.sin() / KMS_PER_MPCGYR;
+    }
+
+    // Zel'dovich perturbation parameters:
+    // Growth factor D(t) evolves from D_init = 0.40 (linear, single-stream)
+    // through D_caustic = 1.00 (exact caustic inception, dx/dq = 0 at center)
+    // to D_post = 2.20 (multi-stream 3-sheet folding)
+    let d_init = 0.40_f64;
+    let d_caustic = 1.00_f64;
+    let d_post = 2.20_f64;
+
+    let delta_d = (d_post - d_init) / n_steps as f64;
+    let dtau_step = 0.5_f64; // supercomoving time step per integration step
+
+    // Velocity amplitude corresponding to dD/dtau = delta_d / dtau_step:
+    // u_x = - (1/kx) * (dD/dtau) * sin(kx * (q - center_x))
+    let u_amp = (delta_d / dtau_step) / kx;
+
+    let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
+    for i in 0..n_total {
+        let phase = kx * (qx[i] - center_x);
+        pos[i][0] = (qx[i] - (d_init / kx) * phase.sin()).rem_euclid(box_size);
+        vel[i][0] = -u_amp * phase.sin();
     }
 
     let total_mass = 1.0e14_f64; // Solar masses
@@ -80,6 +96,7 @@ pub fn run_benchmark_zeldovich(out_dir: &Path, n_grid: usize, n_steps: usize) ->
         h0_inv_gyr,
         omega_m,
     );
+    sim.cosmology_mode = crate::integrator::CosmologyMode::Static;
 
     let ps_path = out_dir.join("bench1_zeldovich_phase_space.csv");
     let mut w_ps = BufWriter::new(File::create(&ps_path).expect("Failed to create phase space CSV"));
@@ -89,8 +106,12 @@ pub fn run_benchmark_zeldovich(out_dir: &Path, n_grid: usize, n_steps: usize) ->
     let mut w_dens = BufWriter::new(File::create(&dens_path).expect("Failed to create density CSV"));
     writeln!(w_dens, "epoch,step,time_gyr,a_d,x_mpc,rho_over_rhobar").unwrap();
 
+    // Key physical epochs:
+    // Step 2: Pre-collapse (D ≈ 0.52, single-stream, smooth sinusoidal vx(x))
+    // Step caustic: Caustic inception (D = 1.00, vertical tangent dx/dv = 0 at center)
+    // Step post: Multi-stream (D = 2.20, 3-stream S-curve folding & twin caustics)
     let step_pre = 2usize;
-    let step_caustic = n_steps / 2;
+    let step_caustic = ((d_caustic - d_init) / delta_d).round() as usize;
     let step_post = n_steps;
 
     let mut peak_pre = 0.0_f64;
@@ -99,7 +120,7 @@ pub fn run_benchmark_zeldovich(out_dir: &Path, n_grid: usize, n_steps: usize) ->
     let mut t_caustic = 0.0_f64;
 
     for s in 1..=n_steps {
-        let diag = sim.step(None);
+        let diag = sim.step(Some(dtau_step));
 
         let epoch = if s == step_pre {
             Some("pre_collapse")
@@ -113,9 +134,15 @@ pub fn run_benchmark_zeldovich(out_dir: &Path, n_grid: usize, n_steps: usize) ->
         };
 
         if let Some(epoch_name) = epoch {
-            // 1. Export 1D pencil phase-space slice (y=0, z=0)
+            // 1. Export 1D phase space pencil along X sorted by Lagrangian coordinate qx
             for i in 0..n_grid {
                 let idx = (i * n_grid + 0) * n_grid + 0;
+                let mut x_val = sim.pos[idx][0];
+                if qx[idx] < 0.25 * box_size && x_val > 0.75 * box_size {
+                    x_val = 0.0;
+                } else if qx[idx] > 0.75 * box_size && x_val < 0.25 * box_size {
+                    x_val = box_size;
+                }
                 writeln!(
                     w_ps,
                     "{},{},{:.4},{:.4},{:.4},{:.4},{:.2}",
@@ -124,13 +151,26 @@ pub fn run_benchmark_zeldovich(out_dir: &Path, n_grid: usize, n_steps: usize) ->
                     diag.t_cosmic_gyr,
                     diag.a_d,
                     qx[idx],
-                    sim.pos[idx][0],
+                    x_val,
                     sim.vel[idx][0] * KMS_PER_MPCGYR / sim.a_d
                 )
                 .unwrap();
             }
+            // Add closing boundary point at qx = box_size, x = box_size for smooth curve plotting
+            writeln!(
+                w_ps,
+                "{},{},{:.4},{:.4},{:.4},{:.4},{:.2}",
+                epoch_name,
+                s,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                box_size,
+                box_size,
+                0.0
+            )
+            .unwrap();
 
-            // 2. Compute 1D projected density along X by averaging across (Y, Z)
+            // 2. Compute 1D projected continuous density along X via Kuhn tetrahedra
             let rho_3d = sim.deposit.deposit_tetrahedra(&sim.pos, &sim.tets, sim.total_mass);
             let rho_bar = sim.total_mass / (box_size * box_size * box_size);
 
@@ -214,8 +254,9 @@ pub fn run_benchmark_tophat(out_dir: &Path, n_grid: usize, n_steps: usize) -> To
 
     let box_size = 20.0_f64; // Mpc
     let center = [0.5 * box_size, 0.5 * box_size, 0.5 * box_size];
-    let r_sphere_init = 4.0_f64; // Mpc
-    let delta_in = 0.8_f64; // Initial top-hat overdensity
+    let q_sphere_init = 5.0_f64; // Lagrangian radius of sphere in Mpc
+    let delta_in = 8.0_f64; // High top-hat overdensity delta = (rho - rhobar) / rhobar
+    let compression = (1.0 + delta_in).powf(-1.0 / 3.0); // radial compression factor
 
     let (mut pos, tets) = generate_kuhn_mesh(n_grid);
     let n_total = pos.len();
@@ -230,7 +271,8 @@ pub fn run_benchmark_tophat(out_dir: &Path, n_grid: usize, n_steps: usize) -> To
     let h0_inv_gyr = h0_kms_mpc * COSM_H_0_INV_GYR;
     let omega_m = 1.0_f64;
 
-    // Identify particles belonging to top-hat sphere and set inward perturbation
+    // Identify particles belonging to top-hat sphere, displace to establish delta_in,
+    // and assign initial outward Hubble flow: v_r(r) = 0.35 * H_0 * r > 0
     let mut is_tophat = vec![false; n_total];
     let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
 
@@ -244,25 +286,24 @@ pub fn run_benchmark_tophat(out_dir: &Path, n_grid: usize, n_steps: usize) -> To
         for k in 0..3 {
             d[k] -= box_size * (d[k] / box_size).round();
         }
-        let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        let q = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
 
-        if r <= r_sphere_init && r > 1e-6 {
+        if q <= q_sphere_init && q > 1e-6 {
             is_tophat[i] = true;
-            // Growing mode displacement and inward velocity
-            let factor_disp = -delta_in / 3.0;
-            let factor_vel = -0.5 * h0_kms_mpc * delta_in;
+            // Compress particles toward center to produce physical overdensity delta_in
+            pos[i][0] = (center[0] + compression * d[0]).rem_euclid(box_size);
+            pos[i][1] = (center[1] + compression * d[1]).rem_euclid(box_size);
+            pos[i][2] = (center[2] + compression * d[2]).rem_euclid(box_size);
 
-            pos[i][0] = (pos[i][0] + factor_disp * d[0]).rem_euclid(box_size);
-            pos[i][1] = (pos[i][1] + factor_disp * d[1]).rem_euclid(box_size);
-            pos[i][2] = (pos[i][2] + factor_disp * d[2]).rem_euclid(box_size);
-
-            vel[i][0] = (factor_vel * d[0] / r_sphere_init) / KMS_PER_MPCGYR;
-            vel[i][1] = (factor_vel * d[1] / r_sphere_init) / KMS_PER_MPCGYR;
-            vel[i][2] = (factor_vel * d[2] / r_sphere_init) / KMS_PER_MPCGYR;
+            let r_curr = compression * q;
+            let v_rad = 0.35 * h0_kms_mpc * r_curr;
+            vel[i][0] = (v_rad * (d[0] / q)) / KMS_PER_MPCGYR;
+            vel[i][1] = (v_rad * (d[1] / q)) / KMS_PER_MPCGYR;
+            vel[i][2] = (v_rad * (d[2] / q)) / KMS_PER_MPCGYR;
         }
     }
 
-    let total_mass = 5.0e13_f64; // Solar masses
+    let total_mass = 1.0e15_f64; // Solar masses
 
     let mut sim = TetPmSimulation::new(
         n_grid,
@@ -274,6 +315,7 @@ pub fn run_benchmark_tophat(out_dir: &Path, n_grid: usize, n_steps: usize) -> To
         h0_inv_gyr,
         omega_m,
     );
+    sim.cosmology_mode = crate::integrator::CosmologyMode::Static;
 
     let evol_path = out_dir.join("bench2_tophat_evolution.csv");
     let mut w_evol = BufWriter::new(File::create(&evol_path).expect("Failed to create evolution CSV"));
@@ -283,16 +325,14 @@ pub fn run_benchmark_tophat(out_dir: &Path, n_grid: usize, n_steps: usize) -> To
     )
     .unwrap();
 
+    let dtau_step = 0.25_f64; // Gyr
     let mut max_r = 0.0_f64;
     let mut t_ta = 0.0_f64;
-    let mut final_r = 0.0_f64;
-    let mut final_t = 0.0_f64;
-    let mut final_pi = 0.0_f64;
 
     let mut r_history = Vec::with_capacity(n_steps);
 
     for s in 1..=n_steps {
-        let diag = sim.step(None);
+        let diag = sim.step(Some(dtau_step));
 
         // Compute radial statistics for top-hat particles
         let mut radii = Vec::new();
@@ -348,14 +388,10 @@ pub fn run_benchmark_tophat(out_dir: &Path, n_grid: usize, n_steps: usize) -> To
         }
 
         r_history.push((s, diag.t_cosmic_gyr, r_med, r_80, vr_mean, sigma_vr, pi_disp));
-
-        final_r = r_med;
-        final_t = diag.t_cosmic_gyr;
-        final_pi = pi_disp;
     }
 
     // Write evolution with ratio to turnaround radius
-    for (s, t, r_m, r_8, v_m, s_v, pi) in r_history {
+    for (s, t, r_m, r_8, v_m, s_v, pi) in &r_history {
         let ratio = if max_r > 1e-5 { r_m / max_r } else { 1.0 };
         writeln!(
             w_evol,
@@ -365,6 +401,10 @@ pub fn run_benchmark_tophat(out_dir: &Path, n_grid: usize, n_steps: usize) -> To
         .unwrap();
     }
 
+    let final_entry = r_history.last().unwrap();
+    let final_r = final_entry.2;
+    let final_t = final_entry.1;
+    let final_pi = final_entry.6;
     let virial_ratio = if max_r > 1e-5 { final_r / max_r } else { 0.5 };
 
     println!(
@@ -667,7 +707,8 @@ pub fn run_benchmark_ramses_compare(
     let hdr = read_grafic_header(&ic_dir.join("ic_velcx")).unwrap();
     let n_grid = sheet.n_grid;
     let box_size = sheet.box_size;
-    let h0_inv_gyr = hdr.h0 * COSM_H_0_INV_GYR;
+    let h0_kms_mpc = if hdr.h0 < 2.0 { hdr.h0 * 100.0 } else { hdr.h0 };
+    let h0_inv_gyr = h0_kms_mpc * COSM_H_0_INV_GYR;
 
     let (mut pos, tets) = generate_kuhn_mesh(n_grid);
     for p in &mut pos {
@@ -702,7 +743,7 @@ pub fn run_benchmark_ramses_compare(
     // Initial scale factor and time from GRAFIC header and RAMSES baseline
     sim.a_d = hdr.astart;
     sim.a_d_prev = hdr.astart;
-    sim.t_cosmic_gyr = 0.0521;
+    sim.t_cosmic_gyr = 0.05211709; // exact start time in RAMSES smoke log
 
     let out_csv = out_dir.join("bench4_tetpm_vs_ramses.csv");
     let mut w = BufWriter::new(File::create(&out_csv).expect("Failed to create comparison CSV"));
@@ -712,10 +753,19 @@ pub fn run_benchmark_ramses_compare(
     )
     .unwrap();
 
+    // Cosmological logarithmic scale factor stepping from a_start to a_end = 1.0:
+    let a_start = hdr.astart;
+    let a_end = 1.0_f64;
+    let delta_ln_a = (a_end / a_start).ln() / n_steps as f64;
+
     let mut tetpm_history = Vec::with_capacity(n_steps);
 
     for _s in 1..=n_steps {
-        let diag = sim.step(None);
+        // Supercomoving timestep: dtau = da / (a^3 * H_D) = (exp(delta_ln_a) - 1) / (a^2 * H_D)
+        let h_d_inv_gyr = (sim.h0_inv_gyr / (sim.a_d.powf(1.5))).max(1e-4);
+        let dtau_cosmo = (delta_ln_a.exp() - 1.0) / (sim.a_d * sim.a_d * h_d_inv_gyr);
+
+        let diag = sim.step(Some(dtau_cosmo));
         tetpm_history.push(diag);
     }
 

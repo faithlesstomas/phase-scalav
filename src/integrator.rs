@@ -35,6 +35,17 @@ pub struct StepDiagnostics {
     pub total_volume: f64,
 }
 
+/// Cosmological background integration mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CosmologyMode {
+    /// Static / comoving box: a_D = 1.0, dt = dtau (for 1D plane wave and isolated tests)
+    Static,
+    /// Standard Einstein-de Sitter background: a(t) = (t/t_0)^(2/3)
+    EdS,
+    /// Full closed-loop Buchert cosmology with dynamic backreaction Q_D and curvature R_D
+    ClosedLoopBuchert,
+}
+
 /// Full TetPM phase-space sheet cosmological simulation engine.
 pub struct TetPmSimulation {
     pub n_grid: usize,
@@ -53,6 +64,7 @@ pub struct TetPmSimulation {
     pub tau_supercomoving: f64,
     pub step_count: usize,
     pub h0_inv_gyr: f64,
+    pub cosmology_mode: CosmologyMode,
 }
 
 impl TetPmSimulation {
@@ -100,6 +112,7 @@ impl TetPmSimulation {
             tau_supercomoving: 0.0,
             step_count: 0,
             h0_inv_gyr,
+            cosmology_mode: CosmologyMode::ClosedLoopBuchert,
         };
 
         // Compute initial force field
@@ -254,15 +267,35 @@ impl TetPmSimulation {
         let h_d_inv_gyr = h_d_sq.sqrt();
         let h_d_kmsmpc = h_d_inv_gyr * crate::vqza_native::KMS_PER_MPCGYR;
 
-        // Scale factor update: da_D = a_D^3 * H_D * d\tau
-        let da_d = self.a_d.powi(3) * h_d_inv_gyr * dtau;
-        self.a_d_prev = self.a_d;
-        self.a_d += da_d;
-
-        // Advance proper cosmic time: dt = a_D^2 * d\tau
-        let dt_gyr = self.a_d * self.a_d * dtau;
-        self.t_cosmic_gyr += dt_gyr;
-        self.tau_supercomoving += dtau;
+        // Scale factor & cosmic time update according to cosmology mode
+        let dt_gyr = match self.cosmology_mode {
+            CosmologyMode::Static => {
+                self.a_d = 1.0;
+                self.a_d_prev = 1.0;
+                self.t_cosmic_gyr += dtau;
+                self.tau_supercomoving += dtau;
+                dtau
+            }
+            CosmologyMode::EdS => {
+                let h_eds = (self.h0_inv_gyr / self.a_d.powf(1.5)).max(1e-6);
+                let d_ln_a = (self.a_d * self.a_d * h_eds * dtau).min(0.2);
+                self.a_d_prev = self.a_d;
+                self.a_d *= d_ln_a.exp();
+                let dt = self.a_d * self.a_d * dtau;
+                self.t_cosmic_gyr += dt;
+                self.tau_supercomoving += dtau;
+                dt
+            }
+            CosmologyMode::ClosedLoopBuchert => {
+                let d_ln_a = (self.a_d * self.a_d * h_d_inv_gyr * dtau).min(0.2);
+                self.a_d_prev = self.a_d;
+                self.a_d *= d_ln_a.exp();
+                let dt = self.a_d * self.a_d * dtau;
+                self.t_cosmic_gyr += dt;
+                self.tau_supercomoving += dtau;
+                dt
+            }
+        };
 
         // 4. TETPM DENSITY DEPOSITION & POISSON FORCES AT NEW POSITIONS
         self.recompute_forces();
@@ -292,9 +325,9 @@ impl TetPmSimulation {
             .map(|f| (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt())
             .reduce(|| 0.0, f64::max);
 
-        // Buchert Omega parameters
+        // Buchert Omega parameters evaluated at the step's expansion rate
         let h_sq = h_d_inv_gyr * h_d_inv_gyr;
-        let om_m = (self.h0_inv_gyr * self.h0_inv_gyr) / (self.a_d.powi(3) * h_sq);
+        let om_m = (self.h0_inv_gyr * self.h0_inv_gyr) / (self.a_d_prev.powi(3) * h_sq);
         let om_q = -q_backreaction / (6.0 * h_sq);
         let om_r = 1.0 - om_m - om_q;
 

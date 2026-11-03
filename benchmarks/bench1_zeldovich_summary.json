@@ -1,7 +1,7 @@
 {
-  "peak_density_pre": 1.5557,
-  "peak_density_caustic": 1.6235,
-  "peak_density_post": 1.7468,
-  "t_caustic_gyr": 3.3838,
+  "peak_density_pre": 2.0782,
+  "peak_density_caustic": 15.6231,
+  "peak_density_post": 4.5589,
+  "t_caustic_gyr": 5.0000,
   "is_density_finite": true
 }

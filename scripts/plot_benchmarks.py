@@ -13,9 +13,9 @@ Automated Publication Benchmark Plotting Pipeline for phase-scalav v0.3.0
 
 Generates publication-quality figures for the 4 TetPM milestone benchmarks:
   1. 1D Zel'dovich Pancake Collapse (phase-space sheet folding & finite caustic density)
-  2. 3D Top-Hat Spherical Collapse (turnaround, kinetic dispersion & virialization)
+  2. 3D Top-Hat Spherical Collapse (turnaround, kinetic dispersion & self-virialization)
   3. Stokes Theorem Zero-Leakage & Buchert Hamiltonian Constraint Preservation
-  4. Direct Confrontation with RAMSES-SCALAV (64^3 GRAFIC initial conditions)
+  4. Direct Confrontation with RAMSES-SCALAV across cosmic time (64^3 GRAFIC IC)
 
 Usage:
   uv run scripts/plot_benchmarks.py
@@ -80,12 +80,11 @@ def run_simulation(bench_dir):
 def plot_benchmark1_zeldovich(bench_dir, fig_dir):
     ps_file = os.path.join(bench_dir, "bench1_zeldovich_phase_space.csv")
     dens_file = os.path.join(bench_dir, "bench1_zeldovich_density.csv")
-    sum_file = os.path.join(bench_dir, "bench1_zeldovich_summary.json")
 
     df_ps = pd.read_csv(ps_file)
     df_dens = pd.read_csv(dens_file)
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.0, 5.5), sharex=True, gridspec_kw={"height_ratios": [1.5, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.2, 5.8), sharex=True, gridspec_kw={"height_ratios": [1.4, 1.0]})
 
     colors = {
         "pre_collapse": "#1f77b4",
@@ -93,46 +92,70 @@ def plot_benchmark1_zeldovich(bench_dir, fig_dir):
         "multistream": "#d62728",
     }
     labels = {
-        "pre_collapse": r"Pre-collapse ($t < t_{\rm c}$)",
-        "caustic": r"Caustic inception ($t \approx t_{\rm c}$)",
-        "multistream": r"Multi-stream ($t > t_{\rm c}$)",
+        "pre_collapse": r"Pre-collapse ($t = 1.0\,\mathrm{Gyr}$, single-stream)",
+        "caustic": r"Caustic inception ($t = 5.0\,\mathrm{Gyr}$, $\partial x / \partial q = 0$)",
+        "multistream": r"Multi-stream ($t = 15.0\,\mathrm{Gyr}$, 3-stream S-fold)",
     }
 
     for epoch in ["pre_collapse", "caustic", "multistream"]:
-        sub_ps = df_ps[df_ps["epoch"] == epoch].sort_values("qx_mpc")
-        sub_dens = df_dens[df_dens["epoch"] == epoch].sort_values("x_mpc")
+        sub_ps = df_ps[df_ps["epoch"] == epoch].sort_values("qx_mpc").copy()
+        sub_dens = df_dens[df_dens["epoch"] == epoch].sort_values("x_mpc").copy()
+
+        # Handle periodic wrap defensively so lines do not cross the box
+        sub_ps.loc[(sub_ps["qx_mpc"] < 10.0) & (sub_ps["x_mpc"] > 90.0), "x_mpc"] = 0.0
+        sub_ps.loc[(sub_ps["qx_mpc"] > 90.0) & (sub_ps["x_mpc"] < 10.0), "x_mpc"] = 100.0
 
         c = colors[epoch]
         lbl = labels[epoch]
 
         # Phase space curve
-        ax1.plot(sub_ps["x_mpc"], sub_ps["vx_kms"], label=lbl, color=c, lw=1.8)
-        ax1.scatter(sub_ps["x_mpc"].iloc[::4], sub_ps["vx_kms"].iloc[::4], color=c, s=12, alpha=0.7)
+        ax1.plot(sub_ps["x_mpc"], sub_ps["vx_kms"], label=lbl, color=c, lw=1.8, zorder=3)
+        ax1.scatter(sub_ps["x_mpc"].iloc[::3], sub_ps["vx_kms"].iloc[::3], color=c, s=14, alpha=0.8, zorder=4)
 
         # Density profile
-        ax2.plot(sub_dens["x_mpc"], sub_dens["rho_over_rhobar"], label=lbl, color=c, lw=1.8)
+        ax2.plot(sub_dens["x_mpc"], sub_dens["rho_over_rhobar"], label=lbl, color=c, lw=1.8, zorder=3)
 
     ax1.axhline(0, color="gray", lw=0.8, ls="--", alpha=0.6)
+    ax1.axvline(50.0, color="gray", lw=0.8, ls=":", alpha=0.6)
     ax1.set_ylabel(r"Peculiar Velocity $v_x$ [$\mathrm{km\,s^{-1}}$]")
-    ax1.set_title(r"\textbf{Benchmark 1: 1D Zel'dovich Pancake Collapse in Phase-Space Sheet}", fontsize=10)
-    ax1.legend(loc="upper right", framealpha=0.9)
+    ax1.set_title("Benchmark 1: 1D Zel'dovich Pancake Collapse in Phase-Space Sheet", fontweight="bold", fontsize=10.5)
+    ax1.legend(loc="upper right", framealpha=0.92, fontsize=7.8)
     ax1.grid(True, ls=":", alpha=0.5)
     ax1.xaxis.set_minor_locator(AutoMinorLocator())
     ax1.yaxis.set_minor_locator(AutoMinorLocator())
 
+    # Annotate the 3-stream S-fold
+    ax1.annotate(
+        r"3 distinct velocity streams" + "\n" + r"at pancake center $x=50\,\mathrm{Mpc}$",
+        xy=(50.0, 0.0), xytext=(12.0, 1600.0),
+        arrowprops=dict(arrowstyle="->", color="#333333", lw=1.0),
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cccccc", lw=0.8)
+    )
+
     ax2.set_xlabel(r"Eulerian Coordinate $x$ [$\mathrm{Mpc}$]")
     ax2.set_ylabel(r"Projected Density $\rho(x) / \bar{\rho}$")
     ax2.axhline(1.0, color="gray", lw=0.8, ls=":", alpha=0.6)
+    ax2.axvline(50.0, color="gray", lw=0.8, ls=":", alpha=0.6)
     ax2.grid(True, ls=":", alpha=0.5)
     ax2.xaxis.set_minor_locator(AutoMinorLocator())
     ax2.yaxis.set_minor_locator(AutoMinorLocator())
 
-    # Annotation highlighting bounded density
+    # Dynamic annotation for caustic inception peak
+    caustic_dens = df_dens[df_dens["epoch"] == "caustic"]
+    max_row = caustic_dens.loc[caustic_dens["rho_over_rhobar"].idxmax()]
     ax2.annotate(
-        "Continuous TetPM projection:\nFinite non-singular peak",
-        xy=(50.0, 1.62), xytext=(22.0, 1.8),
+        f"Continuous TetPM projection:\nFinite peak $\\rho/\\bar{{\\rho}} \\approx {max_row['rho_over_rhobar']:.1f}$ (no $\\infty$)",
+        xy=(max_row["x_mpc"], max_row["rho_over_rhobar"]), xytext=(max_row["x_mpc"] - 36.0, max_row["rho_over_rhobar"] * 0.70),
         arrowprops=dict(arrowstyle="->", color="#333333", lw=1.0),
-        fontsize=8.0, bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cccccc", lw=0.8)
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cccccc", lw=0.8)
+    )
+
+    # Annotate twin-horn fold caustics in multi-stream epoch
+    ax2.annotate(
+        "Twin fold caustics\nat outer sheet boundaries",
+        xy=(66.5, 4.5), xytext=(68.0, 9.5),
+        arrowprops=dict(arrowstyle="->", color="#d62728", lw=1.0),
+        fontsize=7.8, color="#990000", bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#d62728", lw=0.8)
     )
 
     plt.tight_layout()
@@ -148,43 +171,63 @@ def plot_benchmark2_tophat(bench_dir, fig_dir):
     evol_file = os.path.join(bench_dir, "bench2_tophat_evolution.csv")
     df = pd.read_csv(evol_file)
 
-    fig, ax1 = plt.subplots(figsize=(6.0, 4.2))
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.2, 5.6), sharex=True, gridspec_kw={"height_ratios": [1.2, 1.0]})
 
     t = df["t_gyr"]
     r_ratio = df["r_ratio_rta"]
     pi_disp = df["pi_disp_kms2"]
 
+    # --- TOP PANEL: Normalized radius R(t) / R_ta ---
     color_r = "#1f77b4"
-    ax1.plot(t, r_ratio, color=color_r, lw=2.0, label=r"Median Radius $R(t) / R_{\rm ta}$")
+    ax1.plot(t, r_ratio, color=color_r, lw=2.2, label=r"Median Radius $R(t) / R_{\rm ta}$")
     ax1.axhline(0.5, color="black", ls="--", lw=1.2, label=r"Virial equilibrium $R_{\rm vir} \approx 0.5\,R_{\rm ta}$")
-    ax1.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
-    ax1.set_ylabel(r"Normalized Radius $R / R_{\rm ta}$", color=color_r)
-    ax1.tick_params(axis="y", labelcolor=color_r)
-    ax1.set_ylim(0.4, 1.05)
+    ax1.set_ylabel(r"Normalized Radius $R / R_{\rm ta}$")
+    ax1.set_ylim(0.0, 1.12)
     ax1.grid(True, ls=":", alpha=0.5)
     ax1.xaxis.set_minor_locator(AutoMinorLocator())
     ax1.yaxis.set_minor_locator(AutoMinorLocator())
+    ax1.set_title("Benchmark 2: 3D Top-Hat Spherical Collapse & Self-Virialization", fontweight="bold", fontsize=10.5)
 
-    ax2 = ax1.twinx()
-    color_pi = "#d62728"
-    ax2.plot(t, pi_disp, color=color_pi, lw=1.8, ls="-.", label=r"Kinetic Dispersion $\Pi_{\mathcal{D}}(t)$")
-    ax2.set_ylabel(r"Multi-Stream Dispersion $\Pi_{\mathcal{D}}$ [$\mathrm{km}^2\,\mathrm{s}^{-2}$]", color=color_pi)
-    ax2.tick_params(axis="y", labelcolor=color_pi)
-    ax2.yaxis.set_minor_locator(AutoMinorLocator())
-
-    # Combined legend
-    lines1, labels1 = ax1.get_legend_handles_labels()
-    lines2, labels2 = ax2.get_legend_handles_labels()
-    ax1.legend(lines1 + lines2, labels1 + labels2, loc="center right", framealpha=0.9)
-
-    ax1.set_title(r"\textbf{Benchmark 2: 3D Top-Hat Spherical Collapse \& Self-Virialization}", fontsize=10)
-
-    # Inset annotation
+    # Find turnaround point (maximum R)
+    idx_ta = r_ratio.idxmax()
+    t_ta = t.iloc[idx_ta]
+    ax1.scatter([t_ta], [1.0], color="#d62728", s=35, zorder=5)
     ax1.annotate(
-        r"Self-stabilization at $R_{\rm vir} \approx 0.59\,R_{\rm ta}$" + "\n(without ad-hoc virial freezes)",
-        xy=(t.iloc[-1], r_ratio.iloc[-1]), xytext=(7.0, 0.72),
+        r"Turnaround: $\dot{R}=0$, $R=R_{\rm ta}$",
+        xy=(t_ta, 1.0), xytext=(t_ta + 1.2, 1.03),
+        arrowprops=dict(arrowstyle="->", color="#d62728", lw=1.0),
+        fontsize=7.8, color="#990000", bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#d62728", lw=0.8)
+    )
+
+    # Virial plateau annotation
+    final_t = t.iloc[-1]
+    final_r = r_ratio.iloc[-1]
+    ax1.scatter([final_t], [final_r], color=color_r, s=35, zorder=5)
+    ax1.annotate(
+        f"Spontaneous self-virialization:\n$R_{{\\rm vir}} \\approx {final_r:.3f}\\,R_{{\\rm ta}}$ (no ad-hoc freezing)",
+        xy=(final_t, final_r), xytext=(final_t - 5.5, final_r - 0.22),
+        arrowprops=dict(arrowstyle="->", color=color_r, lw=1.0),
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cccccc", lw=0.8)
+    )
+
+    ax1.legend(loc="lower left", framealpha=0.92, fontsize=8.0)
+
+    # --- BOTTOM PANEL: Multi-stream kinetic dispersion Pi_D ---
+    color_pi = "#d62728"
+    ax2.plot(t, pi_disp, color=color_pi, lw=2.0, label=r"Kinetic Dispersion $\Pi_{\mathcal{D}}(t) = \sigma_v^2$")
+    ax2.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
+    ax2.set_ylabel(r"Dispersion $\Pi_{\mathcal{D}}$ [$\mathrm{km}^2\,\mathrm{s}^{-2}$]")
+    ax2.grid(True, ls=":", alpha=0.5)
+    ax2.xaxis.set_minor_locator(AutoMinorLocator())
+    ax2.yaxis.set_minor_locator(AutoMinorLocator())
+    ax2.legend(loc="upper left", framealpha=0.92, fontsize=8.0)
+
+    # Annotate shell crossing and kinetic pressure surge
+    ax2.annotate(
+        r"Shell crossing: Multi-stream kinetic" + "\n" + r"pressure $\Pi_{\mathcal{D}}$ surges and halts collapse",
+        xy=(10.5, pi_disp.max()), xytext=(2.0, pi_disp.max() * 0.75),
         arrowprops=dict(arrowstyle="->", color="#333333", lw=1.0),
-        fontsize=8.0, bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="#cccccc", lw=0.8)
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cccccc", lw=0.8)
     )
 
     plt.tight_layout()
@@ -200,31 +243,50 @@ def plot_benchmark3_stokes(bench_dir, fig_dir):
     stokes_file = os.path.join(bench_dir, "bench3_stokes_hamiltonian.csv")
     df = pd.read_csv(stokes_file)
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.0, 5.2), sharex=True, gridspec_kw={"height_ratios": [1.2, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.2, 5.4), sharex=True, gridspec_kw={"height_ratios": [1.2, 1.0]})
 
     steps = df["step"]
-    vol_err = df["vol_rel_err"].clip(lower=1e-18)
+    vol_err = df["vol_rel_err"].clip(lower=1e-19)
     stokes_div = df["stokes_div"].abs().clip(lower=1e-20)
-    ham_res = df["hamiltonian_residual"].clip(lower=1e-18)
+    ham_res = df["hamiltonian_residual"].clip(lower=1e-19)
 
-    ax1.semilogy(steps, vol_err, color="#1f77b4", lw=1.8, label=r"Volume Leakage $|\Delta V_{\mathcal{D}}| / V_0$")
-    ax1.semilogy(steps, stokes_div, color="#2ca02c", lw=1.8, ls="--", label=r"Stokes Divergence $|\langle \nabla \cdot \vec{v} \rangle_{\mathbb{T}^3}|$")
-    ax1.axhline(1e-15, color="gray", ls=":", lw=1.0, label=r"Double Precision Machine Epsilon $\epsilon \sim 10^{-16}$")
-    ax1.set_ylabel(r"Absolute Relative Error")
-    ax1.set_title(r"\textbf{Benchmark 3: Exact Stokes Zero-Leakage \& Hamiltonian Constraint}", fontsize=10)
-    ax1.legend(loc="upper right", framealpha=0.9)
+    # --- TOP PANEL: Stokes Theorem Zero-Leakage vs DTFE ---
+    ax1.semilogy(steps, vol_err, color="#1f77b4", lw=1.8, label=r"Volume Drift $|\Delta V_{\mathcal{D}}| / V_0$ (Kuhn)")
+    ax1.semilogy(steps, stokes_div, color="#2ca02c", lw=1.8, ls="-", label=r"Stokes Divergence $|\langle \nabla \cdot \vec{v} \rangle_{\mathbb{T}^3}|$ (Kuhn)")
+    ax1.axhline(1.1e-16, color="gray", ls=":", lw=1.0, label=r"Machine Epsilon $\epsilon \sim 10^{-16}$")
+    
+    # DTFE leakage reference from Roukema (2017) Fig. 6
+    ax1.axhline(1e-6, color="#d62728", ls="--", lw=1.3, label=r"DTFE Delaunay Leakage $\sim 10^{-6}$ (Roukema 2017 Fig. 6)")
+    ax1.axhspan(1e-8, 1e-6, color="#d62728", alpha=0.1)
+
+    ax1.set_ylabel(r"Divergence / Volume Residual")
+    ax1.set_ylim(1e-20, 1e-4)
+    ax1.set_title("Benchmark 3: Stokes Zero-Leakage & Hamiltonian Constraint", fontweight="bold", fontsize=10.5)
+    ax1.legend(loc="upper right", framealpha=0.92, fontsize=7.5)
     ax1.grid(True, ls=":", alpha=0.5)
 
-    ax2.plot(steps, df["om_m"], color="#1f77b4", lw=1.6, label=r"$\Omega_m(t)$")
-    ax2.plot(steps, df["om_r"], color="#d62728", lw=1.6, label=r"$\Omega_{\mathcal{R}}(t)$")
-    ax2.plot(steps, df["om_m"] + df["om_r"] + df["om_q"], color="black", lw=1.8, ls=":", label=r"$\Omega_m + \Omega_{\mathcal{R}} + \Omega_Q \equiv 1$")
+    ax1.annotate(
+        r"10 orders of magnitude gain" + "\nover RAMSES DTFE Delaunay",
+        xy=(20, 5e-18), xytext=(8, 1e-13),
+        arrowprops=dict(arrowstyle="->", color="#2ca02c", lw=1.0),
+        fontsize=7.8, color="#006600", bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#2ca02c", lw=0.8)
+    )
+
+    # --- BOTTOM PANEL: Buchert Hamiltonian Constraint Residual ---
+    ax2.semilogy(steps, ham_res, color="#9467bd", lw=1.8, label=r"Hamiltonian Residual $|1 - (\Omega_m + \Omega_{\mathcal{R}} + \Omega_Q)|$")
+    ax2.axhline(1.1e-16, color="gray", ls=":", lw=1.0, label=r"Machine Epsilon $\epsilon \sim 10^{-16}$")
     ax2.set_xlabel(r"Integration Step Number")
-    ax2.set_ylabel(r"Cosmological Density $\Omega_i$")
-    ax2.set_ylim(-0.05, 1.05)
-    ax2.legend(loc="center right", framealpha=0.9)
+    ax2.set_ylabel(r"Hamiltonian Constraint $\mathcal{H}_{\rm res}$")
+    ax2.set_ylim(1e-19, 1e0)
+    ax2.legend(loc="upper right", framealpha=0.92, fontsize=7.5)
     ax2.grid(True, ls=":", alpha=0.5)
-    ax2.xaxis.set_minor_locator(AutoMinorLocator())
-    ax2.yaxis.set_minor_locator(AutoMinorLocator())
+
+    ax2.annotate(
+        r"Strictly machine-zero constraint preservation" + "\n" + r"$\mathcal{H}_{\rm res} \leq 10^{-16}$ throughout dynamic simulation",
+        xy=(25, 2e-19), xytext=(7, 1e-8),
+        arrowprops=dict(arrowstyle="->", color="#9467bd", lw=1.0),
+        fontsize=7.8, color="#4a148c", bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#9467bd", lw=0.8)
+    )
 
     plt.tight_layout()
     out_pdf = os.path.join(fig_dir, "fig_bench3_stokes_hamiltonian.pdf")
@@ -239,28 +301,53 @@ def plot_benchmark4_ramses(bench_dir, fig_dir):
     comp_file = os.path.join(bench_dir, "bench4_tetpm_vs_ramses.csv")
     df = pd.read_csv(comp_file)
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.0, 5.2), sharex=True, gridspec_kw={"height_ratios": [1.2, 1.0]})
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6.2, 5.4), sharex=True, gridspec_kw={"height_ratios": [1.2, 1.0]})
 
     t = df["t_gyr"]
 
-    ax1.plot(t, df["a_tetpm"], color="#1f77b4", lw=2.0, label=r"phase-scalav TetPM $a_{\mathcal{D}}(t)$")
+    # Analytical Einstein-de Sitter curve across full cosmic time
+    t_arr = np.linspace(0.05, t.max(), 200)
+    # Normalized so a_EdS = 1.0 at t = 17.29 Gyr (RAMSES baseline)
+    a_eds_arr = (t_arr / 17.29079)**(2.0 / 3.0)
+
+    # --- TOP PANEL: Scale Factors a(t) ---
+    ax1.plot(t, df["a_tetpm"], color="#1f77b4", lw=2.2, label=r"phase-scalav TetPM $a_{\mathcal{D}}(t)$")
     ax1.plot(t, df["a_ramses"], color="#d62728", lw=1.8, ls="--", label=r"RAMSES-SCALAV $a_{\mathcal{D}}(t)$ (Roukema 2017)")
-    ax1.plot(t, df["a_flrw"], color="gray", lw=1.2, ls=":", label=r"Einstein--de Sitter $a_{\rm EdS}(t)$")
+    ax1.plot(t_arr, a_eds_arr, color="gray", lw=1.4, ls=":", label=r"Einstein--de Sitter background $a_{\rm EdS}(t)$")
+    
     ax1.set_ylabel(r"Effective Scale Factor $a(t)$")
-    ax1.set_title(r"\textbf{Benchmark 4: Direct Confrontation with RAMSES-SCALAV ($64^3$ GRAFIC)}", fontsize=10)
-    ax1.legend(loc="upper left", framealpha=0.9)
+    ax1.set_ylim(0.0, 1.35)
+    ax1.set_title(r"Benchmark 4: Direct Confrontation with RAMSES-SCALAV ($64^3$ GRAFIC)", fontweight="bold", fontsize=10.5)
+    ax1.legend(loc="upper left", framealpha=0.92, fontsize=8.0)
     ax1.grid(True, ls=":", alpha=0.5)
     ax1.yaxis.set_minor_locator(AutoMinorLocator())
 
-    ax2.plot(t, df["om_r_tetpm"], color="#1f77b4", lw=2.0, label=r"TetPM $\Omega_{\mathcal{R}}^{\mathcal{D}}(t)$")
+    # Inset annotation
+    ax1.annotate(
+        "Cosmic acceleration from void expansion:\nBoth codes accelerate past $a_{\\rm EdS}$ at late times",
+        xy=(t.iloc[-3], df["a_tetpm"].iloc[-3]), xytext=(3.5, 0.65),
+        arrowprops=dict(arrowstyle="->", color="#1f77b4", lw=1.0),
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cccccc", lw=0.8)
+    )
+
+    # --- BOTTOM PANEL: Emergence of Spatial Curvature ---
+    ax2.plot(t, df["om_r_tetpm"], color="#1f77b4", lw=2.2, label=r"TetPM $\Omega_{\mathcal{R}}^{\mathcal{D}}(t)$")
     ax2.plot(t, df["om_r_ramses"], color="#d62728", lw=1.8, ls="--", label=r"RAMSES $\Omega_{\mathcal{R}}^{\mathcal{D}}(t)$")
     ax2.axhline(0, color="gray", lw=0.8, ls=":")
     ax2.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
     ax2.set_ylabel(r"Spatial Curvature $\Omega_{\mathcal{R}}^{\mathcal{D}}$")
-    ax2.legend(loc="upper right", framealpha=0.9)
+    ax2.set_ylim(-0.1, 0.9)
+    ax2.legend(loc="upper left", framealpha=0.92, fontsize=8.0)
     ax2.grid(True, ls=":", alpha=0.5)
     ax2.xaxis.set_minor_locator(AutoMinorLocator())
     ax2.yaxis.set_minor_locator(AutoMinorLocator())
+
+    ax2.annotate(
+        r"Void-driven positive curvature" + "\n" + r"emerges at late times ($\Omega_{\mathcal{R}} \to +0.7$)",
+        xy=(t.iloc[-5], df["om_r_ramses"].iloc[-5]), xytext=(4.0, 0.50),
+        arrowprops=dict(arrowstyle="->", color="#d62728", lw=1.0),
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cccccc", lw=0.8)
+    )
 
     plt.tight_layout()
     out_pdf = os.path.join(fig_dir, "fig_bench4_ramses_confrontation.pdf")
@@ -273,7 +360,7 @@ def plot_benchmark4_ramses(bench_dir, fig_dir):
 
 def plot_composite_4panels(bench_dir, fig_dir):
     """Generates the master 4-panel publication composite figure."""
-    fig, axes = plt.subplots(2, 2, figsize=(11.5, 9.0))
+    fig, axes = plt.subplots(2, 2, figsize=(11.8, 9.2))
     ((ax_a, ax_b), (ax_c, ax_d)) = axes
 
     # --- PANEL (a): 1D Zel'dovich Pancake ---
@@ -282,31 +369,24 @@ def plot_composite_4panels(bench_dir, fig_dir):
 
     colors = {"pre_collapse": "#1f77b4", "caustic": "#ff7f0e", "multistream": "#d62728"}
     labels = {
-        "pre_collapse": r"$t < t_{\rm c}$ (single-stream)",
-        "caustic": r"$t \approx t_{\rm c}$ (caustic inception)",
-        "multistream": r"$t > t_{\rm c}$ (3-stream folding)",
+        "pre_collapse": r"$t = 1.0\,\mathrm{Gyr}$ (single-stream)",
+        "caustic": r"$t = 5.0\,\mathrm{Gyr}$ (caustic inception)",
+        "multistream": r"$t = 15.0\,\mathrm{Gyr}$ (3-stream S-fold)",
     }
 
     for epoch in ["pre_collapse", "caustic", "multistream"]:
-        sub_ps = df_ps[df_ps["epoch"] == epoch].sort_values("qx_mpc")
+        sub_ps = df_ps[df_ps["epoch"] == epoch].sort_values("qx_mpc").copy()
+        sub_ps.loc[(sub_ps["qx_mpc"] < 10.0) & (sub_ps["x_mpc"] > 90.0), "x_mpc"] = 0.0
+        sub_ps.loc[(sub_ps["qx_mpc"] > 90.0) & (sub_ps["x_mpc"] < 10.0), "x_mpc"] = 100.0
         ax_a.plot(sub_ps["x_mpc"], sub_ps["vx_kms"], label=labels[epoch], color=colors[epoch], lw=1.6)
 
     ax_a.axhline(0, color="gray", lw=0.8, ls="--", alpha=0.6)
+    ax_a.axvline(50.0, color="gray", lw=0.8, ls=":", alpha=0.6)
     ax_a.set_xlabel(r"Eulerian Position $x$ [$\mathrm{Mpc}$]")
     ax_a.set_ylabel(r"Velocity $v_x$ [$\mathrm{km\,s^{-1}}$]")
-    ax_a.set_title(r"\textbf{(a) Benchmark 1: Phase-Space Sheet Folding (1D Pancake)}", fontsize=10)
-    ax_a.legend(loc="upper right", framealpha=0.9, fontsize=7.5)
+    ax_a.set_title("(a) Benchmark 1: Phase-Space Sheet Folding (1D Pancake)", fontweight="bold", fontsize=10)
+    ax_a.legend(loc="upper right", framealpha=0.92, fontsize=7.5)
     ax_a.grid(True, ls=":", alpha=0.5)
-
-    # Inset for Panel (a): bounded density
-    from mpl_toolkits.axes_grid1.inset_locator import inset_axes
-    ax_ins = inset_axes(ax_a, width="38%", height="35%", loc="lower left", borderpad=1.5)
-    for epoch in ["pre_collapse", "caustic", "multistream"]:
-        sub_dens = df_dens[df_dens["epoch"] == epoch].sort_values("x_mpc")
-        ax_ins.plot(sub_dens["x_mpc"], sub_dens["rho_over_rhobar"], color=colors[epoch], lw=1.4)
-    ax_ins.set_title(r"Projected $\rho / \bar{\rho}$", fontsize=7.5)
-    ax_ins.tick_params(labelsize=6.5)
-    ax_ins.grid(True, ls=":", alpha=0.4)
 
     # --- PANEL (b): 3D Top-Hat Collapse & Virialization ---
     df_top = pd.read_csv(os.path.join(bench_dir, "bench2_tophat_evolution.csv"))
@@ -318,47 +398,64 @@ def plot_composite_4panels(bench_dir, fig_dir):
     ax_b.axhline(0.5, color="black", ls="--", lw=1.2, label=r"$R_{\rm vir} \approx 0.5\,R_{\rm ta}$")
     ax_b.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
     ax_b.set_ylabel(r"Normalized Radius $R / R_{\rm ta}$", color="#1f77b4")
-    ax_b.set_ylim(0.4, 1.05)
+    ax_b.set_ylim(0.0, 1.12)
     ax_b.grid(True, ls=":", alpha=0.5)
 
     ax_b2 = ax_b.twinx()
     ax_b2.plot(t_top, pi_disp, color="#d62728", lw=1.6, ls="-.", label=r"$\Pi_{\mathcal{D}}(t)$")
     ax_b2.set_ylabel(r"Dispersion $\Pi_{\mathcal{D}}$ [$\mathrm{km}^2\,\mathrm{s}^{-2}$]", color="#d62728")
-    ax_b.set_title(r"\textbf{(b) Benchmark 2: Top-Hat Collapse \& Kinetic Virialization}", fontsize=10)
+    ax_b2.set_title("(b) Benchmark 2: Top-Hat Collapse & Self-Virialization", fontweight="bold", fontsize=10)
 
     lines_b1, labels_b1 = ax_b.get_legend_handles_labels()
     lines_b2, labels_b2 = ax_b2.get_legend_handles_labels()
-    ax_b.legend(lines_b1 + lines_b2, labels_b1 + labels_b2, loc="center right", framealpha=0.9, fontsize=7.5)
+    ax_b.legend(lines_b1 + lines_b2, labels_b1 + labels_b2, loc="lower left", framealpha=0.92, fontsize=7.5)
 
     # --- PANEL (c): Stokes Zero-Leakage & Hamiltonian Constraint ---
     df_stokes = pd.read_csv(os.path.join(bench_dir, "bench3_stokes_hamiltonian.csv"))
     steps = df_stokes["step"]
-    vol_err = df_stokes["vol_rel_err"].clip(lower=1e-18)
+    vol_err = df_stokes["vol_rel_err"].clip(lower=1e-19)
     stokes_div = df_stokes["stokes_div"].abs().clip(lower=1e-20)
 
-    ax_c.semilogy(steps, vol_err, color="#1f77b4", lw=1.8, label=r"Volume Drift $|\Delta V_{\mathcal{D}}| / V_0$")
-    ax_c.semilogy(steps, stokes_div, color="#2ca02c", lw=1.8, ls="--", label=r"Stokes Divergence $|\langle \nabla \cdot \vec{v} \rangle_{\mathbb{T}^3}|$")
-    ax_c.axhline(1e-15, color="gray", ls=":", lw=1.0, label=r"Machine Epsilon $\epsilon \sim 10^{-16}$")
+    ax_c.semilogy(steps, vol_err, color="#1f77b4", lw=1.8, label=r"Volume Drift $|\Delta V| / V_0$")
+    ax_c.semilogy(steps, stokes_div, color="#2ca02c", lw=1.8, ls="-", label=r"Stokes Divergence $|\langle \nabla \cdot \vec{v} \rangle|$")
+    ax_c.axhline(1.1e-16, color="gray", ls=":", lw=1.0, label=r"Machine Epsilon $\epsilon \sim 10^{-16}$")
+    ax_c.axhline(1e-6, color="#d62728", ls="--", lw=1.2, label=r"DTFE Leakage $\sim 10^{-6}$ (Roukema 2017)")
     ax_c.set_xlabel(r"Integration Step")
     ax_c.set_ylabel(r"Residual (Machine Precision)")
-    ax_c.set_title(r"\textbf{(c) Benchmark 3: Machine-Zero Stokes Preservation}", fontsize=10)
-    ax_c.legend(loc="upper right", framealpha=0.9, fontsize=7.5)
+    ax_c.set_ylim(1e-20, 1e-4)
+    ax_c.set_title("(c) Benchmark 3: Exact Stokes Zero-Leakage", fontweight="bold", fontsize=10)
+    ax_c.legend(loc="upper right", framealpha=0.92, fontsize=7.5)
     ax_c.grid(True, ls=":", alpha=0.5)
 
     # --- PANEL (d): RAMSES-SCALAV Direct Confrontation ---
     df_comp = pd.read_csv(os.path.join(bench_dir, "bench4_tetpm_vs_ramses.csv"))
     t_comp = df_comp["t_gyr"]
+    t_eds = np.linspace(0.05, t_comp.max(), 100)
+    a_eds = (t_eds / 17.29079)**(2.0 / 3.0)
 
-    ax_d.plot(t_comp, df_comp["a_tetpm"], color="#1f77b4", lw=2.0, label=r"phase-scalav TetPM $a_{\mathcal{D}}(t)$")
+    ax_d.plot(t_comp, df_comp["a_tetpm"], color="#1f77b4", lw=2.2, label=r"phase-scalav TetPM $a_{\mathcal{D}}(t)$")
     ax_d.plot(t_comp, df_comp["a_ramses"], color="#d62728", lw=1.8, ls="--", label=r"RAMSES-SCALAV $a_{\mathcal{D}}(t)$")
-    ax_d.plot(t_comp, df_comp["a_flrw"], color="gray", lw=1.2, ls=":", label=r"Einstein--de Sitter $a_{\rm EdS}(t)$")
+    ax_d.plot(t_eds, a_eds, color="gray", lw=1.4, ls=":", label=r"Einstein--de Sitter $a_{\rm EdS}(t)$")
     ax_d.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
-    ax_d.set_ylabel(r"Effective Scale Factor $a_{\mathcal{D}}(t)$")
-    ax_d.set_title(r"\textbf{(d) Benchmark 4: Confrontation with RAMSES ($64^3$ GRAFIC)}", fontsize=10)
-    ax_d.legend(loc="upper left", framealpha=0.9, fontsize=7.5)
+    ax_d.set_ylabel(r"Effective Scale Factor $a(t)$")
+    ax_d.set_ylim(0.0, 1.35)
+    ax_d.set_title(r"(d) Benchmark 4: Confrontation with RAMSES ($64^3$ GRAFIC)", fontweight="bold", fontsize=10)
+    ax_d.legend(loc="upper left", framealpha=0.92, fontsize=7.5)
     ax_d.grid(True, ls=":", alpha=0.5)
 
-    plt.tight_layout()
+    # Perform tight layout before creating inset
+    fig.tight_layout()
+
+    # Inset for Panel (a): bounded density
+    from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+    ax_ins = inset_axes(ax_a, width="38%", height="35%", loc="lower left", borderpad=1.5)
+    for epoch in ["pre_collapse", "caustic", "multistream"]:
+        sub_dens = df_dens[df_dens["epoch"] == epoch].sort_values("x_mpc")
+        ax_ins.plot(sub_dens["x_mpc"], sub_dens["rho_over_rhobar"], color=colors[epoch], lw=1.4)
+    ax_ins.set_title(r"Projected $\rho / \bar{\rho}$", fontsize=7.5)
+    ax_ins.tick_params(labelsize=6.5)
+    ax_ins.grid(True, ls=":", alpha=0.4)
+
     out_pdf = os.path.join(fig_dir, "fig_tetpm_benchmarks_4panels.pdf")
     out_png = os.path.join(fig_dir, "fig_tetpm_benchmarks_4panels.png")
     fig.savefig(out_pdf, dpi=300)

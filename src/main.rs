@@ -1459,9 +1459,9 @@ fn main() {
                 Path::new("/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")
             };
             let n_steps = if args.len() >= 6 {
-                args[5].parse::<usize>().unwrap_or(40)
+                args[5].parse::<usize>().unwrap_or(60)
             } else {
-                40
+                60
             };
             run_benchmark_ramses_compare(ic_dir, log_path, out_dir, n_steps);
         }
@@ -1489,7 +1489,7 @@ fn main() {
             run_benchmark_zeldovich(out_dir, 64, 30);
             run_benchmark_tophat(out_dir, 32, 50);
             run_benchmark_stokes_hamilton(out_dir, 32, 40);
-            run_benchmark_ramses_compare(ic_dir, log_path, out_dir, 40);
+            run_benchmark_ramses_compare(ic_dir, log_path, out_dir, 60);
             println!("============================================================");
             println!(" All 4 Benchmarks completed in {:.2} s!", t0.elapsed().as_secs_f64());
             println!("============================================================");
