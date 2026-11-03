@@ -8,4 +8,5 @@ pub mod poisson;
 pub mod sheet;
 pub mod vqza_native;
 pub mod watershed;
+pub mod apsd;
 pub mod benchmarks;

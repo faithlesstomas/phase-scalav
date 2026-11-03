@@ -33,6 +33,9 @@ pub struct StepDiagnostics {
     pub max_velocity_kms: f64,
     pub max_accel: f64,
     pub total_volume: f64,
+    pub apsd_refined_tets: usize,
+    pub apsd_sub_tets: usize,
+    pub apsd_max_depth: usize,
 }
 
 /// Cosmological background integration mode.
@@ -65,6 +68,8 @@ pub struct TetPmSimulation {
     pub step_count: usize,
     pub h0_inv_gyr: f64,
     pub cosmology_mode: CosmologyMode,
+    pub apsd: crate::apsd::ApsdConfig,
+    pub last_apsd_stats: crate::apsd::ApsdStats,
 }
 
 impl TetPmSimulation {
@@ -113,6 +118,8 @@ impl TetPmSimulation {
             step_count: 0,
             h0_inv_gyr,
             cosmology_mode: CosmologyMode::ClosedLoopBuchert,
+            apsd: crate::apsd::ApsdConfig::disabled(),
+            last_apsd_stats: Default::default(),
         };
 
         // Compute initial force field
@@ -140,10 +147,16 @@ impl TetPmSimulation {
 
     /// Recomputes the density grid via TetPM deposition and solves the Poisson equation
     /// with closed-loop Buchert scale factor coupling a_D(t)^2.
+    /// Supports optional Adaptive Phase-Space Density (APSD) refinement.
     pub fn recompute_forces(&mut self) {
-        let rho_grid = self
-            .deposit
-            .deposit_tetrahedra(&self.pos, &self.tets, self.total_mass);
+        let (rho_grid, stats) = self.deposit.deposit_tetrahedra_apsd(
+            &self.pos,
+            Some(&self.vel),
+            &self.tets,
+            self.total_mass,
+            &self.apsd,
+        );
+        self.last_apsd_stats = stats;
 
         let (_, gx, gy, gz) = self
             .poisson
@@ -346,6 +359,9 @@ impl TetPmSimulation {
             max_velocity_kms: (max_vel / self.a_d.max(1e-4)) * crate::vqza_native::KMS_PER_MPCGYR,
             max_accel,
             total_volume: vol_curr,
+            apsd_refined_tets: self.last_apsd_stats.refined_tets,
+            apsd_sub_tets: self.last_apsd_stats.sub_tets_generated,
+            apsd_max_depth: self.last_apsd_stats.max_depth_reached,
         }
     }
 }

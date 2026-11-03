@@ -37,7 +37,7 @@ fn print_usage() {
     println!("  --compare-log <log>                         Replay RAMSES invariants through libinhomog");
     println!("  --paper-suite <ic_dir> <out_dir> <tag> [ramses_log] [min_cells]");
     println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
-    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size]");
+    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd]");
     println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
     println!("  --bench-all <out_dir> [ic_dir] [ramses_log] Run full 4-benchmark suite and export publication CSVs");
     println!("  --bench-zeldovich <out_dir> [n_grid] [steps] Run Benchmark 1 (1D Zel'dovich Pancake collapse)");
@@ -1164,12 +1164,21 @@ fn run_tetpm_simulation(
     tag: &str,
     n_steps: usize,
     custom_box_size: Option<f64>,
+    apsd: phase_scalav::apsd::ApsdConfig,
 ) {
     fs::create_dir_all(out_dir).expect("Failed to create output directory");
     println!("==================================================================");
     println!(" Running phase-scalav TetPM N-body Simulation (v0.3.0)           ");
     println!(" Closed-loop Buchert cosmology (no rigid FLRW background metric) ");
     println!(" IC: {:?} | Tag: {} | Steps: {}", ic_dir, tag, n_steps);
+    if apsd.enabled {
+        println!(
+            " APSD (Adaptive Phase-Space Density): ENABLED (thresh = {:.2}, max_depth = {})",
+            apsd.edge_threshold, apsd.max_depth
+        );
+    } else {
+        println!(" APSD (Adaptive Phase-Space Density): DISABLED (static Kuhn simplicial mesh)");
+    }
     println!("==================================================================");
 
     let t_start = Instant::now();
@@ -1220,15 +1229,17 @@ fn run_tetpm_simulation(
         hdr.omegam,
     );
 
+    sim.apsd = apsd;
     sim.a_d = hdr.astart;
     sim.a_d_prev = hdr.astart;
     sim.t_cosmic_gyr = 0.0521;
+    sim.recompute_forces();
 
     let history_path = out_dir.join(format!("{}_tetpm_history.csv", tag));
     let mut w_hist = BufWriter::new(File::create(&history_path).expect("Failed to create history CSV"));
     writeln!(
         w_hist,
-        "step,t_cosmic_gyr,tau_supercomoving,dtau,dt_gyr,a_d,h_d_kmsmpc,om_m,om_r,max_vel_kms,max_accel,total_vol"
+        "step,t_cosmic_gyr,tau_supercomoving,dtau,dt_gyr,a_d,h_d_kmsmpc,om_m,om_r,max_vel_kms,max_accel,total_vol,apsd_refined_tets,apsd_sub_tets,apsd_max_depth"
     )
     .unwrap();
 
@@ -1236,7 +1247,7 @@ fn run_tetpm_simulation(
         let diag = sim.step(None);
         writeln!(
             w_hist,
-            "{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6},{:.4},{:.4},{:.4},{:.4},{:.6e},{:.6e}",
+            "{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6},{:.4},{:.4},{:.4},{:.4},{:.6e},{:.6e},{},{},{}",
             diag.step,
             diag.t_cosmic_gyr,
             diag.tau_supercomoving,
@@ -1248,12 +1259,15 @@ fn run_tetpm_simulation(
             diag.om_r,
             diag.max_velocity_kms,
             diag.max_accel,
-            diag.total_volume
+            diag.total_volume,
+            diag.apsd_refined_tets,
+            diag.apsd_sub_tets,
+            diag.apsd_max_depth
         )
         .unwrap();
 
         if step % 5 == 0 || step == 1 || step == n_steps {
-            println!(
+            print!(
                 "Step {:4} | t = {:6.3} Gyr | a_D = {:6.4} | H_D = {:6.2} km/s/Mpc | Om_R = {:+6.3} | max_v = {:6.1} km/s",
                 diag.step,
                 diag.t_cosmic_gyr,
@@ -1262,6 +1276,10 @@ fn run_tetpm_simulation(
                 diag.om_r,
                 diag.max_velocity_kms
             );
+            if apsd.enabled && diag.apsd_refined_tets > 0 {
+                print!(" | APSD: {} ref (depth {})", diag.apsd_refined_tets, diag.apsd_max_depth);
+            }
+            println!();
         }
     }
 
@@ -1370,23 +1388,33 @@ fn main() {
         }
         "--tetpm" => {
             if args.len() < 5 {
-                eprintln!("Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc]");
+                eprintln!(
+                    "Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd]"
+                );
                 return;
             }
             let ic_dir = Path::new(&args[2]);
             let out_dir = Path::new(&args[3]);
             let tag = &args[4];
-            let n_steps = if args.len() >= 6 {
+            let n_steps = if args.len() >= 6 && !args[5].starts_with("--") {
                 args[5].parse::<usize>().unwrap_or(20)
             } else {
                 20
             };
-            let custom_box_size = if args.len() >= 7 {
+            let custom_box_size = if args.len() >= 7 && !args[6].starts_with("--") {
                 args[6].parse::<f64>().ok()
             } else {
                 None
             };
-            run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size);
+
+            let mut apsd = phase_scalav::apsd::ApsdConfig::disabled();
+            if let Some(pos) = args.iter().position(|a| a == "--enable-apsd") {
+                let thresh = args.get(pos + 1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(2.0);
+                let depth = args.get(pos + 2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(2);
+                apsd = phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
+            }
+
+            run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size, apsd);
         }
         "--bench-zeldovich" => {
             let out_dir = if args.len() >= 3 {
