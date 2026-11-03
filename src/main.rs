@@ -1281,6 +1281,11 @@ fn run_tetpm_simulation(
             }
             println!();
         }
+
+        if diag.a_d >= 1.05 {
+            println!("==> Reached present epoch (a_D = {:.4} >= 1.05) at step {}. Stopping simulation.", diag.a_d, step);
+            break;
+        }
     }
 
     let elapsed = t_start.elapsed().as_secs_f64();
