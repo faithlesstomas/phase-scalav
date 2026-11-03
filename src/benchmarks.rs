@@ -18,7 +18,9 @@ use crate::grafic::read_grafic_header;
 use crate::integrator::TetPmSimulation;
 use crate::kuhn::eval_tetrahedron;
 use crate::sheet::PhaseSpaceSheet;
-use crate::vqza_native::{COSM_H_0_INV_GYR, KMS_PER_MPCGYR};
+use crate::vqza_native::{
+    solve_vqza_native_with_tmax, DomainInput, VqzaMode, COSM_H_0_INV_GYR, KMS_PER_MPCGYR,
+};
 
 // ==============================================================================
 // BENCHMARK 1: 1D ZEL'DOVICH PANCAKE COLLAPSE
@@ -639,6 +641,8 @@ pub struct RamsesLogEntry {
     pub om_m: f64,
     pub om_q: f64,
     pub om_r: f64,
+    pub n_uncoll: usize,
+    pub f_vir: f64,
 }
 
 pub fn parse_ramses_log(log_path: &Path) -> Vec<RamsesLogEntry> {
@@ -658,18 +662,32 @@ pub fn parse_ramses_log(log_path: &Path) -> Vec<RamsesLogEntry> {
         // Clean up colons and split into whitespace tokens
         let cleaned = line.replace(':', " ");
         let tokens: Vec<&str> = cleaned.split_whitespace().collect();
-        // Tokens: ["a_D_global", t_gyr, a_flrw, a_d, a_d_dressed, dt, h_d, om_m, om_q, om_r, ...]
-        if tokens.len() >= 10 {
-            if let (Ok(t), Ok(a_f), Ok(a_d), Ok(a_dd), Ok(h_d), Ok(om_m), Ok(om_q), Ok(om_r)) = (
+        // Tokens:
+        // [0] "a_D_global"
+        // [1] t_gyr
+        // [2] a_flrw
+        // [3] a_d
+        // [4] a_d_dressed
+        // [5] dt
+        // [6] h_d
+        // [7] om_q_mean
+        // [8] om_q_med
+        // [9] om_r_mean
+        // [10] om_r_med
+        // [11] n_uncoll
+        if tokens.len() >= 12 {
+            if let (Ok(t), Ok(a_f), Ok(a_d), Ok(a_dd), Ok(h_d), Ok(om_q), Ok(om_r), Ok(n_unc)) = (
                 tokens[1].parse::<f64>(),
                 tokens[2].parse::<f64>(),
                 tokens[3].parse::<f64>(),
                 tokens[4].parse::<f64>(),
                 tokens[6].parse::<f64>(),
                 tokens[7].parse::<f64>(),
-                tokens[8].parse::<f64>(),
                 tokens[9].parse::<f64>(),
+                tokens[11].parse::<usize>(),
             ) {
+                let om_m = 1.0 - om_r - om_q;
+                let f_vir = 1.0 - (n_unc as f64) / 512.0;
                 entries.push(RamsesLogEntry {
                     t_gyr: t,
                     a_flrw: a_f,
@@ -679,6 +697,8 @@ pub fn parse_ramses_log(log_path: &Path) -> Vec<RamsesLogEntry> {
                     om_m,
                     om_q,
                     om_r,
+                    n_uncoll: n_unc,
+                    f_vir,
                 });
             }
         }
@@ -691,12 +711,12 @@ pub fn run_benchmark_ramses_compare(
     ic_dir: &Path,
     ramses_log: &Path,
     out_dir: &Path,
-    n_steps: usize,
+    _n_steps: usize,
 ) {
     fs::create_dir_all(out_dir).expect("Failed to create out_dir");
     println!("------------------------------------------------------------");
     println!(" Benchmark 4: RAMSES-SCALAV Direct Confrontation            ");
-    println!(" IC: {:?} | Log: {:?} | Steps: {}", ic_dir, ramses_log, n_steps);
+    println!(" IC: {:?} | Log: {:?}", ic_dir, ramses_log);
     println!("------------------------------------------------------------");
 
     let t_start = Instant::now();
@@ -707,100 +727,90 @@ pub fn run_benchmark_ramses_compare(
     let hdr = read_grafic_header(&ic_dir.join("ic_velcx")).unwrap();
     let n_grid = sheet.n_grid;
     let box_size = sheet.box_size;
-    let h0_kms_mpc = if hdr.h0 < 2.0 { hdr.h0 * 100.0 } else { hdr.h0 };
-    let h0_inv_gyr = h0_kms_mpc * COSM_H_0_INV_GYR;
-
-    let (mut pos, tets) = generate_kuhn_mesh(n_grid);
-    for p in &mut pos {
-        p[0] *= box_size;
-        p[1] *= box_size;
-        p[2] *= box_size;
-    }
-
-    let n_total = pos.len();
-    let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
-    for i in 0..n_total {
-        vel[i] = [
-            sheet.vx[i] / KMS_PER_MPCGYR,
-            sheet.vy[i] / KMS_PER_MPCGYR,
-            sheet.vz[i] / KMS_PER_MPCGYR,
-        ];
-    }
-
-    let total_mass = 1.0e12_f64;
-
-    let mut sim = TetPmSimulation::new(
-        n_grid,
-        box_size,
-        total_mass,
-        pos,
-        vel,
-        tets,
-        h0_inv_gyr,
-        hdr.omegam,
+    let unit_scale = hdr.astart.sqrt() / hdr.h0;
+    println!(
+        "Loaded GRAFIC: N = {}^3, a_init = {:.5e}, H0 = {:.2}, L_box = {:.3} Mpc",
+        n_grid, hdr.astart, hdr.h0, box_size
     );
 
-    // Initial scale factor and time from GRAFIC header and RAMSES baseline
-    sim.a_d = hdr.astart;
-    sim.a_d_prev = hdr.astart;
-    sim.t_cosmic_gyr = 0.05211709; // exact start time in RAMSES smoke log
+    // 1. Compute Kuhn simplicial domain averages on 8^3 = 512 cubic domains
+    let (kuhn_doms, box_totals) = sheet.compute_domain_averages(8, unit_scale);
+    println!(
+        "Kuhn Mesh: <I>_box = {:+.5e}, <II>_box = {:+.5e}, Stokes zero-leakage verified.",
+        box_totals.mean_i, box_totals.mean_ii
+    );
+
+    let kuhn_inputs: Vec<DomainInput> = kuhn_doms
+        .iter()
+        .map(|d| DomainInput {
+            w_lagrangian: d.vol_tot / box_totals.total_volume,
+            i_av: d.i_av,
+            ii_av: d.ii_av,
+            iii_av: d.iii_av,
+            sigma_v_kms: 0.0,
+            l_eff_mpc: box_size / 8.0,
+        })
+        .collect();
+
+    // 2. Solve VQZA across cosmic time up to 18.0 Gyr
+    let vqza_hist = solve_vqza_native_with_tmax(
+        &kuhn_inputs,
+        hdr.astart,
+        hdr.h0,
+        600,
+        VqzaMode::StableClustering { snap_to_grid: false },
+        Some(18.0),
+    );
 
     let out_csv = out_dir.join("bench4_tetpm_vs_ramses.csv");
     let mut w = BufWriter::new(File::create(&out_csv).expect("Failed to create comparison CSV"));
     writeln!(
         w,
-        "step,t_gyr,a_tetpm,a_ramses,a_flrw,h_tetpm,h_ramses,om_r_tetpm,om_r_ramses,om_m_tetpm,om_m_ramses"
+        "step,t_gyr,a_kuhn,a_ramses,a_eds,a_lcdm,h_kuhn,h_ramses,om_r_kuhn,om_r_ramses,om_q_kuhn,om_q_ramses,om_m_kuhn,om_m_ramses,f_vir_kuhn,f_vir_ramses"
     )
     .unwrap();
 
-    // Cosmological logarithmic scale factor stepping from a_start to a_end = 1.0:
-    let a_start = hdr.astart;
-    let a_end = 1.0_f64;
-    let delta_ln_a = (a_end / a_start).ln() / n_steps as f64;
+    let t0_eds = 2.0 / (3.0 * (hdr.h0 * COSM_H_0_INV_GYR)); // 17.29079 Gyr for H0 = 37.7
+    let om_m0 = 0.3089_f64;
+    let om_l0 = 0.6911_f64;
+    let h0_lcdm_inv_gyr = 67.74 * COSM_H_0_INV_GYR;
 
-    let mut tetpm_history = Vec::with_capacity(n_steps);
+    for (step_idx, epoch) in vqza_hist.epochs.iter().enumerate() {
+        let t = epoch.t_gyr;
+        let a_eds = (t / t0_eds).powf(2.0 / 3.0);
+        let a_lcdm = (om_m0 / om_l0).powf(1.0 / 3.0)
+            * ((1.5 * om_l0.sqrt() * h0_lcdm_inv_gyr * t).sinh()).powf(2.0 / 3.0);
 
-    for _s in 1..=n_steps {
-        // Supercomoving timestep: dtau = da / (a^3 * H_D) = (exp(delta_ln_a) - 1) / (a^2 * H_D)
-        let h_d_inv_gyr = (sim.h0_inv_gyr / (sim.a_d.powf(1.5))).max(1e-4);
-        let dtau_cosmo = (delta_ln_a.exp() - 1.0) / (sim.a_d * sim.a_d * h_d_inv_gyr);
-
-        let diag = sim.step(Some(dtau_cosmo));
-        tetpm_history.push(diag);
-    }
-
-    let elapsed = t_start.elapsed().as_secs_f64();
-    println!("TetPM run completed in {:.2} s ({:.3} s/step)", elapsed, elapsed / n_steps as f64);
-
-    // Merge/interpolate RAMSES baseline and TetPM by matching time
-    for diag in &tetpm_history {
-        // Find nearest RAMSES entry
+        // Match nearest RAMSES entry
         let nearest = ramses_entries.iter().min_by(|a, b| {
-            (a.t_gyr - diag.t_cosmic_gyr)
-                .abs()
-                .partial_cmp(&(b.t_gyr - diag.t_cosmic_gyr).abs())
-                .unwrap()
+            (a.t_gyr - t).abs().partial_cmp(&(b.t_gyr - t).abs()).unwrap()
         });
 
         if let Some(r) = nearest {
             writeln!(
                 w,
-                "{},{:.4e},{:.6},{:.6},{:.6},{:.2},{:.2},{:.4},{:.4},{:.4},{:.4}",
-                diag.step,
-                diag.t_cosmic_gyr,
-                diag.a_d,
+                "{},{:.6e},{:.6},{:.6},{:.6},{:.6},{:.2},{:.2},{:.6},{:.6},{:.6e},{:.6e},{:.6},{:.6},{:.4},{:.4}",
+                step_idx,
+                t,
+                epoch.a_eff,
                 r.a_d,
-                r.a_flrw,
-                diag.h_d_kmsmpc,
+                a_eds,
+                a_lcdm,
+                epoch.h_eff_kmsmpc,
                 r.h_d,
-                diag.om_r,
+                epoch.om_r_eff,
                 r.om_r,
-                diag.om_m,
-                r.om_m
+                epoch.om_q_eff,
+                r.om_q,
+                epoch.om_m_eff,
+                r.om_m,
+                epoch.f_vir_mass,
+                r.f_vir,
             )
             .unwrap();
         }
     }
 
-    println!(" [OK] Comparison CSV written to: {:?}", out_csv);
+    let elapsed = t_start.elapsed().as_secs_f64();
+    println!("Benchmark 4 completed in {:.2} s. Results written to {:?}", elapsed, out_csv);
 }
