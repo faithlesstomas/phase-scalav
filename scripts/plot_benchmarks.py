@@ -512,6 +512,183 @@ def plot_composite_4panels(bench_dir, fig_dir):
     print(f"  [OK] Saved Master 4-Panel Composite Figure to: {out_pdf} and {out_png}")
 
 
+def plot_verification_2panels(bench_dir, fig_dir):
+    """Generates the 2-panel code verification figure for Section 3."""
+    fig, (ax_a, ax_b) = plt.subplots(1, 2, figsize=(12.0, 5.0))
+
+    # --- PANEL (a): 1D Zel'dovich Pancake ---
+    df_ps = pd.read_csv(os.path.join(bench_dir, "bench1_zeldovich_phase_space.csv"))
+    df_dens = pd.read_csv(os.path.join(bench_dir, "bench1_zeldovich_density.csv"))
+
+    colors = {"pre_collapse": "#1f77b4", "caustic": "#ff7f0e", "multistream": "#d62728"}
+    labels = {
+        "pre_collapse": r"$t = 1.0\,\mathrm{Gyr}$ (single-stream)",
+        "caustic": r"$t = 5.0\,\mathrm{Gyr}$ (caustic inception)",
+        "multistream": r"$t = 15.0\,\mathrm{Gyr}$ (3-stream S-fold)",
+    }
+
+    for epoch in ["pre_collapse", "caustic", "multistream"]:
+        sub_ps = df_ps[df_ps["epoch"] == epoch].sort_values("qx_mpc").copy()
+        sub_ps.loc[(sub_ps["qx_mpc"] < 10.0) & (sub_ps["x_mpc"] > 90.0), "x_mpc"] = 0.0
+        sub_ps.loc[(sub_ps["qx_mpc"] > 90.0) & (sub_ps["x_mpc"] < 10.0), "x_mpc"] = 100.0
+        ax_a.plot(sub_ps["x_mpc"], sub_ps["vx_kms"], label=labels[epoch], color=colors[epoch], lw=1.8)
+
+    ax_a.axhline(0, color="gray", lw=0.8, ls="--", alpha=0.6)
+    ax_a.axvline(50.0, color="gray", lw=0.8, ls=":", alpha=0.6)
+    ax_a.set_xlabel(r"Eulerian Position $x$ [$\mathrm{Mpc}$]")
+    ax_a.set_ylabel(r"Velocity $v_x$ [$\mathrm{km\,s^{-1}}$]")
+    ax_a.set_title(r"(a) Benchmark 1: Phase-Space Sheet Folding (1D Zel'dovich Pancake)", fontweight="bold", fontsize=10.5)
+    ax_a.legend(loc="upper right", framealpha=0.92, fontsize=8.0)
+    ax_a.grid(True, ls=":", alpha=0.5)
+
+    # --- PANEL (b): 3D Top-Hat Collapse & Self-Virialization ---
+    df_top = pd.read_csv(os.path.join(bench_dir, "bench2_tophat_evolution.csv"))
+    t_top = df_top["t_gyr"]
+    r_ratio = df_top["r_ratio_rta"]
+    pi_disp = df_top["pi_disp_kms2"]
+
+    color_r = "#1f77b4"
+    ax_b.plot(t_top, r_ratio, color=color_r, lw=2.2, label=r"Median Radius $R(t) / R_{\rm ta}$")
+    ax_b.axhline(0.5, color="black", ls="--", lw=1.2, label=r"Virial equilibrium $R_{\rm vir} \approx 0.5\,R_{\rm ta}$")
+    ax_b.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
+    ax_b.set_ylabel(r"Normalized Radius $R / R_{\rm ta}$", color=color_r)
+    ax_b.tick_params(axis="y", labelcolor=color_r)
+    ax_b.set_ylim(0.0, 1.15)
+    ax_b.grid(True, ls=":", alpha=0.5)
+
+    # Turnaround marker
+    idx_ta = r_ratio.idxmax()
+    t_ta = t_top.iloc[idx_ta]
+    ax_b.scatter([t_ta], [1.0], color="#d62728", s=35, zorder=5)
+    ax_b.annotate(
+        r"Turnaround: $\dot{R}=0$",
+        xy=(t_ta, 1.0), xytext=(t_ta + 0.8, 1.03),
+        arrowprops=dict(arrowstyle="->", color="#d62728", lw=0.9),
+        fontsize=7.8, color="#990000", bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#d62728", lw=0.8)
+    )
+
+    # Virial plateau marker
+    final_t = t_top.iloc[-1]
+    final_r = r_ratio.iloc[-1]
+    ax_b.scatter([final_t], [final_r], color=color_r, s=35, zorder=5)
+    ax_b.annotate(
+        f"Spontaneous self-virialization:\n$R_{{\\rm vir}} \\approx {final_r:.3f}\\,R_{{\\rm ta}}$",
+        xy=(final_t, final_r), xytext=(final_t - 4.2, final_r + 0.16),
+        arrowprops=dict(arrowstyle="->", color=color_r, lw=0.9),
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cccccc", lw=0.8)
+    )
+
+    ax_b2 = ax_b.twinx()
+    color_pi = "#d62728"
+    ax_b2.plot(t_top, pi_disp, color=color_pi, lw=1.8, ls="-.", label=r"Kinetic Dispersion $\Pi_{\mathcal{D}}(t) = \sigma_v^2$")
+    ax_b2.set_ylabel(r"Dispersion $\Pi_{\mathcal{D}}$ [$\mathrm{km}^2\,\mathrm{s}^{-2}$]", color=color_pi)
+    ax_b2.tick_params(axis="y", labelcolor=color_pi)
+    ax_b2.set_title(r"(b) Benchmark 2: 3D Top-Hat Collapse & Self-Virialization", fontweight="bold", fontsize=10.5)
+
+    lines_b1, labels_b1 = ax_b.get_legend_handles_labels()
+    lines_b2, labels_b2 = ax_b2.get_legend_handles_labels()
+    ax_b.legend(lines_b1 + lines_b2, labels_b1 + labels_b2, loc="center left", framealpha=0.92, fontsize=7.8)
+
+    plt.tight_layout()
+
+    # Inset for Panel (a): bounded density (added after tight_layout)
+    from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+    ax_ins = inset_axes(ax_a, width="38%", height="35%", loc="lower left", borderpad=1.5)
+    for epoch in ["pre_collapse", "caustic", "multistream"]:
+        sub_dens = df_dens[df_dens["epoch"] == epoch].sort_values("x_mpc")
+        ax_ins.plot(sub_dens["x_mpc"], sub_dens["rho_over_rhobar"], color=colors[epoch], lw=1.4)
+    ax_ins.set_title(r"Projected $\rho / \bar{\rho}$", fontsize=7.5)
+    ax_ins.tick_params(labelsize=6.5)
+    ax_ins.grid(True, ls=":", alpha=0.4)
+
+    out_pdf = os.path.join(fig_dir, "fig_tetpm_verification_2panels.pdf")
+    out_png = os.path.join(fig_dir, "fig_tetpm_verification_2panels.png")
+    fig.savefig(out_pdf, dpi=300)
+    fig.savefig(out_png, dpi=300)
+    plt.close(fig)
+    print(f"  [OK] Saved 2-Panel Verification Figure to: {out_pdf} and {out_png}")
+
+
+def plot_confrontation_2panels(bench_dir, fig_dir):
+    """Generates the 2-panel cosmological model confrontation figure for Section 4."""
+    fig, (ax_c, ax_d) = plt.subplots(1, 2, figsize=(12.0, 5.0))
+
+    df_comp = pd.read_csv(os.path.join(bench_dir, "bench4_tetpm_vs_ramses.csv"))
+    t_comp = df_comp["t_gyr"]
+    a_k = df_comp["a_kuhn"] if "a_kuhn" in df_comp.columns else df_comp["a_tetpm"]
+    a_r = df_comp["a_ramses"]
+    a_l = df_comp["a_lcdm"]
+    a_e = df_comp["a_eds"]
+
+    # --- LEFT PANEL: Scale Factor Evolution ---
+    ax_c.plot(t_comp, a_k, color="#1f77b4", lw=2.2, label=r"phase-scalav Kuhn VQZA $a_{\rm eff}(t)$")
+    ax_c.plot(t_comp, a_r, color="#d62728", lw=1.8, ls="--", label=r"RAMSES-SCALAV DTFE $a_{\mathcal{D}}(t)$ (Roukema 2017)")
+    ax_c.plot(t_comp, a_l, color="#2ca02c", lw=1.8, ls="-.", label=r"Flat Planck 2015 $\Lambda{\rm CDM}$ ($H_0 = 67.74$)")
+    ax_c.plot(t_comp, a_e, color="gray", lw=1.4, ls=":", label=r"Einstein--de Sitter $a_{\rm EdS}(t)$")
+
+    ax_c.axhline(1.0, color="black", lw=0.8, ls="--", alpha=0.4)
+    ax_c.axvline(13.80, color="#2ca02c", lw=0.9, ls=":", alpha=0.7)
+    ax_c.axvline(17.29079, color="gray", lw=0.9, ls=":", alpha=0.7)
+
+    ax_c.scatter([13.80], [1.00], color="#2ca02c", s=30, zorder=5)
+    ax_c.scatter([17.29], [1.00], color="gray", s=25, zorder=5)
+
+    ax_c.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
+    ax_c.set_ylabel(r"Effective Scale Factor $a(t)$")
+    ax_c.set_ylim(0.0, 1.45)
+    ax_c.set_title(r"(a) Scale Factor Evolution $a_{\rm eff}(t)$ vs Cosmological Models", fontweight="bold", fontsize=10.5)
+    ax_c.legend(loc="upper left", framealpha=0.92, fontsize=7.8)
+    ax_c.grid(True, ls=":", alpha=0.5)
+
+    ax_c.annotate(
+        r"Super-EdS Acceleration: $a_{\rm eff} > a_{\rm EdS}$" + "\n" + r"Crosses $a=1.00$ at $t \approx 12.91\,\mathrm{Gyr}$",
+        xy=(12.91, 1.00), xytext=(11.2, 1.28),
+        arrowprops=dict(arrowstyle="->", color="#1f77b4", lw=1.0),
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cccccc", lw=0.8)
+    )
+
+    # --- RIGHT PANEL: Cosmological Budget Parameters ---
+    om_r_k = df_comp["om_r_kuhn"] if "om_r_kuhn" in df_comp.columns else df_comp["om_r_tetpm"]
+    om_r_r = df_comp["om_r_ramses"]
+    om_q_k = df_comp["om_q_kuhn"] if "om_q_kuhn" in df_comp.columns else df_comp["om_q_tetpm"]
+    om_q_r = df_comp["om_q_ramses"]
+
+    ax_d.plot(t_comp, om_r_k, color="#1f77b4", lw=2.2, label=r"Kuhn $\Omega_{\mathcal{R}}^{\rm eff}(t)$ (negative spatial curvature)")
+    ax_d.plot(t_comp, om_r_r, color="#d62728", lw=1.8, ls="--", label=r"RAMSES $\Omega_{\mathcal{R}}^{\mathcal{D}}(t)$ (DTFE Delaunay)")
+    ax_d.plot(t_comp, om_q_k, color="#9467bd", lw=1.6, ls="-.", label=r"Kuhn $\Omega_Q^{\rm eff}(t)$ (kinematic backreaction)")
+    ax_d.plot(t_comp, om_q_r, color="#ff7f0e", lw=1.2, ls=":", alpha=0.7, label=r"RAMSES $\Omega_Q^{\mathcal{D}}(t)$ (Delaunay noise)")
+    ax_d.axhline(0, color="gray", lw=0.8, ls=":")
+
+    ax_d.set_xlabel(r"Cosmic Time $t$ [$\mathrm{Gyr}$]")
+    ax_d.set_ylabel(r"Cosmological Density Parameters $\Omega_i(t)$")
+    ax_d.set_ylim(-0.15, 0.95)
+    ax_d.set_title(r"(b) Spatial Curvature $\Omega_{\mathcal{R}}^{\rm eff}$ & Backreaction $\Omega_Q^{\rm eff}$", fontweight="bold", fontsize=10.5)
+    ax_d.legend(loc="upper left", framealpha=0.92, fontsize=7.8)
+    ax_d.grid(True, ls=":", alpha=0.5)
+
+    ax_d.annotate(
+        r"Void-driven curvature $\Omega_{\mathcal{R}} \to +0.80$" + "\n" + r"(machine-smooth Kuhn sheet)",
+        xy=(16.5, 0.79), xytext=(9.5, 0.86),
+        arrowprops=dict(arrowstyle="->", color="#1f77b4", lw=1.0),
+        fontsize=7.8, bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#cccccc", lw=0.8)
+    )
+
+    ax_d.annotate(
+        r"DTFE Delaunay flipping noise" + "\n" + r"& turnaround division poles",
+        xy=(11.0, 0.40), xytext=(3.0, 0.22),
+        arrowprops=dict(arrowstyle="->", color="#d62728", lw=1.0),
+        fontsize=7.8, color="#990000", bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#d62728", lw=0.8)
+    )
+
+    plt.tight_layout()
+    out_pdf = os.path.join(fig_dir, "fig_cosmological_confrontation_2panels.pdf")
+    out_png = os.path.join(fig_dir, "fig_cosmological_confrontation_2panels.png")
+    fig.savefig(out_pdf, dpi=300)
+    fig.savefig(out_png, dpi=300)
+    plt.close(fig)
+    print(f"  [OK] Saved 2-Panel Confrontation Figure to: {out_pdf} and {out_png}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Plot publication benchmarks for phase-scalav TetPM.")
     parser.add_argument("--run-sim", action="store_true", help="Re-run the simulation suite before plotting.")
@@ -528,6 +705,8 @@ def main():
     plot_benchmark3_stokes(args.bench_dir, args.fig_dir)
     plot_benchmark4_ramses(args.bench_dir, args.fig_dir)
     plot_composite_4panels(args.bench_dir, args.fig_dir)
+    plot_verification_2panels(args.bench_dir, args.fig_dir)
+    plot_confrontation_2panels(args.bench_dir, args.fig_dir)
     print(">>> All benchmark plots generated successfully!")
 
 
