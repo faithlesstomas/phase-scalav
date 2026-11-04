@@ -36,6 +36,7 @@ pub struct StepDiagnostics {
     pub apsd_refined_tets: usize,
     pub apsd_sub_tets: usize,
     pub apsd_max_depth: usize,
+    pub inverted_tets: usize,
 }
 
 /// Cosmological background integration mode.
@@ -249,13 +250,14 @@ impl TetPmSimulation {
         // 3. CLOSED-LOOP BUCHERT COSMOLOGY UPDATE
         // Evaluate kinematics from Kuhn simplices: Q_D and <R>_D
         let inv_box = 1.0 / self.box_size;
-        let (vol_curr, mean_i, mean_ii) = self
+        let (vol_curr, mean_i, mean_ii, inv_count_total) = self
             .tets
             .par_chunks(4096)
             .map(|chunk| {
                 let mut v_sum = 0.0_f64;
                 let mut i_sum = 0.0_f64;
                 let mut ii_sum = 0.0_f64;
+                let mut local_inv = 0usize;
                 for tet in chunk {
                     let mut p_arr = [[0.0; 3]; 4];
                     let mut v_arr = [[0.0; 3]; 4];
@@ -264,14 +266,20 @@ impl TetPmSimulation {
                         v_arr[k] = self.vel[v_idx];
                     }
                     let (vol, inv_i, inv_ii, _) = eval_tetrahedron(&p_arr, &v_arr, self.box_size, inv_box);
+                    if vol <= 0.0 {
+                        local_inv += 1;
+                    }
                     let v_abs = vol.abs();
                     v_sum += v_abs;
                     i_sum += v_abs * inv_i;
                     ii_sum += v_abs * inv_ii;
                 }
-                (v_sum, i_sum, ii_sum)
+                (v_sum, i_sum, ii_sum, local_inv)
             })
-            .reduce(|| (0.0, 0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+            .reduce(
+                || (0.0, 0.0, 0.0, 0usize),
+                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+            );
 
         let q_backreaction = if vol_curr > 1e-10 {
             2.0 * (mean_ii / vol_curr) - (2.0 / 3.0) * (mean_i / vol_curr).powi(2)
@@ -367,6 +375,7 @@ impl TetPmSimulation {
             apsd_refined_tets: self.last_apsd_stats.refined_tets,
             apsd_sub_tets: self.last_apsd_stats.sub_tets_generated,
             apsd_max_depth: self.last_apsd_stats.max_depth_reached,
+            inverted_tets: inv_count_total,
         }
     }
 }

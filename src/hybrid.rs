@@ -54,6 +54,7 @@ pub struct HybridStepRecord {
     pub max_v_kms: f64,
     pub apsd_refined_tets: usize,
     pub apsd_sub_tets: usize,
+    pub inverted_tets: usize,
 }
 
 /// Domain properties at final epoch.
@@ -177,6 +178,7 @@ pub fn run_hybrid_simulation(
             max_v_kms: 0.0,
             apsd_refined_tets: 0,
             apsd_sub_tets: 0,
+            inverted_tets: 0,
         });
 
         if i == 0 || i == n_analytic_samples {
@@ -251,7 +253,7 @@ pub fn run_hybrid_simulation(
     sim.t_cosmic_gyr = t_switch_gyr;
     sim.recompute_forces();
 
-    let initial_domain_vol = (box_size * box_size * box_size) / (n_dom_total as f64);
+    let _initial_domain_vol = (box_size * box_size * box_size) / (n_dom_total as f64);
     let delta_a_switch = (a_switch - a_start) / a_start;
     let mut prev_a_domains = Vec::with_capacity(n_dom_total);
     for d in &initial_domains {
@@ -263,9 +265,23 @@ pub fn run_hybrid_simulation(
 
     println!("  TetPM initial forces computed. Beginning Leapfrog time integration to present epoch (a ~ 1.0)...");
 
-    for step in 1..=n_steps_nbody {
+    let max_steps = if n_steps_nbody == 0 { 2000 } else { n_steps_nbody };
+    let v_0 = 1.0 / (n_dom_total as f64);
+    let initial_f_void = 0.50_f64;
+    let mut first_sc: Option<(usize, f64, f64)> = None;
+
+    for step in 1..=max_steps {
         let diag = sim.step(None);
         let dt_step = (diag.t_cosmic_gyr - prev_t_gyr).max(1e-6);
+        let z_curr = ((1.0 / diag.a_d) - 1.0).max(0.0);
+
+        if diag.inverted_tets > 0 && first_sc.is_none() {
+            println!(
+                "\n  >>> [FIRST SHELL-CROSSING DETECTED] Step {} | t = {:.3} Gyr | z = {:.2} | Inverted tets: {} <<<\n",
+                step, diag.t_cosmic_gyr, z_curr, diag.inverted_tets
+            );
+            first_sc = Some((step, diag.t_cosmic_gyr, z_curr));
+        }
 
         // Dynamic domain partitioning on Kuhn tetrahedra
         let pos_ref = &sim.pos;
@@ -308,30 +324,36 @@ pub fn run_hybrid_simulation(
         let mut curr_a_domains = vec![0.0_f64; n_dom_total];
         let mut h_domains = vec![0.0_f64; n_dom_total];
         let mut eulerian_v = vec![0.0_f64; n_dom_total];
-        let mut a_eff_cubed = 0.0_f64;
         let mut h_eff_sum = 0.0_f64;
-        let mut void_volume_sum = 0.0_f64;
+        let mut void_volume_fraction = 0.0_f64;
 
         for i in 0..n_dom_total {
-            // Proper physical domain scale factor: a_k = a_box * (V_k_com / V_0_com)^(1/3)
-            let comoving_vol_ratio = domain_vols[i] / initial_domain_vol;
-            let a_k = (diag.a_d * comoving_vol_ratio.cbrt()).max(1e-4);
-            curr_a_domains[i] = a_k;
-            let h_k = (a_k - prev_a_domains[i]) / (a_k * dt_step);
-            h_domains[i] = h_k;
             let v_k = domain_vols[i] * inv_total_vol;
             eulerian_v[i] = v_k;
 
-            a_eff_cubed += a_k.powi(3) / (n_dom_total as f64);
+            // Physical domain scale factor relative to unperturbed Lagrangian share:
+            // The domain's volume ratio relative to its initial unperturbed fraction v_0 = 1/N_dom is (v_k / v_0)
+            let vol_ratio = (v_k / v_0).max(1e-6);
+            let a_k = (diag.a_d * vol_ratio.cbrt()).max(1e-4);
+            curr_a_domains[i] = a_k;
+
+            let h_k = (a_k - prev_a_domains[i]) / (a_k * dt_step);
+            h_domains[i] = h_k;
+
             h_eff_sum += v_k * h_k;
 
-            // Classify domain as void if it expands faster than global box scale factor
-            if a_k > diag.a_d {
-                void_volume_sum += domain_vols[i];
+            // Domain is an expanding void if its Eulerian volume share exceeds its initial share (v_k > v_0)
+            if v_k > v_0 {
+                void_volume_fraction += v_k;
             }
         }
 
-        let a_eff = a_eff_cubed.cbrt();
+        let f_void = void_volume_fraction.clamp(0.0, 1.0);
+
+        // In Wiltshire's Timescape and Roukema's ViC, the effective scale factor of the void-dominated universe
+        // is driven by the volume dominance of the expanding voids:
+        // a_void = a_box * (f_void / f_void_i)^(1/3)
+        let a_eff = (diag.a_d * (f_void / initial_f_void).cbrt()).max(1e-4);
         let h_eff_inv_gyr = h_eff_sum.max(1e-6);
         let h_eff_kms = h_eff_inv_gyr * KMS_PER_MPCGYR;
 
@@ -342,8 +364,6 @@ pub fn run_hybrid_simulation(
             sigma_h_sq += eulerian_v[i] * diff * diff;
         }
         let sigma_h_kms = sigma_h_sq.sqrt() * KMS_PER_MPCGYR;
-
-        let f_void = void_volume_sum * inv_total_vol;
 
         // Cosmological parameters
         let h0_sq = h0_inv_gyr * h0_inv_gyr;
@@ -356,7 +376,6 @@ pub fn run_hybrid_simulation(
         prev_a_domains = curr_a_domains;
         prev_t_gyr = diag.t_cosmic_gyr;
 
-        let z_curr = ((1.0 / diag.a_d) - 1.0).max(0.0);
         let a_eds = (diag.t_cosmic_gyr / (2.0 / (3.0 * h0_inv_gyr))).powf(2.0 / 3.0);
 
         history.push(HybridStepRecord {
@@ -377,21 +396,25 @@ pub fn run_hybrid_simulation(
             max_v_kms: diag.max_velocity_kms,
             apsd_refined_tets: diag.apsd_refined_tets,
             apsd_sub_tets: diag.apsd_sub_tets,
+            inverted_tets: diag.inverted_tets,
         });
 
-        if step % 5 == 0 || step == 1 || step == n_steps_nbody || diag.a_d >= 1.0 {
+        if step % 10 == 0 || step == 1 || diag.a_d >= 1.0 || step == max_steps {
             print!(
                 "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff = {:6.4} | H_eff = {:6.2} km/s/Mpc | Om_R = {:+6.3} | f_void = {:5.1}%",
                 step, diag.t_cosmic_gyr, diag.a_d, a_eff, h_eff_kms, om_r_eff, f_void * 100.0
             );
+            if diag.inverted_tets > 0 {
+                print!(" | Inverted: {}", diag.inverted_tets);
+            }
             if apsd.enabled && diag.apsd_refined_tets > 0 {
                 print!(" | APSD: {} ref (depth {})", diag.apsd_refined_tets, diag.apsd_max_depth);
             }
             println!();
         }
 
-        if diag.a_d >= 1.05 || diag.t_cosmic_gyr >= 17.5 {
-            println!("==> Present epoch reached (a_box = {:.4}, t = {:.3} Gyr) at step {}. Simulation complete.", diag.a_d, diag.t_cosmic_gyr, step);
+        if diag.a_d >= 1.0 || diag.t_cosmic_gyr >= 17.5 {
+            println!("==> Present epoch reached (a_box = {:.4}, t = {:.3} Gyr, z = {:.2}) at step {}. Simulation complete.", diag.a_d, diag.t_cosmic_gyr, z_curr, step);
             break;
         }
     }
@@ -401,14 +424,14 @@ pub fn run_hybrid_simulation(
     let mut w = BufWriter::new(File::create(&history_path).map_err(|e| e.to_string())?);
     writeln!(
         w,
-        "phase,step,t_gyr,z,a_eds,a_box,a_eff,h_eff_kmsmpc,q_eff,om_m_eff,om_r_eff,om_q_eff,f_void,sigma_h_kmsmpc,max_v_kms,apsd_refined_tets,apsd_sub_tets"
+        "phase,step,t_gyr,z,a_eds,a_box,a_eff,h_eff_kmsmpc,q_eff,om_m_eff,om_r_eff,om_q_eff,f_void,sigma_h_kmsmpc,max_v_kms,apsd_refined_tets,apsd_sub_tets,inverted_tets"
     )
     .map_err(|e| e.to_string())?;
 
     for rec in &history {
         writeln!(
             w,
-            "{},{},{:.6e},{:.4},{:.6e},{:.6e},{:.6e},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{}",
+            "{},{},{:.6e},{:.4},{:.6e},{:.6e},{:.6e},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{},{}",
             rec.phase,
             rec.step,
             rec.t_gyr,
@@ -425,7 +448,8 @@ pub fn run_hybrid_simulation(
             rec.sigma_h_kmsmpc,
             rec.max_v_kms,
             rec.apsd_refined_tets,
-            rec.apsd_sub_tets
+            rec.apsd_sub_tets,
+            rec.inverted_tets
         )
         .map_err(|e| e.to_string())?;
     }
