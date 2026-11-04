@@ -39,6 +39,8 @@ fn print_usage() {
     println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
     println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd]");
     println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
+    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N]");
+    println!("                                              Run Hybrid pipeline: Phase 1 (analytic RZA to z_switch) + Phase 2 (TetPM APSD to z=0)");
     println!("  --bench-all <out_dir> [ic_dir] [ramses_log] Run full 4-benchmark suite and export publication CSVs");
     println!("  --bench-zeldovich <out_dir> [n_grid] [steps] Run Benchmark 1 (1D Zel'dovich Pancake collapse)");
     println!("  --bench-tophat <out_dir> [n_grid] [steps]    Run Benchmark 2 (3D Top-Hat spherical collapse)");
@@ -1420,6 +1422,60 @@ fn main() {
             }
 
             run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size, apsd);
+        }
+        "--hybrid" => {
+            if args.len() < 5 {
+                eprintln!(
+                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N]"
+                );
+                return;
+            }
+            let ic_dir = Path::new(&args[2]);
+            let out_dir = Path::new(&args[3]);
+            let tag = &args[4];
+
+            let z_switch = if args.len() >= 6 && !args[5].starts_with("--") {
+                args[5].parse::<f64>().unwrap_or(10.0)
+            } else {
+                10.0
+            };
+            let n_steps = if args.len() >= 7 && !args[6].starts_with("--") {
+                args[6].parse::<usize>().unwrap_or(80)
+            } else {
+                80
+            };
+            let custom_box_size = if args.len() >= 8 && !args[7].starts_with("--") {
+                args[7].parse::<f64>().ok()
+            } else {
+                None
+            };
+
+            let mut apsd = phase_scalav::apsd::ApsdConfig::disabled();
+            if let Some(pos) = args.iter().position(|a| a == "--enable-apsd") {
+                let thresh = args.get(pos + 1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.5);
+                let depth = args.get(pos + 2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(2);
+                apsd = phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
+            }
+
+            let n_domains_1d = if let Some(pos) = args.iter().position(|a| a == "--domains") {
+                args.get(pos + 1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8)
+            } else {
+                8
+            };
+
+            if let Err(e) = phase_scalav::hybrid::run_hybrid_simulation(
+                ic_dir,
+                out_dir,
+                tag,
+                z_switch,
+                n_steps,
+                custom_box_size,
+                apsd,
+                n_domains_1d,
+            ) {
+                eprintln!("[ERROR] Hybrid simulation failed: {}", e);
+                std::process::exit(1);
+            }
         }
         "--bench-zeldovich" => {
             let out_dir = if args.len() >= 3 {

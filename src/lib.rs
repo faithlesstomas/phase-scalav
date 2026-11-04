@@ -10,3 +10,4 @@ pub mod vqza_native;
 pub mod watershed;
 pub mod apsd;
 pub mod benchmarks;
+pub mod hybrid;

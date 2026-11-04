@@ -38,6 +38,9 @@ pub struct PhaseSpaceSheet {
     pub vx: Vec<f64>,
     pub vy: Vec<f64>,
     pub vz: Vec<f64>,
+    pub psi_x: Vec<f64>,
+    pub psi_y: Vec<f64>,
+    pub psi_z: Vec<f64>,
 }
 
 impl PhaseSpaceSheet {
@@ -74,6 +77,35 @@ impl PhaseSpaceSheet {
             vx: vec![0.0; n_total],
             vy: vec![0.0; n_total],
             vz: vec![0.0; n_total],
+            psi_x: vec![0.0; n_total],
+            psi_y: vec![0.0; n_total],
+            psi_z: vec![0.0; n_total],
+        }
+    }
+
+    /// Advances the phase-space sheet analytically according to linear Lagrangian perturbation theory (Zel'dovich / RZA)
+    /// in an Einstein-de Sitter (EdS) universe from scale factor `a_from` to `a_to`.
+    pub fn advance_analytic_eds(&mut self, a_from: f64, a_to: f64) {
+        let f_grow = a_to / a_from;
+        let v_scale = (a_to / a_from).sqrt();
+        let dx = self.box_size / self.n_grid as f64;
+        let l = self.box_size;
+
+        for ix in 0..self.n_grid {
+            let qx = ix as f64 * dx;
+            for iy in 0..self.n_grid {
+                let qy = iy as f64 * dx;
+                for iz in 0..self.n_grid {
+                    let qz = iz as f64 * dx;
+                    let idx = self.idx(ix, iy, iz);
+                    self.x[idx] = (qx + f_grow * self.psi_x[idx]).rem_euclid(l);
+                    self.y[idx] = (qy + f_grow * self.psi_y[idx]).rem_euclid(l);
+                    self.z[idx] = (qz + f_grow * self.psi_z[idx]).rem_euclid(l);
+                    self.vx[idx] *= v_scale;
+                    self.vy[idx] *= v_scale;
+                    self.vz[idx] *= v_scale;
+                }
+            }
         }
     }
 
@@ -91,7 +123,8 @@ impl PhaseSpaceSheet {
         }
     }
 
-    /// Loads mpgrafic directory containing `ic_velcx`, `ic_velcy`, `ic_velcz`.
+    /// Loads mpgrafic directory containing `ic_velcx`, `ic_velcy`, `ic_velcz`
+    /// and displacement files `ic_poscx`, `ic_poscy`, `ic_poscz` (if present).
     pub fn from_grafic_dir(dir: &Path) -> Result<Self, String> {
         let path_vx = dir.join("ic_velcx");
         let path_vy = dir.join("ic_velcy");
@@ -105,11 +138,57 @@ impl PhaseSpaceSheet {
         assert_eq!(hdr_x.nx, hdr_x.nz);
         let n_grid = hdr_x.nx;
         let box_size = (n_grid as f64) * hdr_x.dx;
+        let dx = hdr_x.dx;
+
+        let path_px = dir.join("ic_poscx");
+        let path_py = dir.join("ic_poscy");
+        let path_pz = dir.join("ic_poscz");
 
         let mut sheet = Self::new_unperturbed(n_grid, box_size);
         sheet.vx = vx;
         sheet.vy = vy;
         sheet.vz = vz;
+
+        let n_total = n_grid * n_grid * n_grid;
+        if path_px.exists() && path_py.exists() && path_pz.exists() {
+            let (_, px) = read_grafic_cube(&path_px)?;
+            let (_, py) = read_grafic_cube(&path_py)?;
+            let (_, pz) = read_grafic_cube(&path_pz)?;
+
+            for idx in 0..n_total {
+                // In GRAFIC, ic_posc is in units of cell dx
+                sheet.psi_x[idx] = px[idx] * dx;
+                sheet.psi_y[idx] = py[idx] * dx;
+                sheet.psi_z[idx] = pz[idx] * dx;
+            }
+        } else {
+            // Reconstruct displacement field from velocities via linear Zel'dovich theory:
+            // v_pec = a_start * H(a_start) * Psi
+            let a_start = hdr_x.astart.max(1e-4);
+            let h_start_kmsmpc = hdr_x.h0 / a_start.powf(1.5);
+            let v_to_disp = 1.0 / (a_start * h_start_kmsmpc);
+
+            for idx in 0..n_total {
+                sheet.psi_x[idx] = sheet.vx[idx] * v_to_disp;
+                sheet.psi_y[idx] = sheet.vy[idx] * v_to_disp;
+                sheet.psi_z[idx] = sheet.vz[idx] * v_to_disp;
+            }
+        }
+
+        // Apply initial Lagrangian displacement to sheet coordinates
+        for ix in 0..n_grid {
+            let qx = ix as f64 * dx;
+            for iy in 0..n_grid {
+                let qy = iy as f64 * dx;
+                for iz in 0..n_grid {
+                    let qz = iz as f64 * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    sheet.x[idx] = (qx + sheet.psi_x[idx]).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + sheet.psi_y[idx]).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + sheet.psi_z[idx]).rem_euclid(box_size);
+                }
+            }
+        }
 
         Ok(sheet)
     }

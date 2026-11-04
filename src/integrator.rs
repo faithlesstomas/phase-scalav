@@ -206,7 +206,12 @@ impl TetPmSimulation {
 
         // Cosmological expansion limiter: delta a / a <= 0.05
         let dtau_cosmo = if self.h0_inv_gyr > 1e-12 {
-            let h_eff = self.h0_inv_gyr * (0.31 / self.a_d.powi(3) + 0.69).sqrt();
+            let h_eff = match self.cosmology_mode {
+                CosmologyMode::Static => 1.0,
+                CosmologyMode::EdS | CosmologyMode::ClosedLoopBuchert => {
+                    (self.h0_inv_gyr / self.a_d.powf(1.5)).max(1e-6)
+                }
+            };
             0.05 / (self.a_d * self.a_d * h_eff)
         } else {
             2.0
