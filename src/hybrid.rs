@@ -235,7 +235,7 @@ pub fn run_hybrid_simulation(
     assert_eq!(tet_dom_ids.len(), n_tets);
 
     let total_mass = 1.0e12_f64;
-    let mut sim = TetPmSimulation::new(
+    let mut sim = TetPmSimulation::new_with_params(
         n_grid,
         box_size,
         total_mass,
@@ -244,14 +244,11 @@ pub fn run_hybrid_simulation(
         tets,
         h0_inv_gyr,
         hdr.omegam,
+        a_switch,
+        t_switch_gyr,
+        CosmologyMode::EdS,
+        apsd,
     );
-
-    sim.cosmology_mode = CosmologyMode::EdS;
-    sim.apsd = apsd;
-    sim.a_d = a_switch;
-    sim.a_d_prev = a_switch;
-    sim.t_cosmic_gyr = t_switch_gyr;
-    sim.recompute_forces();
 
     let _initial_domain_vol = (box_size * box_size * box_size) / (n_dom_total as f64);
     let delta_a_switch = (a_switch - a_start) / a_start;
@@ -288,25 +285,27 @@ pub fn run_hybrid_simulation(
         let tets_ref = &sim.tets;
         let tet_dom_ids_ref = &tet_dom_ids;
 
-        // Parallel reduction of domain volumes
+        // Parallel reduction of domain volumes using thread-local accumulation via fold + reduce
         let domain_vols: Vec<f64> = (0..n_tets)
             .into_par_iter()
-            .chunks(2048)
-            .map(|chunk_indices| {
-                let mut local_vols = vec![0.0_f64; n_dom_total];
-                for idx in chunk_indices {
-                    let tet = &tets_ref[idx];
-                    let d_id = tet_dom_ids_ref[idx];
-                    let p0 = pos_ref[tet.v[0]];
-                    let p1 = pos_ref[tet.v[1]];
-                    let p2 = pos_ref[tet.v[2]];
-                    let p3 = pos_ref[tet.v[3]];
-                    let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, box_size);
-                    let vol = compute_tet_volume(u0, u1, u2, u3).abs();
-                    local_vols[d_id] += vol;
-                }
-                local_vols
-            })
+            .chunks(4096)
+            .fold(
+                || vec![0.0_f64; n_dom_total],
+                |mut local_vols, chunk_indices| {
+                    for idx in chunk_indices {
+                        let tet = &tets_ref[idx];
+                        let d_id = tet_dom_ids_ref[idx];
+                        let p0 = pos_ref[tet.v[0]];
+                        let p1 = pos_ref[tet.v[1]];
+                        let p2 = pos_ref[tet.v[2]];
+                        let p3 = pos_ref[tet.v[3]];
+                        let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, box_size);
+                        let vol = compute_tet_volume(u0, u1, u2, u3).abs();
+                        local_vols[d_id] += vol;
+                    }
+                    local_vols
+                },
+            )
             .reduce(
                 || vec![0.0_f64; n_dom_total],
                 |mut a, b| {
@@ -411,6 +410,7 @@ pub fn run_hybrid_simulation(
                 print!(" | APSD: {} ref (depth {})", diag.apsd_refined_tets, diag.apsd_max_depth);
             }
             println!();
+            let _ = std::io::stdout().flush();
         }
 
         if diag.a_d >= 1.0 || diag.t_cosmic_gyr >= 17.5 {

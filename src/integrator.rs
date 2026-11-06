@@ -85,6 +85,38 @@ impl TetPmSimulation {
         h0_inv_gyr: f64,
         omega_m: f64,
     ) -> Self {
+        Self::new_with_params(
+            n_grid,
+            box_size,
+            total_mass,
+            pos,
+            vel,
+            tets,
+            h0_inv_gyr,
+            omega_m,
+            1.0,
+            0.0,
+            CosmologyMode::ClosedLoopBuchert,
+            crate::apsd::ApsdConfig::disabled(),
+        )
+    }
+
+    /// Initializes a simulation with explicit handover scale factor, cosmic time, mode, and APSD config.
+    /// Computes the initial force field exactly once.
+    pub fn new_with_params(
+        n_grid: usize,
+        box_size: f64,
+        total_mass: f64,
+        pos: Vec<[f64; 3]>,
+        vel: Vec<[f64; 3]>,
+        tets: Vec<SimplexTet>,
+        h0_inv_gyr: f64,
+        omega_m: f64,
+        a_d: f64,
+        t_cosmic_gyr: f64,
+        cosmology_mode: CosmologyMode,
+        apsd: crate::apsd::ApsdConfig,
+    ) -> Self {
         let n_total = pos.len();
         assert_eq!(vel.len(), n_total);
 
@@ -111,19 +143,19 @@ impl TetPmSimulation {
             tets,
             poisson,
             deposit,
-            a_d: 1.0,
-            a_d_prev: 1.0,
+            a_d,
+            a_d_prev: a_d,
             v_d_init: v_init,
-            t_cosmic_gyr: 0.0,
+            t_cosmic_gyr,
             tau_supercomoving: 0.0,
             step_count: 0,
             h0_inv_gyr,
-            cosmology_mode: CosmologyMode::ClosedLoopBuchert,
-            apsd: crate::apsd::ApsdConfig::disabled(),
+            cosmology_mode,
+            apsd,
             last_apsd_stats: Default::default(),
         };
 
-        // Compute initial force field
+        // Compute initial force field exactly once with configured parameters
         sim.recompute_forces();
         sim
     }
