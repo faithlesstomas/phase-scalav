@@ -1440,9 +1440,9 @@ fn main() {
                 10.0
             };
             let n_steps = if args.len() >= 7 && !args[6].starts_with("--") {
-                args[6].parse::<usize>().unwrap_or(80)
+                args[6].parse::<usize>().unwrap_or(0)
             } else {
-                80
+                0
             };
             let custom_box_size = if args.len() >= 8 && !args[7].starts_with("--") {
                 args[7].parse::<f64>().ok()

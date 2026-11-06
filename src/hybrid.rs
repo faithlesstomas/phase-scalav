@@ -55,6 +55,7 @@ struct DomainTracker {
     pub d_size: usize,
     pub boundary_mesh: LagrangianBoundaryMesh,
     pub initial_f_void: f64,
+    pub is_virialised: Vec<bool>,
     pub history: Vec<HybridStepRecord>,
 }
 
@@ -137,16 +138,29 @@ fn update_tracker_from_boundary(
         }
 
         // Check if collapsing basin has reached virial equilibrium (BOB26 Eq. 67: H_M = 0)
-        let v_vir_thresh = (w_k / DELTA_VIRIAL_EDS) * 1.05;
-        let is_virialised = !is_void && (lambda_k <= v_vir_thresh || st.i_av <= -3.0 * h_box_inv_gyr * a_box * a_box);
+        let v_vir_thresh = (w_k / DELTA_VIRIAL_EDS) * 1.5;
+        let mut is_vir = tracker.is_virialised[k];
+        if !is_void && !is_vir {
+            if lambda_k <= v_vir_thresh || st.i_av <= -2.0 * h_box_inv_gyr * a_box * a_box {
+                is_vir = true;
+                tracker.is_virialised[k] = true;
+            }
+        }
 
-        let h_k = if is_virialised {
+        let h_k = if is_vir {
             0.0
+        } else if is_void {
+            // Voids expand: H_v = H_box + (1/3) I_v / a^2.
+            // Physically bounded between H_box and 2.5 * H_box (empty Milne limit)
+            let h_raw = h_box_inv_gyr + (1.0 / 3.0) * st.i_av * inv_a2;
+            h_raw.clamp(h_box_inv_gyr * 0.8, h_box_inv_gyr * 2.5)
         } else {
-            (h_box_inv_gyr + (1.0 / 3.0) * st.i_av * inv_a2).max(0.0)
+            // Non-virialized overdensity before turnaround: decelerating (H_k <= H_box)
+            let h_raw = h_box_inv_gyr + (1.0 / 3.0) * st.i_av * inv_a2;
+            h_raw.clamp(0.0, h_box_inv_gyr)
         };
 
-        let q_k = if is_virialised {
+        let q_k = if is_vir {
             // BOB26 Eq. (67) & (B.19): stationary Jeans equilibrium Q_M = 4 * pi * G * <rho>_M
             let rho_over_rhobg = w_k / lambda_k.max(1e-12);
             1.5 * h_box_inv_gyr * h_box_inv_gyr * rho_over_rhobg
@@ -286,11 +300,13 @@ pub fn run_hybrid_simulation(
         .map(|(d, doms)| {
             let init_i: Vec<f64> = doms.iter().map(|x| x.i_av).collect();
             let bmesh = LagrangianBoundaryMesh::from_cubic_partition(n_grid, box_size, *d, &init_i);
+            let nb = bmesh.n_basins;
             DomainTracker {
                 label: format!("dom{}", d),
                 d_size: *d,
                 boundary_mesh: bmesh,
                 initial_f_void: 0.50,
+                is_virialised: vec![false; nb],
                 history: Vec::new(),
             }
         })
@@ -312,11 +328,13 @@ pub fn run_hybrid_simulation(
         .filter(|b| b.is_void)
         .map(|b| b.w_lagrangian)
         .sum();
+    let ws_nb = ws_bmesh.n_basins;
     let mut ws_tracker = DomainTracker {
         label: "watershed".to_string(),
         d_size: 0,
         boundary_mesh: ws_bmesh,
         initial_f_void: ws_init_f_void.clamp(0.1, 0.9),
+        is_virialised: vec![false; ws_nb],
         history: Vec::new(),
     };
 
@@ -448,11 +466,47 @@ pub fn run_hybrid_simulation(
         apsd,
     );
 
-    let max_steps = if n_steps_nbody == 0 { 2000 } else { n_steps_nbody };
+    let max_steps = if n_steps_nbody == 0 { 5000 } else { n_steps_nbody };
     let mut first_sc: Option<(usize, f64, f64)> = None;
 
+    if n_steps_nbody == 0 {
+        println!("\n[PHASE 2 TARGET] Integrating dynamically until present epoch a_box >= 1.0 (z = 0)...");
+    } else {
+        println!("\n[PHASE 2 TARGET] Integrating up to {} steps (or until a_box >= 1.0)...", n_steps_nbody);
+    }
+
     for step in 1..=max_steps {
-        let diag = sim.step(None);
+        if sim.a_d >= 1.0 - 1e-6 {
+            println!(
+                "==> Already at present epoch (a_box = {:.6}). Stopping.",
+                sim.a_d
+            );
+            break;
+        }
+
+        let a_target = 1.0_f64;
+        let nominal_dtau = sim.compute_adaptive_dtau(0.35, 0.8);
+        let h_curr = match sim.cosmology_mode {
+            CosmologyMode::Static => 1.0,
+            CosmologyMode::EdS => (sim.h0_inv_gyr / sim.a_d.powf(1.5)).max(1e-6),
+            CosmologyMode::ClosedLoopBuchert => {
+                let h_eds_sq = (sim.h0_inv_gyr * sim.h0_inv_gyr) / sim.a_d.powi(3);
+                let curv_backreaction_term = sim.q_a2_integral / (3.0 * sim.a_d * sim.a_d).max(1e-16);
+                (h_eds_sq + curv_backreaction_term).max(1e-12).sqrt()
+            }
+        };
+        let d_ln_a_nominal = (sim.a_d * sim.a_d * h_curr * nominal_dtau).min(0.2);
+        let a_pred = sim.a_d * d_ln_a_nominal.exp();
+
+        let dtau_to_use = if a_pred >= a_target {
+            let d_ln_a_exact = (a_target / sim.a_d).ln();
+            let exact_dtau = d_ln_a_exact / (sim.a_d * sim.a_d * h_curr);
+            exact_dtau.max(1e-6)
+        } else {
+            nominal_dtau
+        };
+
+        let diag = sim.step(Some(dtau_to_use));
         let z_curr = ((1.0 / diag.a_d) - 1.0).max(0.0);
         let a_eds = (diag.t_cosmic_gyr / (2.0 / (3.0 * h0_inv_gyr))).powf(2.0 / 3.0);
         let h_box_inv_gyr = diag.h_d_kmsmpc * COSM_H_0_INV_GYR;
@@ -503,7 +557,7 @@ pub fn run_hybrid_simulation(
             diag.inverted_tets,
         );
 
-        if step % 10 == 0 || step == 1 || diag.a_d >= 1.0 || step == max_steps {
+        if step % 10 == 0 || step == 1 || diag.a_d >= a_target - 1e-6 || step == max_steps {
             let primary = trackers.iter().find(|t| t.d_size == 8).unwrap_or(&trackers[0]);
             let rec = primary.history.last().unwrap();
             let ws_rec = ws_tracker.history.last().unwrap();
@@ -522,9 +576,9 @@ pub fn run_hybrid_simulation(
             );
         }
 
-        if diag.a_d >= 1.0 || diag.t_cosmic_gyr >= 17.5 {
+        if diag.a_d >= a_target - 1e-6 {
             println!(
-                "==> Present epoch reached (a_box = {:.4}, t = {:.3} Gyr, z = {:.2}) at step {}. Simulation complete.",
+                "==> Present epoch reached (a_box = {:.6}, t = {:.3} Gyr, z = {:.4}) at step {}. Simulation complete.",
                 diag.a_d, diag.t_cosmic_gyr, z_curr, step
             );
             break;

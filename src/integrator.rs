@@ -316,12 +316,18 @@ impl TetPmSimulation {
             0.0
         };
 
-        // Buchert expansion law with integrated curvature history (BOB26 Eq. 38 & Eq. 11):
-        // 3 H_D^2 = 8*pi*G*<rho>_D + (1 / a_D^2) * \int_{t_i}^t Q_D(t') d(a_D^2(t'))
-        let h_eds_sq = (self.h0_inv_gyr * self.h0_inv_gyr) / self.a_d.powi(3);
-        let curv_backreaction_term = self.q_a2_integral / (3.0 * self.a_d * self.a_d).max(1e-16);
-        let h_d_sq = (h_eds_sq + curv_backreaction_term).max(1e-12);
-        let h_d_inv_gyr = h_d_sq.sqrt();
+        // Expansion rate according to cosmology mode:
+        // In EdS mode on T^3, boundary flux vanishes so background is exact Einstein-de Sitter.
+        // In ClosedLoopBuchert mode, integrated curvature backreaction is fed back into H_D (BOB26 Eq. 38 & Eq. 11).
+        let h_d_inv_gyr = match self.cosmology_mode {
+            CosmologyMode::Static => 1.0,
+            CosmologyMode::EdS => (self.h0_inv_gyr / self.a_d.powf(1.5)).max(1e-6),
+            CosmologyMode::ClosedLoopBuchert => {
+                let h_eds_sq = (self.h0_inv_gyr * self.h0_inv_gyr) / self.a_d.powi(3);
+                let curv_backreaction_term = self.q_a2_integral / (3.0 * self.a_d * self.a_d).max(1e-16);
+                (h_eds_sq + curv_backreaction_term).max(1e-12).sqrt()
+            }
+        };
         let h_d_kmsmpc = h_d_inv_gyr * crate::vqza_native::KMS_PER_MPCGYR;
 
         // Scale factor & cosmic time update according to cosmology mode
