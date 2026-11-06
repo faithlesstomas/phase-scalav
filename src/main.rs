@@ -1457,10 +1457,18 @@ fn main() {
                 apsd = phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
             }
 
-            let n_domains_1d = if let Some(pos) = args.iter().position(|a| a == "--domains") {
-                args.get(pos + 1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(8)
+            let domain_partitions: Vec<usize> = if let Some(pos) = args.iter().position(|a| a == "--domains") {
+                if let Some(s) = args.get(pos + 1) {
+                    let parsed: Vec<usize> = s
+                        .split(',')
+                        .filter_map(|x| x.trim().parse::<usize>().ok())
+                        .collect();
+                    if parsed.is_empty() { vec![8] } else { parsed }
+                } else {
+                    vec![8]
+                }
             } else {
-                8
+                vec![8]
             };
 
             if let Err(e) = phase_scalav::hybrid::run_hybrid_simulation(
@@ -1471,7 +1479,7 @@ fn main() {
                 n_steps,
                 custom_box_size,
                 apsd,
-                n_domains_1d,
+                &domain_partitions,
             ) {
                 eprintln!("[ERROR] Hybrid simulation failed: {}", e);
                 std::process::exit(1);
