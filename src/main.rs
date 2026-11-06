@@ -1170,8 +1170,8 @@ fn run_tetpm_simulation(
 ) {
     fs::create_dir_all(out_dir).expect("Failed to create output directory");
     println!("==================================================================");
-    println!(" Running phase-scalav TetPM N-body Simulation (v0.3.0)           ");
-    println!(" Closed-loop Buchert cosmology (no rigid FLRW background metric) ");
+    println!(" Running phase-scalav TetPM N-body Simulation                     ");
+    println!(" Closed-loop Buchert cosmology (no rigid FLRW background metric)  ");
     println!(" IC: {:?} | Tag: {} | Steps: {}", ic_dir, tag, n_steps);
     if apsd.enabled {
         println!(

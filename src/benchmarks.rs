@@ -1,4 +1,4 @@
-//! Verification benchmark suite for phase-scalav v0.3.0
+//! Verification benchmark suite
 //!
 //! Implements the 4 milestone benchmarks from the implementation plan:
 //! 1. Benchmark 1: 1D Zel'dovich Pancake Collapse (caustic formation & 3-stream phase space)

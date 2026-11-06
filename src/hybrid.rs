@@ -117,8 +117,8 @@ fn update_tracker_from_boundary(
     inverted_tets: usize,
 ) {
     let b_states = tracker.boundary_mesh.evaluate_basins(pos, vel, 1.0);
-    let box_vol = tracker.boundary_mesh.box_size.powi(3);
-    let inv_box_vol = 1.0 / box_vol.max(1e-30);
+    let v_tot: f64 = b_states.iter().map(|st| st.volume).sum();
+    let inv_v_tot = 1.0 / v_tot.max(1e-30);
     let inv_a2 = 1.0 / (a_box * a_box).max(1e-16);
 
     let nb = b_states.len();
@@ -129,7 +129,7 @@ fn update_tracker_from_boundary(
     let mut q_domains = Vec::with_capacity(nb);
 
     for (k, st) in b_states.iter().enumerate() {
-        let lambda_k = (st.volume * inv_box_vol).clamp(0.0, 1.0);
+        let lambda_k = (st.volume * inv_v_tot).max(0.0);
         let w_k = tracker.boundary_mesh.w_lagrangian[k];
         let is_void = tracker.boundary_mesh.is_void[k];
 
@@ -246,7 +246,7 @@ pub fn run_hybrid_simulation(
 
     let t_start_total = Instant::now();
     println!("==================================================================");
-    println!(" Hybrid VQZA -> TetPM N-body Simulation Pipeline (v0.3.0)         ");
+    println!(" Hybrid VQZA / BOB26 -> TetPM N-body Simulation Pipeline          ");
     println!(" Coupling: Analytic RZA + TetPM APSD + Gauss-Stokes Boundary Mesh ");
     println!(" IC Dir: {:?} | Tag: {}", ic_dir, tag);
     println!(" Handover Redshift z_switch: {:.2} (a_switch = {:.4})", z_switch, 1.0 / (1.0 + z_switch));

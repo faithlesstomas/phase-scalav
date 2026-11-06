@@ -384,19 +384,42 @@ impl LagrangianBoundaryMesh {
         let s3 = s2 * s1;
         let box_vol = l * l * l;
 
+        let mut v_halo_tot = 0.0_f64;
+        let mut v_void_raw_sum = 0.0_f64;
+        let mut v_intermediate = Vec::with_capacity(nb);
+
+        for k in 0..nb {
+            let v_lag = self.w_lagrangian[k] * box_vol;
+            let v_raw = v_lag + flux_totals[k][0];
+            let v_vir_floor = v_lag / crate::vqza_native::DELTA_VIRIAL_EDS;
+            if self.is_void[k] {
+                let v_pos = v_raw.max(1e-12 * box_vol);
+                v_void_raw_sum += v_pos;
+                v_intermediate.push(v_pos);
+            } else {
+                let v_halo = v_raw.max(v_vir_floor);
+                v_halo_tot += v_halo;
+                v_intermediate.push(v_halo);
+            }
+        }
+
+        // Available physical volume for void basins in the 3-torus box (exact volume partition on T^3)
+        let v_void_target = (box_vol - v_halo_tot).max(1e-6 * box_vol);
+        let void_scale = if v_void_raw_sum > 0.0 {
+            v_void_target / v_void_raw_sum
+        } else {
+            1.0
+        };
+
         (0..nb)
             .map(|k| {
-                let v_lag = self.w_lagrangian[k] * box_vol;
-                let v_raw = v_lag + flux_totals[k][0];
-                // Virial minimum volume floor (18 * pi^2 overdensity) for collapsed halo domains
-                let v_vir_floor = v_lag / crate::vqza_native::DELTA_VIRIAL_EDS;
                 let vol = if self.is_void[k] {
-                    v_raw.max(1e-12 * box_vol)
+                    v_intermediate[k] * void_scale
                 } else {
-                    v_raw.max(v_vir_floor)
+                    v_intermediate[k]
                 };
 
-                let inv_vol = 1.0 / vol;
+                let inv_vol = 1.0 / vol.max(1e-30);
                 let i_av = (flux_totals[k][1] * inv_vol) * s1;
                 let ii_av = (flux_totals[k][2] * inv_vol) * s2;
                 let iii_av = (flux_totals[k][3] * inv_vol) * s3;
