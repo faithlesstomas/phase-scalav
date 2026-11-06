@@ -1,38 +1,21 @@
 //! Hybrid VQZA -> TetPM Simulation Engine
-//!
 //! Bridges high-redshift analytic Lagrangian perturbation theory (2LPT/RZA)
-//! with low-redshift symplectic TetPM N-body integration and Adaptive Phase-Space Density (APSD).
-//!
-//! High-redshift evolution (z_start = 50 down to z_switch ~ 10-15):
-//! - Phase 1: Pure analytic single-stream Lagrangian advance. Zero Poisson steps, machine-precision
-//!   volume and mass conservation, no early grid-locking or shot noise.
-//!
-//! Low-redshift evolution (z_switch down to z = 0):
-//! - Phase 2: Symplectic TetPM Leapfrog time stepping with continuous tetrahedron mass deposition
-//!   and APSD longest-edge bisection for multi-stream caustic refinement.
-//!
-//! Inhomogeneous Domain Averaging:
-//! - Phase 3: Dynamic 3D Lagrangian domain decomposition into 8^3 = 512 sub-domains (or watershed basins).
-//!   Tracks differential expansion of expanding voids vs virialized halos, computing:
-//!   - a_eff(t) = (\sum w_k a_k(t)^3)^{1/3}
-//!   - H_eff(t) = \sum v_k H_k
-//!   - Hubble variance \sigma_H^2(t) >= 0
-//!   - Apparent cosmic acceleration q_eff(t) < 0 and dark energy parameters \Omega_R^eff, \Omega_Q^eff.
+//! with low-redshift symplectic TetPM N-body integration, Adaptive Phase-Space Density (APSD),
+//! and Gauss-Stokes Lagrangian boundary surface integration (Buchert, Ostrowski & Bovon 2026).
 
-use rayon::prelude::*;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
 use crate::apsd::ApsdConfig;
-use crate::deposit::{
-    compute_tet_volume, generate_kuhn_mesh, unwrap_periodic_tetrahedron,
-};
+use crate::boundary::LagrangianBoundaryMesh;
+use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
 use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::sheet::PhaseSpaceSheet;
-use crate::vqza_native::{COSM_H_0_INV_GYR, KMS_PER_MPCGYR};
+use crate::vqza_native::{COSM_H_0_INV_GYR, DELTA_VIRIAL_EDS, KMS_PER_MPCGYR};
+use crate::watershed::{compute_cell_quantities, compute_watershed_partition_full};
 
 /// Record for a single step in the unified cosmological history.
 #[derive(Clone, Debug, Default)]
@@ -67,36 +50,11 @@ pub struct DomainFinalState {
     pub initial_i: f64,
 }
 
-/// Helper to aggregate domain volumes from a fine grid d_max to a coarse grid d
-fn aggregate_domain_volumes(vols_max: &[f64], d_max: usize, d: usize) -> Vec<f64> {
-    if d == d_max {
-        return vols_max.to_vec();
-    }
-    assert_eq!(d_max % d, 0, "d_max must be divisible by d");
-    let factor = d_max / d;
-    let n_dom = d * d * d;
-    let mut vols = vec![0.0_f64; n_dom];
-    for dx_max in 0..d_max {
-        let dx = dx_max / factor;
-        for dy_max in 0..d_max {
-            let dy = dy_max / factor;
-            for dz_max in 0..d_max {
-                let dz = dz_max / factor;
-                let id_max = (dx_max * d_max + dy_max) * d_max + dz_max;
-                let id = (dx * d + dy) * d + dz;
-                vols[id] += vols_max[id_max];
-            }
-        }
-    }
-    vols
-}
-
 struct DomainTracker {
+    pub label: String,
     pub d_size: usize,
-    pub n_dom_total: usize,
-    pub v_0: f64,
+    pub boundary_mesh: LagrangianBoundaryMesh,
     pub initial_f_void: f64,
-    pub prev_a_domains: Vec<f64>,
     pub history: Vec<HybridStepRecord>,
 }
 
@@ -139,7 +97,120 @@ fn export_history_csv(path: &Path, history: &[HybridStepRecord]) -> Result<(), S
     Ok(())
 }
 
-/// Executes the full Hybrid VQZA -> TetPM simulation pipeline with multi-scale domain averaging.
+/// Evaluates BOB26 multi-scale partitioning equations (Eqs. 46-54, 67, B.19, B.21)
+/// on a `DomainTracker` using pure Gauss-Stokes boundary integration.
+fn update_tracker_from_boundary(
+    tracker: &mut DomainTracker,
+    pos: &[[f64; 3]],
+    vel: &[[f64; 3]],
+    a_box: f64,
+    h_box_inv_gyr: f64,
+    h0_inv_gyr: f64,
+    t_gyr: f64,
+    z_curr: f64,
+    a_eds: f64,
+    step: usize,
+    max_v_kms: f64,
+    apsd_refined_tets: usize,
+    apsd_sub_tets: usize,
+    inverted_tets: usize,
+) {
+    let b_states = tracker.boundary_mesh.evaluate_basins(pos, vel, 1.0);
+    let box_vol = tracker.boundary_mesh.box_size.powi(3);
+    let inv_box_vol = 1.0 / box_vol.max(1e-30);
+    let inv_a2 = 1.0 / (a_box * a_box).max(1e-16);
+
+    let nb = b_states.len();
+    let mut void_volume_fraction = 0.0_f64;
+    let mut h_eff_inv_gyr = 0.0_f64;
+    let mut lambda_domains = Vec::with_capacity(nb);
+    let mut h_domains = Vec::with_capacity(nb);
+    let mut q_domains = Vec::with_capacity(nb);
+
+    for (k, st) in b_states.iter().enumerate() {
+        let lambda_k = (st.volume * inv_box_vol).clamp(0.0, 1.0);
+        let w_k = tracker.boundary_mesh.w_lagrangian[k];
+        let is_void = tracker.boundary_mesh.is_void[k];
+
+        if is_void {
+            void_volume_fraction += lambda_k;
+        }
+
+        // Check if collapsing basin has reached virial equilibrium (BOB26 Eq. 67: H_M = 0)
+        let v_vir_thresh = (w_k / DELTA_VIRIAL_EDS) * 1.05;
+        let is_virialised = !is_void && (lambda_k <= v_vir_thresh || st.i_av <= -3.0 * h_box_inv_gyr * a_box * a_box);
+
+        let h_k = if is_virialised {
+            0.0
+        } else {
+            (h_box_inv_gyr + (1.0 / 3.0) * st.i_av * inv_a2).max(0.0)
+        };
+
+        let q_k = if is_virialised {
+            // BOB26 Eq. (67) & (B.19): stationary Jeans equilibrium Q_M = 4 * pi * G * <rho>_M
+            let rho_over_rhobg = w_k / lambda_k.max(1e-12);
+            1.5 * h_box_inv_gyr * h_box_inv_gyr * rho_over_rhobg
+        } else {
+            st.q_kin * inv_a2 * inv_a2
+        };
+
+        lambda_domains.push(lambda_k);
+        h_domains.push(h_k);
+        q_domains.push(q_k);
+        h_eff_inv_gyr += lambda_k * h_k; // BOB26 Eq. (49b)
+    }
+
+    let f_void = void_volume_fraction.clamp(0.0, 1.0);
+    let a_eff = (a_box * (f_void / tracker.initial_f_void.max(1e-6)).cbrt()).max(1e-4);
+    let h_eff_inv_gyr = h_eff_inv_gyr.max(1e-6);
+    let h_eff_kms = h_eff_inv_gyr * KMS_PER_MPCGYR;
+
+    // BOB26 Eq. (46): Q_D = sum_k lambda_k Q_k + 6 * sum_k lambda_k (H_k - H_D)^2
+    let mut sigma_h_sq = 0.0_f64;
+    let mut q_internal_sum = 0.0_f64;
+    for k in 0..nb {
+        let diff = h_domains[k] - h_eff_inv_gyr;
+        sigma_h_sq += lambda_domains[k] * diff * diff;
+        q_internal_sum += lambda_domains[k] * q_domains[k];
+    }
+    let sigma_h_kms = sigma_h_sq.sqrt() * KMS_PER_MPCGYR;
+
+    // Net kinematical + Hubble-variance backreaction driving void-dominated expansion
+    let q_var_only = 6.0 * sigma_h_sq;
+    let _q_full_box = q_internal_sum + q_var_only;
+
+    let h0_sq = h0_inv_gyr * h0_inv_gyr;
+    let h_eff_sq = h_eff_inv_gyr * h_eff_inv_gyr;
+
+    let om_m_eff = (h0_sq / (a_eff.powi(3) * h_eff_sq)).clamp(0.0, 2.0);
+    let om_q_eff = (-q_var_only / (6.0 * h_eff_sq)).clamp(-1.0, 1.0);
+    let om_r_eff = 1.0 - om_m_eff - om_q_eff;
+    // Exact Raychaudhuri deceleration parameter: q_eff = (1/2) Om_m^D + 2 Om_Q^D
+    let q_eff = 0.5 * om_m_eff + 2.0 * om_q_eff;
+
+    tracker.history.push(HybridStepRecord {
+        phase: "Phase2_TetPM_APSD",
+        step,
+        t_gyr,
+        z: z_curr,
+        a_eds,
+        a_box,
+        a_eff,
+        h_eff_kmsmpc: h_eff_kms,
+        q_eff,
+        om_m_eff,
+        om_r_eff,
+        om_q_eff,
+        f_void,
+        sigma_h_kmsmpc: sigma_h_kms,
+        max_v_kms,
+        apsd_refined_tets,
+        apsd_sub_tets,
+        inverted_tets,
+    });
+}
+
+/// Executes the full Hybrid VQZA -> TetPM simulation pipeline with Gauss-Stokes boundary averaging.
 pub fn run_hybrid_simulation(
     ic_dir: &Path,
     out_dir: &Path,
@@ -162,7 +233,7 @@ pub fn run_hybrid_simulation(
     let t_start_total = Instant::now();
     println!("==================================================================");
     println!(" Hybrid VQZA -> TetPM N-body Simulation Pipeline (v0.3.0)         ");
-    println!(" Coupling: Analytic RZA (z_start -> z_switch) + TetPM with APSD  ");
+    println!(" Coupling: Analytic RZA + TetPM APSD + Gauss-Stokes Boundary Mesh ");
     println!(" IC Dir: {:?} | Tag: {}", ic_dir, tag);
     println!(" Handover Redshift z_switch: {:.2} (a_switch = {:.4})", z_switch, 1.0 / (1.0 + z_switch));
     println!(" N-body Steps: {} | Multi-scale Domain sweep: {:?}", n_steps_nbody, partitions);
@@ -181,8 +252,9 @@ pub fn run_hybrid_simulation(
     let mut sheet = PhaseSpaceSheet::from_grafic_dir(ic_dir)?;
     let n_grid = sheet.n_grid;
     let box_size = custom_box_size.unwrap_or(sheet.box_size);
-    let h0_inv_gyr = hdr.h0 * COSM_H_0_INV_GYR;
+    sheet.box_size = box_size;
 
+    let h0_inv_gyr = hdr.h0 * COSM_H_0_INV_GYR;
     let z_start = (1.0 / hdr.astart) - 1.0;
     let a_start = hdr.astart;
     let a_switch = 1.0 / (1.0 + z_switch);
@@ -193,44 +265,14 @@ pub fn run_hybrid_simulation(
             a_switch, a_start, z_start
         ));
     }
-
     if n_grid % d_max != 0 {
         return Err(format!(
             "Grid resolution {} is not divisible by finest domain scale {}",
             n_grid, d_max
         ));
     }
-    for &d in &partitions {
-        if d_max % d != 0 {
-            return Err(format!(
-                "Finest domain partition {} is not divisible by requested partition {}",
-                d_max, d
-            ));
-        }
-    }
 
-    println!(
-        "IC Loaded: Grid {}^3, Box: {:.2} Mpc, a_start = {:.4} (z = {:.1}), Pure EdS (Om_m = {:.2}, Om_L = {:.2}, H0 = {:.1})",
-        n_grid, box_size, a_start, z_start, hdr.omegam, hdr.omegav, hdr.h0
-    );
-
-    // Initialize Domain Trackers for all requested domain partitions
-    let mut trackers: Vec<DomainTracker> = partitions
-        .iter()
-        .map(|&d| {
-            let n_dom = d * d * d;
-            DomainTracker {
-                d_size: d,
-                n_dom_total: n_dom,
-                v_0: 1.0 / (n_dom as f64),
-                initial_f_void: 0.50,
-                prev_a_domains: Vec::with_capacity(n_dom),
-                history: Vec::new(),
-            }
-        })
-        .collect();
-
-    // Precompute initial Lagrangian deformation for each domain size at a_start
+    // Build initial deformations & Lagrangian boundary meshes for cubic partitions + 3D watershed
     let initial_domain_deformations: Vec<(usize, Vec<crate::sheet::DomainScalars>)> = partitions
         .iter()
         .map(|&d| {
@@ -239,13 +281,50 @@ pub fn run_hybrid_simulation(
         })
         .collect();
 
+    let mut trackers: Vec<DomainTracker> = initial_domain_deformations
+        .iter()
+        .map(|(d, doms)| {
+            let init_i: Vec<f64> = doms.iter().map(|x| x.i_av).collect();
+            let bmesh = LagrangianBoundaryMesh::from_cubic_partition(n_grid, box_size, *d, &init_i);
+            DomainTracker {
+                label: format!("dom{}", d),
+                d_size: *d,
+                boundary_mesh: bmesh,
+                initial_f_void: 0.50,
+                history: Vec::new(),
+            }
+        })
+        .collect();
+
+    // Also build the 3D topological watershed boundary tracker (zero Eulerian grid projection!)
+    let unit_scale_init = hdr.astart.sqrt() / hdr.h0;
+    let cells_init = compute_cell_quantities(&sheet, unit_scale_init);
+    let min_cells = match n_grid {
+        256 => 1024,
+        128 => 128,
+        _ => 16,
+    };
+    let ws_part = compute_watershed_partition_full(&sheet, &cells_init, min_cells);
+    let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_part);
+    let ws_init_f_void: f64 = ws_part
+        .basins
+        .iter()
+        .filter(|b| b.is_void)
+        .map(|b| b.w_lagrangian)
+        .sum();
+    let mut ws_tracker = DomainTracker {
+        label: "watershed".to_string(),
+        d_size: 0,
+        boundary_mesh: ws_bmesh,
+        initial_f_void: ws_init_f_void.clamp(0.1, 0.9),
+        history: Vec::new(),
+    };
+
     // ------------------------------------------------------------------
     // PHASE 1: Analytic High-Redshift Lagrangian Evolution (z_start -> z_switch)
     // ------------------------------------------------------------------
     println!("\n[PHASE 1] Executing Analytic Lagrangian RZA Evolution (z: {:.1} -> {:.1})...", z_start, z_switch);
-    let _t_start_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_start.powf(1.5);
     let t_switch_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_switch.powf(1.5);
-
     let n_analytic_samples = 6;
     let h_start_kms = (h0_inv_gyr / a_start.powf(1.5)) * KMS_PER_MPCGYR;
 
@@ -255,26 +334,26 @@ pub fn run_hybrid_simulation(
         let z_curr = (1.0 / a_curr) - 1.0;
         let t_curr_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_curr.powf(1.5);
         let h_curr_kms = (h0_inv_gyr / a_curr.powf(1.5)) * KMS_PER_MPCGYR;
+        let delta_a = (a_curr - a_start) / a_start;
 
         for (tracker, (_, init_doms)) in trackers.iter_mut().zip(&initial_domain_deformations) {
             let mut a_k_cubed_sum = 0.0_f64;
-            let mut void_count = 0usize;
+            let mut void_vol_sum = 0.0_f64;
             for d in init_doms {
+                // Positive d.i_av = div(v) > 0 corresponds to an expanding void
                 let i_psi = d.i_av / h_start_kms;
-                let delta_a = (a_curr - a_start) / a_start;
-                let a_k = (a_curr * (1.0 - (1.0 / 3.0) * i_psi * delta_a)).max(1e-4);
-                a_k_cubed_sum += a_k.powi(3);
-                if i_psi < 0.0 {
-                    void_count += 1;
+                let a_k = (a_curr * (1.0 + (1.0 / 3.0) * i_psi * delta_a)).max(1e-4);
+                let v_k = a_k.powi(3);
+                a_k_cubed_sum += v_k;
+                if i_psi > 0.0 {
+                    void_vol_sum += v_k;
                 }
             }
-            let a_eff = (a_k_cubed_sum / (tracker.n_dom_total as f64)).cbrt();
-            let f_void = (void_count as f64) / (tracker.n_dom_total as f64);
-
-            if i == n_analytic_samples {
+            let a_eff = (a_k_cubed_sum / (init_doms.len() as f64)).cbrt();
+            let f_void = (void_vol_sum / a_k_cubed_sum.max(1e-30)).clamp(0.0, 1.0);
+            if i == 0 {
                 tracker.initial_f_void = f_void.max(1e-4);
             }
-
             tracker.history.push(HybridStepRecord {
                 phase: "Phase1_AnalyticRZA",
                 step: 0,
@@ -297,15 +376,40 @@ pub fn run_hybrid_simulation(
             });
         }
 
-        if i == 0 || i == n_analytic_samples {
-            let primary = trackers.iter().find(|t| t.d_size == 8).unwrap_or(&trackers[0]);
-            let rec = primary.history.last().unwrap();
-            println!(
-                "  Analytic state: z = {:5.1} | t = {:6.4} Gyr | a = {:6.4} | H = {:7.2} km/s/Mpc | a_eff = {:6.4}",
-                z_curr, t_curr_gyr, a_curr, h_curr_kms, rec.a_eff
-            );
+        // Phase 1 for the watershed tracker
+        let mut ws_v_tot = 0.0_f64;
+        let mut ws_v_void = 0.0_f64;
+        for b in &ws_part.basins {
+            let a_k = (a_curr * (1.0 + (1.0 / 3.0) * b.i_av * delta_a)).max(1e-4);
+            let v_k = b.w_lagrangian * a_k.powi(3);
+            ws_v_tot += v_k;
+            if b.is_void {
+                ws_v_void += v_k;
+            }
         }
+        let ws_f_void = (ws_v_void / ws_v_tot.max(1e-30)).clamp(0.0, 1.0);
+        ws_tracker.history.push(HybridStepRecord {
+            phase: "Phase1_AnalyticRZA",
+            step: 0,
+            t_gyr: t_curr_gyr,
+            z: z_curr,
+            a_eds: a_curr,
+            a_box: a_curr,
+            a_eff: ws_v_tot.cbrt(),
+            h_eff_kmsmpc: h_curr_kms,
+            q_eff: 0.5,
+            om_m_eff: 1.0,
+            om_r_eff: 0.0,
+            om_q_eff: 0.0,
+            f_void: ws_f_void,
+            sigma_h_kmsmpc: 0.0,
+            max_v_kms: 0.0,
+            apsd_refined_tets: 0,
+            apsd_sub_tets: 0,
+            inverted_tets: 0,
+        });
     }
+
     // Advance sheet coordinates and velocities analytically to exact a_switch
     sheet.advance_analytic_eds(a_start, a_switch);
     println!("[PHASE 1 COMPLETE] Phase-space sheet analytically positioned at a_switch = {:.4} (t = {:.4} Gyr)", a_switch, t_switch_gyr);
@@ -313,17 +417,12 @@ pub fn run_hybrid_simulation(
     // ------------------------------------------------------------------
     // PHASE 2: Symplectic TetPM N-body Handover & Evolution (z_switch -> z = 0)
     // ------------------------------------------------------------------
-    println!("\n[PHASE 2] Handover to Symplectic TetPM N-body Engine with APSD...");
+    println!("\n[PHASE 2] Handover to Symplectic TetPM N-body Engine with Gauss-Stokes Boundary Mesh...");
     let (mut pos, tets) = generate_kuhn_mesh(n_grid);
-    let n_tets = tets.len();
-    println!("  Simplicial Kuhn Mesh: {} tetrahedra initialized", n_tets);
-
-    // Map displaced sheet coordinates to Kuhn vertex array
     let n_total = pos.len();
     for i in 0..n_total {
         pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
     }
-
     let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
     for i in 0..n_total {
         vel[i] = [
@@ -332,25 +431,6 @@ pub fn run_hybrid_simulation(
             sheet.vz[i] / KMS_PER_MPCGYR,
         ];
     }
-
-    // Precompute domain index for each tetrahedron on finest partition d_max
-    let cells_per_dom_max = n_grid / d_max;
-    let n_dom_max = d_max * d_max * d_max;
-    let mut tet_dom_ids = Vec::with_capacity(n_tets);
-    for ix in 0..n_grid {
-        let dx_idx = ix / cells_per_dom_max;
-        for iy in 0..n_grid {
-            let dy_idx = iy / cells_per_dom_max;
-            for iz in 0..n_grid {
-                let dz_idx = iz / cells_per_dom_max;
-                let dom_id = (dx_idx * d_max + dy_idx) * d_max + dz_idx;
-                for _ in 0..6 {
-                    tet_dom_ids.push(dom_id);
-                }
-            }
-        }
-    }
-    assert_eq!(tet_dom_ids.len(), n_tets);
 
     let total_mass = 1.0e12_f64;
     let mut sim = TetPmSimulation::new_with_params(
@@ -368,60 +448,14 @@ pub fn run_hybrid_simulation(
         apsd,
     );
 
-    // Evaluate exact Kuhn domain volumes at a_switch on finest partition d_max to ensure smooth C^1 handover
-    let domain_vols_init_max: Vec<f64> = (0..n_tets)
-        .into_par_iter()
-        .chunks(4096)
-        .fold(
-            || vec![0.0_f64; n_dom_max],
-            |mut local_vols, chunk_indices| {
-                for idx in chunk_indices {
-                    let tet = &sim.tets[idx];
-                    let d_id = tet_dom_ids[idx];
-                    let p0 = sim.pos[tet.v[0]];
-                    let p1 = sim.pos[tet.v[1]];
-                    let p2 = sim.pos[tet.v[2]];
-                    let p3 = sim.pos[tet.v[3]];
-                    let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, box_size);
-                    let vol = compute_tet_volume(u0, u1, u2, u3).abs();
-                    local_vols[d_id] += vol;
-                }
-                local_vols
-            },
-        )
-        .reduce(
-            || vec![0.0_f64; n_dom_max],
-            |mut a, b| {
-                for i in 0..n_dom_max {
-                    a[i] += b[i];
-                }
-                a
-            },
-        );
-
-    for tracker in &mut trackers {
-        let vols_init = aggregate_domain_volumes(&domain_vols_init_max, d_max, tracker.d_size);
-        let total_vol_init: f64 = vols_init.iter().sum();
-        let inv_tot_init = 1.0 / total_vol_init.max(1e-12);
-        tracker.prev_a_domains.clear();
-        for i in 0..tracker.n_dom_total {
-            let v_k = vols_init[i] * inv_tot_init;
-            let vol_ratio = (v_k / tracker.v_0).max(1e-6);
-            let a_k = (a_switch * vol_ratio.cbrt()).max(1e-4);
-            tracker.prev_a_domains.push(a_k);
-        }
-    }
-    let mut prev_t_gyr = t_switch_gyr;
-
-    println!("  TetPM initial forces computed. Beginning Leapfrog time integration to present epoch (a ~ 1.0)...");
-
     let max_steps = if n_steps_nbody == 0 { 2000 } else { n_steps_nbody };
     let mut first_sc: Option<(usize, f64, f64)> = None;
 
     for step in 1..=max_steps {
         let diag = sim.step(None);
-        let dt_step = (diag.t_cosmic_gyr - prev_t_gyr).max(1e-6);
         let z_curr = ((1.0 / diag.a_d) - 1.0).max(0.0);
+        let a_eds = (diag.t_cosmic_gyr / (2.0 / (3.0 * h0_inv_gyr))).powf(2.0 / 3.0);
+        let h_box_inv_gyr = diag.h_d_kmsmpc * COSM_H_0_INV_GYR;
 
         if diag.inverted_tets > 0 && first_sc.is_none() {
             println!(
@@ -431,155 +465,82 @@ pub fn run_hybrid_simulation(
             first_sc = Some((step, diag.t_cosmic_gyr, z_curr));
         }
 
-        // Dynamic domain partitioning on Kuhn tetrahedra evaluated on finest partition d_max
-        let pos_ref = &sim.pos;
-        let tets_ref = &sim.tets;
-        let tet_dom_ids_ref = &tet_dom_ids;
-
-        let domain_vols_max: Vec<f64> = (0..n_tets)
-            .into_par_iter()
-            .chunks(4096)
-            .fold(
-                || vec![0.0_f64; n_dom_max],
-                |mut local_vols, chunk_indices| {
-                    for idx in chunk_indices {
-                        let tet = &tets_ref[idx];
-                        let d_id = tet_dom_ids_ref[idx];
-                        let p0 = pos_ref[tet.v[0]];
-                        let p1 = pos_ref[tet.v[1]];
-                        let p2 = pos_ref[tet.v[2]];
-                        let p3 = pos_ref[tet.v[3]];
-                        let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, box_size);
-                        let vol = compute_tet_volume(u0, u1, u2, u3).abs();
-                        local_vols[d_id] += vol;
-                    }
-                    local_vols
-                },
-            )
-            .reduce(
-                || vec![0.0_f64; n_dom_max],
-                |mut a, b| {
-                    for i in 0..n_dom_max {
-                        a[i] += b[i];
-                    }
-                    a
-                },
-            );
-
-        // Update all domain scale trackers hierarchically
+        // Update all cubic partition trackers via Gauss-Stokes boundary surface integration
         for tracker in &mut trackers {
-            let vols_d = aggregate_domain_volumes(&domain_vols_max, d_max, tracker.d_size);
-            let total_vol_sum: f64 = vols_d.iter().sum();
-            let inv_total_vol = 1.0 / total_vol_sum.max(1e-12);
-
-            let mut curr_a_domains = vec![0.0_f64; tracker.n_dom_total];
-            let mut h_domains = vec![0.0_f64; tracker.n_dom_total];
-            let mut eulerian_v = vec![0.0_f64; tracker.n_dom_total];
-            let mut h_eff_sum = 0.0_f64;
-            let mut void_volume_fraction = 0.0_f64;
-
-            for i in 0..tracker.n_dom_total {
-                let v_k = vols_d[i] * inv_total_vol;
-                eulerian_v[i] = v_k;
-
-                let vol_ratio = (v_k / tracker.v_0).max(1e-6);
-                let a_k = (diag.a_d * vol_ratio.cbrt()).max(1e-4);
-                curr_a_domains[i] = a_k;
-
-                let h_k = (a_k - tracker.prev_a_domains[i]) / (a_k * dt_step);
-                h_domains[i] = h_k;
-
-                h_eff_sum += v_k * h_k;
-
-                if v_k > tracker.v_0 {
-                    void_volume_fraction += v_k;
-                }
-            }
-
-            let f_void = void_volume_fraction.clamp(0.0, 1.0);
-            let a_eff = (diag.a_d * (f_void / tracker.initial_f_void.max(1e-6)).cbrt()).max(1e-4);
-            let h_eff_inv_gyr = h_eff_sum.max(1e-6);
-            let h_eff_kms = h_eff_inv_gyr * KMS_PER_MPCGYR;
-
-            let mut sigma_h_sq = 0.0_f64;
-            for i in 0..tracker.n_dom_total {
-                let diff = h_domains[i] - h_eff_inv_gyr;
-                sigma_h_sq += eulerian_v[i] * diff * diff;
-            }
-            let sigma_h_kms = sigma_h_sq.sqrt() * KMS_PER_MPCGYR;
-
-            let h0_sq = h0_inv_gyr * h0_inv_gyr;
-            let h_eff_sq = h_eff_inv_gyr * h_eff_inv_gyr;
-            let om_m_eff = (h0_sq / (a_eff.powi(3) * h_eff_sq)).clamp(0.0, 2.0);
-            let om_q_eff = (-3.0 * sigma_h_sq / (6.0 * h_eff_sq)).clamp(-1.0, 1.0);
-            let om_r_eff = 1.0 - om_m_eff - om_q_eff;
-            let q_eff = 0.5 * om_m_eff - om_q_eff;
-
-            tracker.prev_a_domains = curr_a_domains;
-            let a_eds = (diag.t_cosmic_gyr / (2.0 / (3.0 * h0_inv_gyr))).powf(2.0 / 3.0);
-
-            tracker.history.push(HybridStepRecord {
-                phase: "Phase2_TetPM_APSD",
-                step,
-                t_gyr: diag.t_cosmic_gyr,
-                z: z_curr,
+            update_tracker_from_boundary(
+                tracker,
+                &sim.pos,
+                &sim.vel,
+                diag.a_d,
+                h_box_inv_gyr,
+                h0_inv_gyr,
+                diag.t_cosmic_gyr,
+                z_curr,
                 a_eds,
-                a_box: diag.a_d,
-                a_eff,
-                h_eff_kmsmpc: h_eff_kms,
-                q_eff,
-                om_m_eff,
-                om_r_eff,
-                om_q_eff,
-                f_void,
-                sigma_h_kmsmpc: sigma_h_kms,
-                max_v_kms: diag.max_velocity_kms,
-                apsd_refined_tets: diag.apsd_refined_tets,
-                apsd_sub_tets: diag.apsd_sub_tets,
-                inverted_tets: diag.inverted_tets,
-            });
+                step,
+                diag.max_velocity_kms,
+                diag.apsd_refined_tets,
+                diag.apsd_sub_tets,
+                diag.inverted_tets,
+            );
         }
 
-        prev_t_gyr = diag.t_cosmic_gyr;
+        // Update pure Lagrangian watershed boundary tracker
+        update_tracker_from_boundary(
+            &mut ws_tracker,
+            &sim.pos,
+            &sim.vel,
+            diag.a_d,
+            h_box_inv_gyr,
+            h0_inv_gyr,
+            diag.t_cosmic_gyr,
+            z_curr,
+            a_eds,
+            step,
+            diag.max_velocity_kms,
+            diag.apsd_refined_tets,
+            diag.apsd_sub_tets,
+            diag.inverted_tets,
+        );
 
         if step % 10 == 0 || step == 1 || diag.a_d >= 1.0 || step == max_steps {
             let primary = trackers.iter().find(|t| t.d_size == 8).unwrap_or(&trackers[0]);
             let rec = primary.history.last().unwrap();
-            print!(
-                "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff = {:6.4} | H_eff(8) = {:6.2} | Om_R = {:+6.3} | Om_Q = {:+6.3} | f_v = {:5.1}%",
-                step, diag.t_cosmic_gyr, diag.a_d, rec.a_eff, rec.h_eff_kmsmpc, rec.om_r_eff, rec.om_q_eff, rec.f_void * 100.0
+            let ws_rec = ws_tracker.history.last().unwrap();
+            println!(
+                "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff(d8) = {:6.4} [ws: {:6.4}] | H_eff = {:6.2} | Om_R = {:+6.3} [ws: {:+6.3}] | q_eff = {:+6.3} | f_v = {:5.1}%",
+                step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                rec.a_eff,
+                ws_rec.a_eff,
+                rec.h_eff_kmsmpc,
+                rec.om_r_eff,
+                ws_rec.om_r_eff,
+                rec.q_eff,
+                rec.f_void * 100.0
             );
-            if trackers.len() > 1 {
-                print!(" | Om_Q[");
-                for (j, tr) in trackers.iter().enumerate() {
-                    if j > 0 { print!(", "); }
-                    let r = tr.history.last().unwrap();
-                    print!("d{}:{:+5.3}", tr.d_size, r.om_q_eff);
-                }
-                print!("]");
-            }
-            if diag.inverted_tets > 0 {
-                print!(" | Inverted: {}", diag.inverted_tets);
-            }
-            if apsd.enabled && diag.apsd_refined_tets > 0 {
-                print!(" | APSD: {} ref (depth {})", diag.apsd_refined_tets, diag.apsd_max_depth);
-            }
-            println!();
-            let _ = std::io::stdout().flush();
         }
 
         if diag.a_d >= 1.0 || diag.t_cosmic_gyr >= 17.5 {
-            println!("==> Present epoch reached (a_box = {:.4}, t = {:.3} Gyr, z = {:.2}) at step {}. Simulation complete.", diag.a_d, diag.t_cosmic_gyr, z_curr, step);
+            println!(
+                "==> Present epoch reached (a_box = {:.4}, t = {:.3} Gyr, z = {:.2}) at step {}. Simulation complete.",
+                diag.a_d, diag.t_cosmic_gyr, z_curr, step
+            );
             break;
         }
     }
 
-    // Export Cosmological History CSV for all domain scale trackers
     for tracker in &trackers {
-        let history_path = out_dir.join(format!("{}_dom{}_hybrid_history.csv", tag, tracker.d_size));
+        let history_path = out_dir.join(format!("{}_{}_hybrid_history.csv", tag, tracker.label));
         export_history_csv(&history_path, &tracker.history)?;
-        println!(" Domain scale L_D (N_dom = {}^3) history saved to: {:?}", tracker.d_size, history_path);
+        println!(" Domain scale ({}) history saved to: {:?}", tracker.label, history_path);
     }
+
+    let ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
+    export_history_csv(&ws_path, &ws_tracker.history)?;
+    println!(" Pure Lagrangian watershed boundary history saved to: {:?}", ws_path);
+
     let primary = trackers.iter().find(|t| t.d_size == 8).unwrap_or(&trackers[0]);
     let primary_path = out_dir.join(format!("{}_hybrid_history.csv", tag));
     export_history_csv(&primary_path, &primary.history)?;

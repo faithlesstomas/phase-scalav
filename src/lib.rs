@@ -11,3 +11,4 @@ pub mod watershed;
 pub mod apsd;
 pub mod benchmarks;
 pub mod hybrid;
+pub mod boundary;

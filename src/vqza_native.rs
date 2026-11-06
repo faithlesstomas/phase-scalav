@@ -981,12 +981,18 @@ pub fn solve_vqza_native_with_tmax(
     ) && n_t >= 5
     {
         for i_t in 1..(n_t - 1) {
+            let dt1 = epochs[i_t].t_gyr - epochs[i_t - 1].t_gyr;
             let dt2 = epochs[i_t + 1].t_gyr - epochs[i_t - 1].t_gyr;
             let adot_c = (epochs[i_t + 1].a_eff - epochs[i_t - 1].a_eff) / dt2;
+            let addot_c = (epochs[i_t + 1].a_eff - 2.0 * epochs[i_t].a_eff + epochs[i_t - 1].a_eff)
+                / (dt1 * dt1).max(1e-30);
             let h_invgyr = adot_c / epochs[i_t].a_eff;
             epochs[i_t].h_eff_kmsmpc = h_invgyr * KMS_PER_MPCGYR;
+            epochs[i_t].q_decel_eff =
+                -(addot_c / epochs[i_t].a_eff) / (h_invgyr * h_invgyr).max(1e-30);
             epochs[i_t].om_m_eff =
                 gm_const / (adot_c * adot_c * epochs[i_t].a_eff).max(1e-30);
+            epochs[i_t].om_q_eff = 0.5 * (epochs[i_t].q_decel_eff - 0.5 * epochs[i_t].om_m_eff);
             epochs[i_t].om_r_eff = 1.0 - epochs[i_t].om_m_eff - epochs[i_t].om_q_eff;
             epochs[i_t].f_void_fi = finite_infinity_void_fraction(epochs[i_t].om_m_eff);
         }
