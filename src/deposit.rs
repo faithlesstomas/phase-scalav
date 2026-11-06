@@ -78,12 +78,15 @@ pub fn unwrap_periodic_tetrahedron(
     p3: [f64; 3],
     box_size: f64,
 ) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+    let half_l = 0.5 * box_size;
     let unwrap = |p: [f64; 3]| -> [f64; 3] {
-        let mut d = [p[0] - p0[0], p[1] - p0[1], p[2] - p0[2]];
-        for k in 0..3 {
-            d[k] -= box_size * (d[k] / box_size).round();
-        }
-        [p0[0] + d[0], p0[1] + d[1], p0[2] + d[2]]
+        let mut d0 = p[0] - p0[0];
+        let mut d1 = p[1] - p0[1];
+        let mut d2 = p[2] - p0[2];
+        if d0 > half_l { d0 -= box_size; } else if d0 < -half_l { d0 += box_size; }
+        if d1 > half_l { d1 -= box_size; } else if d1 < -half_l { d1 += box_size; }
+        if d2 > half_l { d2 -= box_size; } else if d2 < -half_l { d2 += box_size; }
+        [p0[0] + d0, p0[1] + d1, p0[2] + d2]
     };
 
     (p0, unwrap(p1), unwrap(p2), unwrap(p3))
@@ -166,26 +169,26 @@ impl TetDeposition {
 
                             let q_mass = tet_mass * w_q;
 
-                            // Wrap point back into [0, box_size)
-                            let rx = px.rem_euclid(l);
-                            let ry = py.rem_euclid(l);
-                            let rz = pz.rem_euclid(l);
+                            // Fast periodic wrap: avoid fmod when in [0, l)
+                            let rx = if px >= 0.0 && px < l { px } else { px.rem_euclid(l) };
+                            let ry = if py >= 0.0 && py < l { py } else { py.rem_euclid(l) };
+                            let rz = if pz >= 0.0 && pz < l { pz } else { pz.rem_euclid(l) };
 
-                            let fx = rx * inv_dx;
-                            let fy = ry * inv_dx;
-                            let fz = rz * inv_dx;
+                            let fx = (rx * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+                            let fy = (ry * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+                            let fz = (rz * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
 
-                            let ix0 = (fx.floor() as usize) % n;
-                            let iy0 = (fy.floor() as usize) % n;
-                            let iz0 = (fz.floor() as usize) % n;
+                            let ix0 = fx as usize;
+                            let iy0 = fy as usize;
+                            let iz0 = fz as usize;
 
-                            let ix1 = (ix0 + 1) % n;
-                            let iy1 = (iy0 + 1) % n;
-                            let iz1 = (iz0 + 1) % n;
+                            let ix1 = if ix0 + 1 == n { 0 } else { ix0 + 1 };
+                            let iy1 = if iy0 + 1 == n { 0 } else { iy0 + 1 };
+                            let iz1 = if iz0 + 1 == n { 0 } else { iz0 + 1 };
 
-                            let tx = fx - fx.floor();
-                            let ty = fy - fy.floor();
-                            let tz = fz - fz.floor();
+                            let tx = fx - ix0 as f64;
+                            let ty = fy - iy0 as f64;
+                            let tz = fz - iz0 as f64;
 
                             let w000 = (1.0 - tx) * (1.0 - ty) * (1.0 - tz);
                             let w001 = (1.0 - tx) * (1.0 - ty) * tz;
@@ -319,25 +322,26 @@ impl TetDeposition {
 
                                 let q_mass = sub_m * w_q;
 
-                                let rx = px.rem_euclid(l);
-                                let ry = py.rem_euclid(l);
-                                let rz = pz.rem_euclid(l);
+                                // Fast periodic wrap: avoid fmod when in [0, l)
+                                let rx = if px >= 0.0 && px < l { px } else { px.rem_euclid(l) };
+                                let ry = if py >= 0.0 && py < l { py } else { py.rem_euclid(l) };
+                                let rz = if pz >= 0.0 && pz < l { pz } else { pz.rem_euclid(l) };
 
-                                let fx = rx * inv_dx;
-                                let fy = ry * inv_dx;
-                                let fz = rz * inv_dx;
+                                let fx = (rx * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+                                let fy = (ry * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+                                let fz = (rz * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
 
-                                let ix0 = (fx.floor() as usize) % n;
-                                let iy0 = (fy.floor() as usize) % n;
-                                let iz0 = (fz.floor() as usize) % n;
+                                let ix0 = fx as usize;
+                                let iy0 = fy as usize;
+                                let iz0 = fz as usize;
 
-                                let ix1 = (ix0 + 1) % n;
-                                let iy1 = (iy0 + 1) % n;
-                                let iz1 = (iz0 + 1) % n;
+                                let ix1 = if ix0 + 1 == n { 0 } else { ix0 + 1 };
+                                let iy1 = if iy0 + 1 == n { 0 } else { iy0 + 1 };
+                                let iz1 = if iz0 + 1 == n { 0 } else { iz0 + 1 };
 
-                                let tx = fx - fx.floor();
-                                let ty = fy - fy.floor();
-                                let tz = fz - fz.floor();
+                                let tx = fx - ix0 as f64;
+                                let ty = fy - iy0 as f64;
+                                let tz = fz - iz0 as f64;
 
                                 let w000 = (1.0 - tx) * (1.0 - ty) * (1.0 - tz);
                                 let w001 = (1.0 - tx) * (1.0 - ty) * tz;

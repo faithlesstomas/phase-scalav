@@ -223,7 +223,8 @@ impl TetPmSimulation {
             .reduce(|| 0.0, f64::max);
 
         let dx = self.deposit.dx;
-        let eps_soft = 0.05 * dx;
+        // In pure Particle-Mesh (PM) codes, the grid naturally regularizes forces on the scale dx
+        let eps_soft = 0.5 * dx;
 
         let dtau_accel = if max_accel > 1e-12 {
             eta * (eps_soft / max_accel).sqrt()
@@ -237,7 +238,7 @@ impl TetPmSimulation {
             5.0
         };
 
-        // Cosmological expansion limiter: delta a / a <= 0.05
+        // Cosmological expansion limiter: delta a / a <= 0.03 (accurate 3% relative scale factor growth)
         let dtau_cosmo = if self.h0_inv_gyr > 1e-12 {
             let h_eff = match self.cosmology_mode {
                 CosmologyMode::Static => 1.0,
@@ -245,7 +246,7 @@ impl TetPmSimulation {
                     (self.h0_inv_gyr / self.a_d.powf(1.5)).max(1e-6)
                 }
             };
-            0.05 / (self.a_d * self.a_d * h_eff)
+            0.03 / (self.a_d * self.a_d * h_eff)
         } else {
             2.0
         };
@@ -255,7 +256,7 @@ impl TetPmSimulation {
 
     /// Advances the simulation by one full symplectic Kick-Drift-Kick step with closed-loop Buchert feedback.
     pub fn step(&mut self, custom_dtau: Option<f64>) -> StepDiagnostics {
-        let dtau = custom_dtau.unwrap_or_else(|| self.compute_adaptive_dtau(0.15, 0.4));
+        let dtau = custom_dtau.unwrap_or_else(|| self.compute_adaptive_dtau(0.35, 0.8));
         let half_dtau = 0.5 * dtau;
         let l = self.box_size;
 

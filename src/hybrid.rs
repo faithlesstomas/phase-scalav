@@ -250,21 +250,54 @@ pub fn run_hybrid_simulation(
         apsd,
     );
 
-    let _initial_domain_vol = (box_size * box_size * box_size) / (n_dom_total as f64);
-    let delta_a_switch = (a_switch - a_start) / a_start;
+    let v_0 = 1.0 / (n_dom_total as f64);
+    let initial_f_void = 0.50_f64;
+
+    // Evaluate exact Kuhn domain volumes at a_switch to ensure smooth C^1 handover
+    let domain_vols_init: Vec<f64> = (0..n_tets)
+        .into_par_iter()
+        .chunks(4096)
+        .fold(
+            || vec![0.0_f64; n_dom_total],
+            |mut local_vols, chunk_indices| {
+                for idx in chunk_indices {
+                    let tet = &sim.tets[idx];
+                    let d_id = tet_dom_ids[idx];
+                    let p0 = sim.pos[tet.v[0]];
+                    let p1 = sim.pos[tet.v[1]];
+                    let p2 = sim.pos[tet.v[2]];
+                    let p3 = sim.pos[tet.v[3]];
+                    let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, box_size);
+                    let vol = compute_tet_volume(u0, u1, u2, u3).abs();
+                    local_vols[d_id] += vol;
+                }
+                local_vols
+            },
+        )
+        .reduce(
+            || vec![0.0_f64; n_dom_total],
+            |mut a, b| {
+                for i in 0..n_dom_total {
+                    a[i] += b[i];
+                }
+                a
+            },
+        );
+
+    let total_vol_init: f64 = domain_vols_init.iter().sum();
+    let inv_tot_init = 1.0 / total_vol_init.max(1e-12);
     let mut prev_a_domains = Vec::with_capacity(n_dom_total);
-    for d in &initial_domains {
-        let i_psi = d.i_av / h_start_kms;
-        let a_k_init = (a_switch * (1.0 - (1.0 / 3.0) * i_psi * delta_a_switch)).max(1e-4);
-        prev_a_domains.push(a_k_init);
+    for i in 0..n_dom_total {
+        let v_k = domain_vols_init[i] * inv_tot_init;
+        let vol_ratio = (v_k / v_0).max(1e-6);
+        let a_k = (a_switch * vol_ratio.cbrt()).max(1e-4);
+        prev_a_domains.push(a_k);
     }
     let mut prev_t_gyr = t_switch_gyr;
 
     println!("  TetPM initial forces computed. Beginning Leapfrog time integration to present epoch (a ~ 1.0)...");
 
     let max_steps = if n_steps_nbody == 0 { 2000 } else { n_steps_nbody };
-    let v_0 = 1.0 / (n_dom_total as f64);
-    let initial_f_void = 0.50_f64;
     let mut first_sc: Option<(usize, f64, f64)> = None;
 
     for step in 1..=max_steps {
