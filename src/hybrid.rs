@@ -55,7 +55,11 @@ struct DomainTracker {
     pub d_size: usize,
     pub boundary_mesh: LagrangianBoundaryMesh,
     pub initial_f_void: f64,
+    pub min_vol_halo: Vec<f64>,
     pub is_virialised: Vec<bool>,
+    pub a_d_curr: f64,
+    pub h_d_prev_inv_gyr: f64,
+    pub prev_t_gyr: f64,
     pub history: Vec<HybridStepRecord>,
 }
 
@@ -98,7 +102,7 @@ fn export_history_csv(path: &Path, history: &[HybridStepRecord]) -> Result<(), S
     Ok(())
 }
 
-/// Evaluates BOB26 multi-scale partitioning equations (Eqs. 46-54, 67, B.19, B.21)
+/// Evaluates BOB26 multi-scale partitioning equations (Eqs. 46, 49a-c, 67, B.19, B.21)
 /// on a `DomainTracker` using pure Gauss-Stokes boundary integration.
 fn update_tracker_from_boundary(
     tracker: &mut DomainTracker,
@@ -116,20 +120,70 @@ fn update_tracker_from_boundary(
     apsd_sub_tets: usize,
     inverted_tets: usize,
 ) {
+    let dt_gyr = (t_gyr - tracker.prev_t_gyr).max(0.0);
+    tracker.prev_t_gyr = t_gyr;
+
     let b_states = tracker.boundary_mesh.evaluate_basins(pos, vel, 1.0);
-    let v_tot: f64 = b_states.iter().map(|st| st.volume).sum();
-    let inv_v_tot = 1.0 / v_tot.max(1e-30);
-    let inv_a2 = 1.0 / (a_box * a_box).max(1e-16);
+    let box_vol = tracker.boundary_mesh.box_size.powi(3);
+    let inv_a = 1.0 / a_box.max(1e-8);
+    let inv_a2 = inv_a * inv_a;
 
     let nb = b_states.len();
+    let mut v_halo_tot = 0.0_f64;
+    let mut v_void_raw_sum = 0.0_f64;
+    let mut v_basins = vec![0.0_f64; nb];
+
+    // 1. Evaluate subdomain volumes V_{F_k} enforcing BOB26 Eq. (67) stationary virial volume
+    //    (preventing post-caustic double-inversion (1-a*lam1)(1-a*lam2) > 0 volume rebound in collapsed halos)
+    for (k, st) in b_states.iter().enumerate() {
+        let w_k = tracker.boundary_mesh.w_lagrangian[k];
+        let v_lag_k = w_k * box_vol;
+        let v_vir_floor = v_lag_k / DELTA_VIRIAL_EDS;
+
+        if tracker.boundary_mesh.is_void[k] {
+            let v_pos = st.volume.max(1e-6 * v_lag_k);
+            v_void_raw_sum += v_pos;
+            v_basins[k] = v_pos;
+        } else {
+            let v_clamped = st.volume.clamp(v_vir_floor, v_lag_k);
+            if v_clamped <= tracker.min_vol_halo[k] {
+                tracker.min_vol_halo[k] = v_clamped;
+            } else if tracker.min_vol_halo[k] < 0.92 * v_lag_k
+                && st.volume > 1.02 * tracker.min_vol_halo[k]
+            {
+                // Basin has passed through caustic turnaround/virial minimum and entered multi-stream
+                // post-caustic regime: lock stationary virial volume V_M = const > 0 (BOB26 Eq. 67)
+                tracker.is_virialised[k] = true;
+            }
+            let v_halo = tracker.min_vol_halo[k];
+            v_halo_tot += v_halo;
+            v_basins[k] = v_halo;
+        }
+    }
+
+    // Partition conservation on T^3: void volume complements stationary/contracting halo volume
+    let v_void_target = (box_vol - v_halo_tot).max(1e-6 * box_vol);
+    let void_scale = if v_void_raw_sum > 0.0 {
+        v_void_target / v_void_raw_sum
+    } else {
+        1.0
+    };
+    for k in 0..nb {
+        if tracker.boundary_mesh.is_void[k] {
+            v_basins[k] *= void_scale;
+        }
+    }
+
+    let inv_box_vol = 1.0 / box_vol.max(1e-30);
     let mut void_volume_fraction = 0.0_f64;
     let mut h_eff_inv_gyr = 0.0_f64;
     let mut lambda_domains = Vec::with_capacity(nb);
     let mut h_domains = Vec::with_capacity(nb);
     let mut q_domains = Vec::with_capacity(nb);
 
+    // 2. BOB26 Eq. (49a) & (49b): lambda_k = V_{F_k} / V_D, H_D = sum_k lambda_k H_{F_k}
     for (k, st) in b_states.iter().enumerate() {
-        let lambda_k = (st.volume * inv_v_tot).max(0.0);
+        let lambda_k = (v_basins[k] * inv_box_vol).clamp(0.0, 1.0);
         let w_k = tracker.boundary_mesh.w_lagrangian[k];
         let is_void = tracker.boundary_mesh.is_void[k];
 
@@ -137,25 +191,25 @@ fn update_tracker_from_boundary(
             void_volume_fraction += lambda_k;
         }
 
-        // Check if collapsing basin has reached virial equilibrium (BOB26 Eq. 67: H_M = 0)
+        // Check if collapsing basin has reached stationary virial equilibrium (BOB26 Eq. 67: H_M = 0)
         let v_vir_thresh = (w_k / DELTA_VIRIAL_EDS) * 1.5;
         let mut is_vir = tracker.is_virialised[k];
         if !is_void && !is_vir {
-            if lambda_k <= v_vir_thresh || st.i_av <= -2.0 * h_box_inv_gyr * a_box * a_box {
+            if lambda_k <= v_vir_thresh || st.i_av * inv_a2 <= -3.0 * h_box_inv_gyr {
                 is_vir = true;
                 tracker.is_virialised[k] = true;
             }
         }
 
         let h_k = if is_vir {
+            // BOB26 Eq. (67): stationary virialized structure M_k has H_M = 0 (constant physical volume V_M > 0)
             0.0
         } else if is_void {
-            // Voids expand: H_v = H_box + (1/3) I_v / a^2.
-            // Physically bounded between H_box and 2.5 * H_box (empty Milne limit)
+            // Expanding void E_k: H_v = H_box + (1/3) <I(u)>_v / a^2
             let h_raw = h_box_inv_gyr + (1.0 / 3.0) * st.i_av * inv_a2;
             h_raw.clamp(h_box_inv_gyr * 0.8, h_box_inv_gyr * 2.5)
         } else {
-            // Non-virialized overdensity before turnaround: decelerating (H_k <= H_box)
+            // Non-virialized overdensity before virialization: decelerating (0 <= H_k <= H_box)
             let h_raw = h_box_inv_gyr + (1.0 / 3.0) * st.i_av * inv_a2;
             h_raw.clamp(0.0, h_box_inv_gyr)
         };
@@ -175,11 +229,20 @@ fn update_tracker_from_boundary(
     }
 
     let f_void = void_volume_fraction.clamp(0.0, 1.0);
-    let a_eff = (a_box * (f_void / tracker.initial_f_void.max(1e-6)).cbrt()).max(1e-4);
     let h_eff_inv_gyr = h_eff_inv_gyr.max(1e-6);
     let h_eff_kms = h_eff_inv_gyr * KMS_PER_MPCGYR;
 
-    // BOB26 Eq. (46): Q_D = sum_k lambda_k Q_k + 6 * sum_k lambda_k (H_k - H_D)^2
+    // 3. BOB26 Eq. (49b-c): exact differential consistency d(ln a_D)/dt = H_D(t) = sum_k lambda_k H_{F_k}
+    let h_avg_step = if tracker.h_d_prev_inv_gyr > 0.0 {
+        0.5 * (tracker.h_d_prev_inv_gyr + h_eff_inv_gyr)
+    } else {
+        h_eff_inv_gyr
+    };
+    tracker.a_d_curr *= (h_avg_step * dt_gyr).exp();
+    tracker.h_d_prev_inv_gyr = h_eff_inv_gyr;
+    let a_eff = tracker.a_d_curr.max(a_box);
+
+    // 4. BOB26 Eq. (46): Q_D = sum_k lambda_k Q_k + 6 * sum_k lambda_k (H_k - H_D)^2
     let mut sigma_h_sq = 0.0_f64;
     let mut q_internal_sum = 0.0_f64;
     for k in 0..nb {
@@ -287,33 +350,39 @@ pub fn run_hybrid_simulation(
     }
 
     // Build initial deformations & Lagrangian boundary meshes for cubic partitions + 3D watershed
+    let unit_scale_init = hdr.astart.sqrt() / hdr.h0;
     let initial_domain_deformations: Vec<(usize, Vec<crate::sheet::DomainScalars>)> = partitions
         .iter()
         .map(|&d| {
-            let (doms, _) = sheet.compute_domain_averages(d, 1.0);
+            let (doms, _) = sheet.compute_domain_averages(d, unit_scale_init);
             (d, doms)
         })
         .collect();
 
+    let box_vol = box_size.powi(3);
     let mut trackers: Vec<DomainTracker> = initial_domain_deformations
         .iter()
         .map(|(d, doms)| {
             let init_i: Vec<f64> = doms.iter().map(|x| x.i_av).collect();
             let bmesh = LagrangianBoundaryMesh::from_cubic_partition(n_grid, box_size, *d, &init_i);
+            let min_vol_halo: Vec<f64> = bmesh.w_lagrangian.iter().map(|&w| w * box_vol).collect();
             let nb = bmesh.n_basins;
             DomainTracker {
                 label: format!("dom{}", d),
                 d_size: *d,
                 boundary_mesh: bmesh,
                 initial_f_void: 0.50,
+                min_vol_halo,
                 is_virialised: vec![false; nb],
+                a_d_curr: a_start,
+                h_d_prev_inv_gyr: 0.0,
+                prev_t_gyr: 0.0,
                 history: Vec::new(),
             }
         })
         .collect();
 
     // Also build the 3D topological watershed boundary tracker (zero Eulerian grid projection!)
-    let unit_scale_init = hdr.astart.sqrt() / hdr.h0;
     let cells_init = compute_cell_quantities(&sheet, unit_scale_init);
     let min_cells = match n_grid {
         256 => 1024,
@@ -328,13 +397,18 @@ pub fn run_hybrid_simulation(
         .filter(|b| b.is_void)
         .map(|b| b.w_lagrangian)
         .sum();
+    let ws_min_vol_halo: Vec<f64> = ws_bmesh.w_lagrangian.iter().map(|&w| w * box_vol).collect();
     let ws_nb = ws_bmesh.n_basins;
     let mut ws_tracker = DomainTracker {
         label: "watershed".to_string(),
         d_size: 0,
         boundary_mesh: ws_bmesh,
         initial_f_void: ws_init_f_void.clamp(0.1, 0.9),
+        min_vol_halo: ws_min_vol_halo,
         is_virialised: vec![false; ws_nb],
+        a_d_curr: a_start,
+        h_d_prev_inv_gyr: 0.0,
+        prev_t_gyr: 0.0,
         history: Vec::new(),
     };
 
@@ -344,34 +418,41 @@ pub fn run_hybrid_simulation(
     println!("\n[PHASE 1] Executing Analytic Lagrangian RZA Evolution (z: {:.1} -> {:.1})...", z_start, z_switch);
     let t_switch_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_switch.powf(1.5);
     let n_analytic_samples = 6;
-    let h_start_kms = (h0_inv_gyr / a_start.powf(1.5)) * KMS_PER_MPCGYR;
 
     for i in 0..=n_analytic_samples {
         let frac = (i as f64) / (n_analytic_samples as f64);
         let a_curr = a_start + frac * (a_switch - a_start);
         let z_curr = (1.0 / a_curr) - 1.0;
         let t_curr_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_curr.powf(1.5);
-        let h_curr_kms = (h0_inv_gyr / a_curr.powf(1.5)) * KMS_PER_MPCGYR;
+        let h_curr_inv_gyr = h0_inv_gyr / a_curr.powf(1.5);
+        let h_curr_kms = h_curr_inv_gyr * KMS_PER_MPCGYR;
         let delta_a = (a_curr - a_start) / a_start;
 
         for (tracker, (_, init_doms)) in trackers.iter_mut().zip(&initial_domain_deformations) {
             let mut a_k_cubed_sum = 0.0_f64;
             let mut void_vol_sum = 0.0_f64;
-            for d in init_doms {
-                // Positive d.i_av = div(v) > 0 corresponds to an expanding void
-                let i_psi = d.i_av / h_start_kms;
+            let n_doms_f = init_doms.len() as f64;
+            for (k, d) in init_doms.iter().enumerate() {
+                // Positive d.i_av = div(Psi) > 0 corresponds to an expanding void
+                let i_psi = d.i_av;
                 let a_k = (a_curr * (1.0 + (1.0 / 3.0) * i_psi * delta_a)).max(1e-4);
-                let v_k = a_k.powi(3);
+                let v_k = a_k.powi(3) / n_doms_f;
                 a_k_cubed_sum += v_k;
                 if i_psi > 0.0 {
                     void_vol_sum += v_k;
+                } else {
+                    let v_com_k = (1.0 / n_doms_f) * box_vol * (a_k / a_curr).powi(3);
+                    tracker.min_vol_halo[k] = tracker.min_vol_halo[k].min(v_com_k);
                 }
             }
-            let a_eff = (a_k_cubed_sum / (init_doms.len() as f64)).cbrt();
+            let a_eff = a_k_cubed_sum.cbrt();
             let f_void = (void_vol_sum / a_k_cubed_sum.max(1e-30)).clamp(0.0, 1.0);
             if i == 0 {
                 tracker.initial_f_void = f_void.max(1e-4);
             }
+            tracker.a_d_curr = a_eff;
+            tracker.h_d_prev_inv_gyr = h_curr_inv_gyr;
+            tracker.prev_t_gyr = t_curr_gyr;
             tracker.history.push(HybridStepRecord {
                 phase: "Phase1_AnalyticRZA",
                 step: 0,
@@ -397,15 +478,23 @@ pub fn run_hybrid_simulation(
         // Phase 1 for the watershed tracker
         let mut ws_v_tot = 0.0_f64;
         let mut ws_v_void = 0.0_f64;
-        for b in &ws_part.basins {
+        for (k, b) in ws_part.basins.iter().enumerate() {
             let a_k = (a_curr * (1.0 + (1.0 / 3.0) * b.i_av * delta_a)).max(1e-4);
-            let v_k = b.w_lagrangian * a_k.powi(3);
+            let w_k = ws_tracker.boundary_mesh.w_lagrangian[k];
+            let v_k = w_k * a_k.powi(3);
             ws_v_tot += v_k;
             if b.is_void {
                 ws_v_void += v_k;
+            } else {
+                let v_com_k = w_k * box_vol * (a_k / a_curr).powi(3);
+                ws_tracker.min_vol_halo[k] = ws_tracker.min_vol_halo[k].min(v_com_k);
             }
         }
+        let ws_a_eff = ws_v_tot.cbrt();
         let ws_f_void = (ws_v_void / ws_v_tot.max(1e-30)).clamp(0.0, 1.0);
+        ws_tracker.a_d_curr = ws_a_eff;
+        ws_tracker.h_d_prev_inv_gyr = h_curr_inv_gyr;
+        ws_tracker.prev_t_gyr = t_curr_gyr;
         ws_tracker.history.push(HybridStepRecord {
             phase: "Phase1_AnalyticRZA",
             step: 0,
@@ -413,7 +502,7 @@ pub fn run_hybrid_simulation(
             z: z_curr,
             a_eds: a_curr,
             a_box: a_curr,
-            a_eff: ws_v_tot.cbrt(),
+            a_eff: ws_a_eff,
             h_eff_kmsmpc: h_curr_kms,
             q_eff: 0.5,
             om_m_eff: 1.0,
@@ -442,11 +531,12 @@ pub fn run_hybrid_simulation(
         pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
     }
     let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
+    let u_scale = a_switch / KMS_PER_MPCGYR;
     for i in 0..n_total {
         vel[i] = [
-            sheet.vx[i] / KMS_PER_MPCGYR,
-            sheet.vy[i] / KMS_PER_MPCGYR,
-            sheet.vz[i] / KMS_PER_MPCGYR,
+            sheet.vx[i] * u_scale,
+            sheet.vy[i] * u_scale,
+            sheet.vz[i] * u_scale,
         ];
     }
 

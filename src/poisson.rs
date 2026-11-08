@@ -186,8 +186,8 @@ impl PoissonSolver3D {
         // 2. Forward 3D FFT: delta_rho(x) -> delta_rho(k)
         self.fft_3d_forward(&mut fourier_grid);
 
-        // Source prefactor: 4 * pi * G * a_D^2
-        let source_scale = factor_4pi_g * a_d * a_d;
+        // Source prefactor in supercomoving time d\tau = dt / a_D^2: (3/2) H_0^2 \Omega_m0 * a_D
+        let source_scale = factor_4pi_g * a_d;
 
         let two_pi_over_l = 2.0 * PI / self.box_size;
         let dx = self.dx;

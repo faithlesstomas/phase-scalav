@@ -155,11 +155,12 @@ impl PhaseSpaceSheet {
             let (_, py) = read_grafic_cube(&path_py)?;
             let (_, pz) = read_grafic_cube(&path_pz)?;
 
+            let h_inv = 100.0 / hdr_x.h0.max(1.0);
             for idx in 0..n_total {
-                // In GRAFIC, ic_posc is in units of cell dx
-                sheet.psi_x[idx] = px[idx] * dx;
-                sheet.psi_y[idx] = py[idx] * dx;
-                sheet.psi_z[idx] = pz[idx] * dx;
+                // In MUSIC/GRAFIC2, ic_posc is in comoving Mpc/h; convert to physical Mpc via 1/h = 100/H0
+                sheet.psi_x[idx] = px[idx] * h_inv;
+                sheet.psi_y[idx] = py[idx] * h_inv;
+                sheet.psi_z[idx] = pz[idx] * h_inv;
             }
         } else {
             // Reconstruct displacement field from velocities via linear Zel'dovich theory:
