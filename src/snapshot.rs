@@ -623,27 +623,46 @@ fn read_dataset_u8(loc_id: HidT, name: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Computes 3D cell-level expansion scalar `I(q)` [1/Gyr], kinematic backreaction `Q(q)` [Gyr^-2],
-/// and Eulerian gridded velocity field `v_euler(x)` [km/s] from the current phase-space sheet.
-fn compute_snapshot_mesh_fields(
-    sim: &TetPmSimulation,
-) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+/// Simplicial cell-level invariants and Eulerian velocity field for full analysis snapshots.
+struct SnapshotMeshFields {
+    cell_i: Vec<f64>,
+    cell_ii: Vec<f64>,
+    cell_iii: Vec<f64>,
+    cell_jacobian_j: Vec<f64>,
+    cell_inv_tets: Vec<u8>,
+    v_euler_kms: Vec<f64>,
+}
+
+/// Computes 3D cell-level invariants `I(q)` [Gyr^-1], `II(q)` [Gyr^-2], `III(q)` [Gyr^-3],
+/// signed volume Jacobian `J = V_E / V_L`, inverted tetrahedron count (`0..6`),
+/// and Eulerian CIC velocity field `v_euler(x)` [km/s] from the current phase-space sheet.
+fn compute_snapshot_mesh_fields(sim: &TetPmSimulation) -> SnapshotMeshFields {
     let n = sim.n_grid;
     let n_cells = n * n * n;
     let inv_box = 1.0 / sim.box_size;
+    let cell_vol_lag = (sim.box_size / (n as f64)).powi(3);
+    let inv_cell_vol_lag = 1.0 / cell_vol_lag.max(1e-30);
     let inv_a = 1.0 / sim.a_d.max(1e-8);
     let inv_a2 = inv_a * inv_a;
     let inv_a4 = inv_a2 * inv_a2;
+    let inv_a6 = inv_a4 * inv_a2;
 
-    // 1. Lagrangian cell-level expansion scalar I(q) and kinematic backreaction Q(q)
+    // 1. Lagrangian cell-level invariants I(q), II(q), III(q), volume Jacobian J, and inverted_tet_count
     let mut cell_i = vec![0.0_f64; n_cells];
-    let mut cell_q = vec![0.0_f64; n_cells];
+    let mut cell_ii = vec![0.0_f64; n_cells];
+    let mut cell_iii = vec![0.0_f64; n_cells];
+    let mut cell_jacobian_j = vec![0.0_f64; n_cells];
+    let mut cell_inv_tets = vec![0_u8; n_cells];
 
     for c_idx in 0..n_cells {
         let base_tet = 6 * c_idx;
-        let mut v_sum = 0.0_f64;
+        let mut v_abs_sum = 0.0_f64;
+        let mut v_signed_sum = 0.0_f64;
         let mut i_sum = 0.0_f64;
         let mut ii_sum = 0.0_f64;
+        let mut iii_sum = 0.0_f64;
+        let mut inv_cnt = 0_u8;
+
         for sub in 0..6 {
             let tet = &sim.tets[base_tet + sub];
             let p_arr = [
@@ -658,16 +677,23 @@ fn compute_snapshot_mesh_fields(
                 sim.vel[tet.v[2]],
                 sim.vel[tet.v[3]],
             ];
-            let (vol, inv_i, inv_ii, _) = eval_tetrahedron(&p_arr, &v_arr, sim.box_size, inv_box);
+            let (vol, inv_i, inv_ii, inv_iii) =
+                eval_tetrahedron(&p_arr, &v_arr, sim.box_size, inv_box);
+            if vol < 0.0 {
+                inv_cnt += 1;
+            }
             let v_abs = vol.abs().max(1e-30);
-            v_sum += v_abs;
+            v_abs_sum += v_abs;
+            v_signed_sum += vol;
             i_sum += v_abs * inv_i;
             ii_sum += v_abs * inv_ii;
+            iii_sum += v_abs * inv_iii;
         }
-        let i_mean = (i_sum / v_sum) * inv_a2;
-        let ii_mean = (ii_sum / v_sum) * inv_a4;
-        cell_i[c_idx] = i_mean;
-        cell_q[c_idx] = 2.0 * ii_mean - (2.0 / 3.0) * i_mean * i_mean;
+        cell_i[c_idx] = (i_sum / v_abs_sum) * inv_a2;
+        cell_ii[c_idx] = (ii_sum / v_abs_sum) * inv_a4;
+        cell_iii[c_idx] = (iii_sum / v_abs_sum) * inv_a6;
+        cell_jacobian_j[c_idx] = v_signed_sum * inv_cell_vol_lag;
+        cell_inv_tets[c_idx] = inv_cnt;
     }
 
     // 2. Eulerian CIC velocity field [N, N, N, 3] in km/s
@@ -720,19 +746,41 @@ fn compute_snapshot_mesh_fields(
         }
     }
 
-    (cell_i, cell_q, v_euler_sum)
+    SnapshotMeshFields {
+        cell_i,
+        cell_ii,
+        cell_iii,
+        cell_jacobian_j,
+        cell_inv_tets,
+        v_euler_kms: v_euler_sum,
+    }
 }
 
 fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<(), String> {
     write_attr_u64(grp.id, "d_size", tracker.d_size as u64)?;
     write_attr_f64(grp.id, "initial_f_void", tracker.initial_f_void)?;
+    write_attr_f64(grp.id, "l_eff_weighted_mpch", tracker.l_eff_weighted_mpch)?;
     write_attr_f64(grp.id, "a_d_curr", tracker.a_d_curr)?;
     write_attr_f64(grp.id, "h_d_prev_inv_gyr", tracker.h_d_prev_inv_gyr)?;
     write_attr_f64(grp.id, "prev_t_gyr", tracker.prev_t_gyr)?;
 
     let nb = tracker.min_vol_halo.len() as u64;
+    write_dataset_f64(grp.id, "basin_a", &[nb], &tracker.a_sub)?;
+    write_dataset_f64(grp.id, "basin_adot", &[nb], &tracker.adot_sub)?;
+    write_dataset_f64(grp.id, "basin_addot", &[nb], &tracker.addot_sub)?;
+    write_dataset_f64(grp.id, "basin_h_kmsmpc", &[nb], &tracker.h_sub_kmsmpc)?;
+    write_dataset_f64(grp.id, "basin_q_gyr2", &[nb], &tracker.q_sub_gyr2)?;
+    write_dataset_f64(grp.id, "basin_r_curv_gyr2", &[nb], &tracker.r_curv_sub_gyr2)?;
+    write_dataset_f64(grp.id, "basin_omega_r", &[nb], &tracker.omega_r_sub)?;
+    write_dataset_f64(grp.id, "basin_rho_ratio", &[nb], &tracker.rho_ratio_sub)?;
+    write_dataset_f64(grp.id, "basin_l_eff_mpch", &[nb], &tracker.l_eff_sub_mpch)?;
+
     write_dataset_f64(grp.id, "min_vol_halo", &[nb], &tracker.min_vol_halo)?;
-    let vir_u8: Vec<u8> = tracker.is_virialised.iter().map(|&b| if b { 1 } else { 0 }).collect();
+    let vir_u8: Vec<u8> = tracker
+        .is_virialised
+        .iter()
+        .map(|&b| if b { 1 } else { 0 })
+        .collect();
     write_dataset_u8(grp.id, "is_virialised", &[nb], &vir_u8)?;
     write_dataset_f64(
         grp.id,
@@ -814,16 +862,69 @@ pub fn restore_tracker_from_group(
     tracker: &mut DomainTracker,
 ) -> Result<(), String> {
     tracker.initial_f_void = read_attr_f64(grp.id, "initial_f_void")?;
+    if let Ok(leff) = read_attr_f64(grp.id, "l_eff_weighted_mpch") {
+        tracker.l_eff_weighted_mpch = leff;
+    }
     tracker.a_d_curr = read_attr_f64(grp.id, "a_d_curr")?;
     tracker.h_d_prev_inv_gyr = read_attr_f64(grp.id, "h_d_prev_inv_gyr")?;
     tracker.prev_t_gyr = read_attr_f64(grp.id, "prev_t_gyr")?;
 
+    let nb = tracker.min_vol_halo.len();
+    if grp.link_exists("basin_a") {
+        let a_s = read_dataset_f64(grp.id, "basin_a")?;
+        if a_s.len() == nb {
+            tracker.a_sub = a_s;
+        }
+    }
+    if grp.link_exists("basin_adot") {
+        let adot_s = read_dataset_f64(grp.id, "basin_adot")?;
+        if adot_s.len() == nb {
+            tracker.adot_sub = adot_s;
+        }
+    }
+    if grp.link_exists("basin_addot") {
+        let addot_s = read_dataset_f64(grp.id, "basin_addot")?;
+        if addot_s.len() == nb {
+            tracker.addot_sub = addot_s;
+        }
+    }
+    if grp.link_exists("basin_h_kmsmpc") {
+        let h_s = read_dataset_f64(grp.id, "basin_h_kmsmpc")?;
+        if h_s.len() == nb {
+            tracker.h_sub_kmsmpc = h_s;
+        }
+    }
+    if grp.link_exists("basin_q_gyr2") {
+        let q_s = read_dataset_f64(grp.id, "basin_q_gyr2")?;
+        if q_s.len() == nb {
+            tracker.q_sub_gyr2 = q_s;
+        }
+    }
+    if grp.link_exists("basin_r_curv_gyr2") {
+        let r_s = read_dataset_f64(grp.id, "basin_r_curv_gyr2")?;
+        if r_s.len() == nb {
+            tracker.r_curv_sub_gyr2 = r_s;
+        }
+    }
+    if grp.link_exists("basin_omega_r") {
+        let or_s = read_dataset_f64(grp.id, "basin_omega_r")?;
+        if or_s.len() == nb {
+            tracker.omega_r_sub = or_s;
+        }
+    }
+    if grp.link_exists("basin_rho_ratio") {
+        let rr_s = read_dataset_f64(grp.id, "basin_rho_ratio")?;
+        if rr_s.len() == nb {
+            tracker.rho_ratio_sub = rr_s;
+        }
+    }
+
     let min_vol = read_dataset_f64(grp.id, "min_vol_halo")?;
     let vir_u8 = read_dataset_u8(grp.id, "is_virialised")?;
-    if min_vol.len() == tracker.min_vol_halo.len() {
+    if min_vol.len() == nb {
         tracker.min_vol_halo = min_vol;
     }
-    if vir_u8.len() == tracker.is_virialised.len() {
+    if vir_u8.len() == nb {
         tracker.is_virialised = vir_u8.into_iter().map(|x| x != 0).collect();
     }
 
@@ -879,8 +980,39 @@ pub fn restore_tracker_from_group(
     Ok(())
 }
 
-/// Writes a complete HDF5 snapshot (phase-space sheet, 3D Eulerian/Lagrangian fields, and cosmological trackers).
-/// Uses atomic write-then-rename when `atomic_tmp` is true so checkpoints are crash-safe.
+/// Writes a lightweight crash-safe restart checkpoint (`{tag}_checkpoint_latest.h5`).
+/// Contains only the state strictly required for exact bit-for-bit simulation restart:
+/// `/Header`, `/PhaseSpaceSheet/{positions_mpc, canonical_velocities}`, and `/CosmologyTrackers`.
+/// Omits redundant `forces` (recomputed via `sim.recompute_forces()` on load) and derived 3D mesh grids.
+pub fn write_hdf5_checkpoint(
+    path: &Path,
+    sim: &TetPmSimulation,
+    omega_m0: f64,
+    z_switch: f64,
+    first_sc: Option<(usize, f64, f64)>,
+    trackers: &[DomainTracker],
+    ws_tracker: Option<&DomainTracker>,
+) -> Result<(), String> {
+    write_hdf5_internal(
+        path,
+        sim,
+        omega_m0,
+        z_switch,
+        first_sc,
+        trackers,
+        ws_tracker,
+        None,
+        false,
+        true,
+    )
+}
+
+/// Writes a complete analysis & visualization HDF5 snapshot (`{tag}_snap_{step:04}.h5`).
+/// Includes the full 6D phase-space sheet, 3D Eulerian & Lagrangian fields (`density_rho`,
+/// `density_contrast_delta`, `gravitational_potential_phi`, `eulerian_velocity_field_kms`,
+/// `invariant_i`, `invariant_ii`, `invariant_iii`, `volume_jacobian_j`, `inverted_tet_count`,
+/// `watershed_basin_id`), and basin-level morphological arrays (`basin_a`, `basin_h_kmsmpc`,
+/// `basin_q_gyr2`, `basin_r_curv_gyr2`, `basin_omega_r`, `basin_rho_ratio`, `basin_l_eff_mpch`).
 pub fn write_hdf5_snapshot(
     path: &Path,
     sim: &TetPmSimulation,
@@ -890,6 +1022,32 @@ pub fn write_hdf5_snapshot(
     trackers: &[DomainTracker],
     ws_tracker: Option<&DomainTracker>,
     watershed_basin_id: Option<&[usize]>,
+    atomic_tmp: bool,
+) -> Result<(), String> {
+    write_hdf5_internal(
+        path,
+        sim,
+        omega_m0,
+        z_switch,
+        first_sc,
+        trackers,
+        ws_tracker,
+        watershed_basin_id,
+        true,
+        atomic_tmp,
+    )
+}
+
+fn write_hdf5_internal(
+    path: &Path,
+    sim: &TetPmSimulation,
+    omega_m0: f64,
+    z_switch: f64,
+    first_sc: Option<(usize, f64, f64)>,
+    trackers: &[DomainTracker],
+    ws_tracker: Option<&DomainTracker>,
+    watershed_basin_id: Option<&[usize]>,
+    include_analysis_fields: bool,
     atomic_tmp: bool,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
@@ -911,6 +1069,11 @@ pub fn write_hdf5_snapshot(
 
         // 1. /Header group
         let hdr = h5.create_group("Header")?;
+        write_attr_u64(
+            hdr.id,
+            "is_full_snapshot",
+            if include_analysis_fields { 1 } else { 0 },
+        )?;
         write_attr_u64(hdr.id, "step", sim.step_count as u64)?;
         write_attr_f64(hdr.id, "t_cosmic_gyr", sim.t_cosmic_gyr)?;
         write_attr_f64(hdr.id, "tau_supercomoving", sim.tau_supercomoving)?;
@@ -949,64 +1112,68 @@ pub fn write_hdf5_snapshot(
             write_attr_f64(hdr.id, "first_sc_z", -1.0)?;
         }
 
-        // 2. /PhaseSpaceSheet group: full 6D sheet state + forces
+        // 2. /PhaseSpaceSheet group: 6D canonical phase-space sheet (no redundant forces!)
         let ps = h5.create_group("PhaseSpaceSheet")?;
         let mut pos_flat = Vec::with_capacity((n_tot as usize) * 3);
         let mut u_flat = Vec::with_capacity((n_tot as usize) * 3);
-        let mut v_pec_flat = Vec::with_capacity((n_tot as usize) * 3);
-        let mut f_flat = Vec::with_capacity((n_tot as usize) * 3);
-
-        let v_pec_scale = KMS_PER_MPCGYR / sim.a_d.max(1e-8);
         for i in 0..(n_tot as usize) {
             pos_flat.extend_from_slice(&sim.pos[i]);
             u_flat.extend_from_slice(&sim.vel[i]);
-            v_pec_flat.push(sim.vel[i][0] * v_pec_scale);
-            v_pec_flat.push(sim.vel[i][1] * v_pec_scale);
-            v_pec_flat.push(sim.vel[i][2] * v_pec_scale);
-            f_flat.extend_from_slice(&sim.forces[i]);
         }
-
         write_dataset_f64(ps.id, "positions_mpc", &[n_tot, 3], &pos_flat)?;
         write_dataset_f64(ps.id, "canonical_velocities", &[n_tot, 3], &u_flat)?;
-        write_dataset_f64(ps.id, "peculiar_velocities_kms", &[n_tot, 3], &v_pec_flat)?;
-        write_dataset_f64(ps.id, "forces", &[n_tot, 3], &f_flat)?;
 
-        // 3. /EulerianFields group: 3D spatial grids for morphological visualization
-        let ef = h5.create_group("EulerianFields")?;
-        let total_cells = (n * n * n) as usize;
-        if sim.last_rho_grid.len() == total_cells {
-            let mean_rho = sim.last_rho_grid.iter().sum::<f64>() / (total_cells as f64);
-            let inv_mean = if mean_rho > 1e-30 { 1.0 / mean_rho } else { 1.0 };
-            let delta_grid: Vec<f64> = sim
-                .last_rho_grid
-                .iter()
-                .map(|&r| (r - mean_rho) * inv_mean)
-                .collect();
-            write_dataset_f64(ef.id, "density_contrast_delta", &[n, n, n], &delta_grid)?;
-        }
-        if sim.last_phi_grid.len() == total_cells {
+        if include_analysis_fields {
+            let mut v_pec_flat = Vec::with_capacity((n_tot as usize) * 3);
+            let v_pec_scale = KMS_PER_MPCGYR / sim.a_d.max(1e-8);
+            for i in 0..(n_tot as usize) {
+                v_pec_flat.push(sim.vel[i][0] * v_pec_scale);
+                v_pec_flat.push(sim.vel[i][1] * v_pec_scale);
+                v_pec_flat.push(sim.vel[i][2] * v_pec_scale);
+            }
+            write_dataset_f64(ps.id, "peculiar_velocities_kms", &[n_tot, 3], &v_pec_flat)?;
+
+            // 3. /EulerianFields group: 3D spatial grids for morphological visualization
+            let ef = h5.create_group("EulerianFields")?;
+            let total_cells = (n * n * n) as usize;
+            if sim.last_rho_grid.len() == total_cells {
+                write_dataset_f64(ef.id, "density_rho", &[n, n, n], &sim.last_rho_grid)?;
+                let mean_rho = sim.last_rho_grid.iter().sum::<f64>() / (total_cells as f64);
+                let inv_mean = if mean_rho > 1e-30 { 1.0 / mean_rho } else { 1.0 };
+                let delta_grid: Vec<f64> = sim
+                    .last_rho_grid
+                    .iter()
+                    .map(|&r| (r - mean_rho) * inv_mean)
+                    .collect();
+                write_dataset_f64(ef.id, "density_contrast_delta", &[n, n, n], &delta_grid)?;
+            }
+            if sim.last_phi_grid.len() == total_cells {
+                write_dataset_f64(
+                    ef.id,
+                    "gravitational_potential_phi",
+                    &[n, n, n],
+                    &sim.last_phi_grid,
+                )?;
+            }
+
+            let mf = compute_snapshot_mesh_fields(sim);
+            write_dataset_f64(ef.id, "invariant_i", &[n, n, n], &mf.cell_i)?;
+            write_dataset_f64(ef.id, "invariant_ii", &[n, n, n], &mf.cell_ii)?;
+            write_dataset_f64(ef.id, "invariant_iii", &[n, n, n], &mf.cell_iii)?;
+            write_dataset_f64(ef.id, "volume_jacobian_j", &[n, n, n], &mf.cell_jacobian_j)?;
+            write_dataset_u8(ef.id, "inverted_tet_count", &[n, n, n], &mf.cell_inv_tets)?;
             write_dataset_f64(
                 ef.id,
-                "gravitational_potential_phi",
-                &[n, n, n],
-                &sim.last_phi_grid,
+                "eulerian_velocity_field_kms",
+                &[n, n, n, 3],
+                &mf.v_euler_kms,
             )?;
-        }
 
-        let (cell_i, cell_q, v_euler) = compute_snapshot_mesh_fields(sim);
-        write_dataset_f64(ef.id, "lagrangian_expansion_scalar_i", &[n, n, n], &cell_i)?;
-        write_dataset_f64(ef.id, "lagrangian_backreaction_q", &[n, n, n], &cell_q)?;
-        write_dataset_f64(
-            ef.id,
-            "eulerian_velocity_field_kms",
-            &[n, n, n, 3],
-            &v_euler,
-        )?;
-
-        if let Some(basin_ids) = watershed_basin_id {
-            if basin_ids.len() == total_cells {
-                let ids_u32: Vec<u32> = basin_ids.iter().map(|&id| id as u32).collect();
-                write_dataset_u32(ef.id, "watershed_basin_id", &[n, n, n], &ids_u32)?;
+            if let Some(basin_ids) = watershed_basin_id {
+                if basin_ids.len() == total_cells {
+                    let ids_u32: Vec<u32> = basin_ids.iter().map(|&id| id as u32).collect();
+                    write_dataset_u32(ef.id, "watershed_basin_id", &[n, n, n], &ids_u32)?;
+                }
             }
         }
 
@@ -1040,7 +1207,7 @@ pub struct LoadedSnapshot {
     pub first_sc: Option<(usize, f64, f64)>,
 }
 
-/// Restores a `TetPmSimulation` and optionally all `DomainTracker`s from an HDF5 snapshot file.
+/// Restores a `TetPmSimulation` and optionally all `DomainTracker`s from an HDF5 snapshot or checkpoint file.
 pub fn load_hdf5_snapshot(
     path: &Path,
     mut trackers: Option<&mut [DomainTracker]>,
@@ -1091,7 +1258,6 @@ pub fn load_hdf5_snapshot(
     let ps = h5.open_group("PhaseSpaceSheet")?;
     let pos_flat = read_dataset_f64(ps.id, "positions_mpc")?;
     let u_flat = read_dataset_f64(ps.id, "canonical_velocities")?;
-    let f_flat = read_dataset_f64(ps.id, "forces")?;
 
     let n_tot = n_grid * n_grid * n_grid;
     if pos_flat.len() != n_tot * 3 || u_flat.len() != n_tot * 3 {
@@ -1104,16 +1270,14 @@ pub fn load_hdf5_snapshot(
 
     let mut pos = vec![[0.0_f64; 3]; n_tot];
     let mut vel = vec![[0.0_f64; 3]; n_tot];
-    let mut forces = vec![[0.0_f64; 3]; n_tot];
     for i in 0..n_tot {
         pos[i] = [pos_flat[3 * i], pos_flat[3 * i + 1], pos_flat[3 * i + 2]];
         vel[i] = [u_flat[3 * i], u_flat[3 * i + 1], u_flat[3 * i + 2]];
-        if f_flat.len() == n_tot * 3 {
-            forces[i] = [f_flat[3 * i], f_flat[3 * i + 1], f_flat[3 * i + 2]];
-        }
     }
 
     let (_, tets) = generate_kuhn_mesh(n_grid);
+    // Note: TetPmSimulation::new_with_params automatically invokes sim.recompute_forces()
+    // so forces, last_rho_grid, and last_phi_grid are reconstructed to machine precision.
     let mut sim = TetPmSimulation::new_with_params(
         n_grid,
         box_size,
@@ -1134,9 +1298,6 @@ pub fn load_hdf5_snapshot(
     sim.step_count = step;
     sim.q_a2_integral = q_a2_integral;
     sim.q_prev = q_prev;
-    if f_flat.len() == n_tot * 3 {
-        sim.forces = forces;
-    }
 
     if h5.link_exists("CosmologyTrackers") {
         let ct = h5.open_group("CosmologyTrackers")?;
@@ -1212,7 +1373,7 @@ mod tests {
         }
 
         let tmp_h5 = std::env::temp_dir().join("test_phase_scalav_checkpoint.h5");
-        write_hdf5_snapshot(
+        write_hdf5_checkpoint(
             &tmp_h5,
             &sim_full,
             1.0,
@@ -1220,12 +1381,10 @@ mod tests {
             Some((2, 0.55, 8.5)),
             &[],
             None,
-            None,
-            true,
         )
-        .expect("Failed to write HDF5 snapshot");
+        .expect("Failed to write HDF5 checkpoint");
 
-        // Load from HDF5 checkpoint into a fresh simulation instance
+        // Load from HDF5 checkpoint into a fresh simulation instance (forces recomputed on load)
         let loaded = load_hdf5_snapshot(&tmp_h5, None, None).expect("Failed to load HDF5 snapshot");
         let mut sim_restarted = loaded.sim;
 

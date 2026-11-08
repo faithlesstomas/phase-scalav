@@ -37,9 +37,9 @@ fn print_usage() {
     println!("  --compare-log <log>                         Replay RAMSES invariants through libinhomog");
     println!("  --paper-suite <ic_dir> <out_dir> <tag> [ramses_log] [min_cells]");
     println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
-    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--restart <file.h5>]");
+    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]");
     println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
-    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--restart <file.h5>]");
+    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]");
     println!("                                              Run Hybrid pipeline: Phase 1 (analytic RZA to z_switch) + Phase 2 (TetPM APSD to z=0)");
     println!("  --bench-all <out_dir> [ic_dir] [ramses_log] Run full 4-benchmark suite and export publication CSVs");
     println!("  --bench-zeldovich <out_dir> [n_grid] [steps] Run Benchmark 1 (1D Zel'dovich Pancake collapse)");
@@ -1259,14 +1259,20 @@ fn run_tetpm_simulation(
         sim_init.t_cosmic_gyr = 0.0521;
         sim_init.recompute_forces();
 
-        if snap_cfg.save_interval > 0 {
+        let z_init = (1.0 / hdr.astart) - 1.0;
+        let mut trigger_snap0 = snap_cfg.z_snap_interval > 0;
+        for &zt in &snap_cfg.z_snap_targets {
+            if zt >= z_init - 1e-3 {
+                trigger_snap0 = true;
+            }
+        }
+        if trigger_snap0 {
             let snap0 = out_dir.join(format!("{}_snap_0000.h5", tag));
-            let ckpt = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
             phase_scalav::snapshot::write_hdf5_snapshot(
                 &snap0,
                 &sim_init,
                 hdr.omegam,
-                (1.0 / hdr.astart) - 1.0,
+                z_init,
                 None,
                 &[],
                 None,
@@ -1274,11 +1280,31 @@ fn run_tetpm_simulation(
                 true,
             )
             .expect("Failed to write initial TetPM HDF5 snapshot");
-            let _ = fs::copy(&snap0, &ckpt);
+        }
+        if snap_cfg.save_interval > 0 {
+            let ckpt = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
+            phase_scalav::snapshot::write_hdf5_checkpoint(
+                &ckpt,
+                &sim_init,
+                hdr.omegam,
+                z_init,
+                None,
+                &[],
+                None,
+            )
+            .expect("Failed to write initial TetPM HDF5 checkpoint");
         }
 
         (sim_init, 1usize)
     };
+
+    let mut z_snap_done = vec![false; snap_cfg.z_snap_targets.len()];
+    let z_restored = ((1.0 / sim.a_d.max(1e-8)) - 1.0).max(0.0);
+    for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
+        if zt >= z_restored - 1e-4 {
+            z_snap_done[idx] = true;
+        }
+    }
 
     let history_path = out_dir.join(format!("{}_tetpm_history.csv", tag));
     let mut w_hist = if start_step > 1 && history_path.exists() {
@@ -1299,7 +1325,9 @@ fn run_tetpm_simulation(
     };
 
     for step in start_step..=n_steps {
+        let z_prev = ((1.0 / sim.a_d.max(1e-8)) - 1.0).max(0.0);
         let diag = sim.step(None);
+        let z_curr = ((1.0 / diag.a_d.max(1e-8)) - 1.0).max(0.0);
         writeln!(
             w_hist,
             "{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6},{:.4},{:.4},{:.4},{:.4},{:.6e},{:.6e},{},{},{}",
@@ -1339,9 +1367,19 @@ fn run_tetpm_simulation(
             println!();
         }
 
-        if snap_cfg.save_interval > 0 && (step % snap_cfg.save_interval == 0 || is_final) {
+        let mut write_analysis_snap = false;
+        for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
+            if !z_snap_done[idx] && ((z_prev >= zt && z_curr <= zt + 1e-4) || (is_final && zt <= 1e-3))
+            {
+                write_analysis_snap = true;
+                z_snap_done[idx] = true;
+            }
+        }
+        if snap_cfg.z_snap_interval > 0 && (step % snap_cfg.z_snap_interval == 0 || is_final) {
+            write_analysis_snap = true;
+        }
+        if write_analysis_snap {
             let snap_path = out_dir.join(format!("{}_snap_{:04}.h5", tag, step));
-            let ckpt_path = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
             phase_scalav::snapshot::write_hdf5_snapshot(
                 &snap_path,
                 &sim,
@@ -1353,9 +1391,23 @@ fn run_tetpm_simulation(
                 None,
                 true,
             )
-            .expect("Failed to write TetPM HDF5 snapshot");
-            let _ = fs::copy(&snap_path, &ckpt_path);
-            println!("  [HDF5 SNAPSHOT] Step {:04} saved to {:?}", step, snap_path);
+            .expect("Failed to write TetPM HDF5 analysis snapshot");
+            println!("  [HDF5 ANALYSIS SNAPSHOT] Step {:04} saved to {:?}", step, snap_path);
+        }
+
+        if snap_cfg.save_interval > 0 && (step % snap_cfg.save_interval == 0 || is_final) {
+            let ckpt_path = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
+            phase_scalav::snapshot::write_hdf5_checkpoint(
+                &ckpt_path,
+                &sim,
+                hdr.omegam,
+                (1.0 / hdr.astart) - 1.0,
+                None,
+                &[],
+                None,
+            )
+            .expect("Failed to write TetPM HDF5 checkpoint");
+            println!("  [HDF5 CHECKPOINT] Step {:04} saved to {:?}", step, ckpt_path);
         }
 
         if diag.a_d >= 1.05 {
@@ -1382,6 +1434,51 @@ fn parse_flag_value<T: std::str::FromStr>(args: &[String], flag_names: &[&str]) 
         }
     }
     None
+}
+
+/// Parses `--save-interval`, `--z-snap`, `--z-snap-interval`, and `--restart` with the exact
+/// complementary default logic:
+/// - Both `--save-interval` and `--z-snap-interval` default to `20` steps.
+/// - If `--z-snap <z1,z2,...>` is provided, the default for `--z-snap-interval` is turned off (`0`)
+///   unless `--z-snap-interval <N>` is ALSO explicitly passed on the CLI.
+/// - `--save-interval` always retains its default (`20`) unless explicitly overridden.
+fn parse_snap_config(args: &[String]) -> phase_scalav::hybrid::HybridSnapConfig {
+    const DEFAULT_INTERVAL: usize = 20;
+
+    let save_interval =
+        parse_flag_value::<usize>(args, &["--save-interval"]).unwrap_or(DEFAULT_INTERVAL);
+
+    let z_snap_targets: Vec<f64> = if let Some(s) = parse_flag_value::<String>(args, &["--z-snap"])
+    {
+        s.split(',')
+            .filter_map(|x| x.trim().parse::<f64>().ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let explicit_z_snap_interval =
+        parse_flag_value::<usize>(args, &["--z-snap-interval", "--snap-every"]);
+    let z_snap_interval = match explicit_z_snap_interval {
+        Some(n) => n,
+        None => {
+            if !z_snap_targets.is_empty() {
+                0
+            } else {
+                DEFAULT_INTERVAL
+            }
+        }
+    };
+
+    let restart_from =
+        parse_flag_value::<String>(args, &["--restart"]).map(std::path::PathBuf::from);
+
+    phase_scalav::hybrid::HybridSnapConfig {
+        save_interval,
+        z_snap_targets,
+        z_snap_interval,
+        restart_from,
+    }
 }
 
 fn main() {
@@ -1483,7 +1580,7 @@ fn main() {
         "--tetpm" => {
             if args.len() < 5 {
                 eprintln!(
-                    "Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--restart <file.h5>]"
+                    "Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]"
                 );
                 return;
             }
@@ -1512,21 +1609,13 @@ fn main() {
                 apsd = phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
             }
 
-            let save_interval =
-                parse_flag_value::<usize>(&args, &["--save-interval", "--snap-every"]).unwrap_or(0);
-            let restart_from = parse_flag_value::<String>(&args, &["--restart"])
-                .map(std::path::PathBuf::from);
-            let snap_cfg = phase_scalav::hybrid::HybridSnapConfig {
-                save_interval,
-                restart_from,
-            };
-
+            let snap_cfg = parse_snap_config(&args);
             run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size, apsd, snap_cfg);
         }
         "--hybrid" => {
             if args.len() < 5 {
                 eprintln!(
-                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--restart <file.h5>]"
+                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]"
                 );
                 return;
             }
@@ -1577,14 +1666,7 @@ fn main() {
                 vec![8]
             };
 
-            let save_interval =
-                parse_flag_value::<usize>(&args, &["--save-interval", "--snap-every"]).unwrap_or(0);
-            let restart_from = parse_flag_value::<String>(&args, &["--restart"])
-                .map(std::path::PathBuf::from);
-            let snap_cfg = phase_scalav::hybrid::HybridSnapConfig {
-                save_interval,
-                restart_from,
-            };
+            let snap_cfg = parse_snap_config(&args);
 
             if let Err(e) = phase_scalav::hybrid::run_hybrid_simulation_with_snapshots(
                 ic_dir,

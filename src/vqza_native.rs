@@ -119,7 +119,7 @@ pub fn addot_eds_from_t(t_gyr: f64, t1_gyr: f64) -> f64 {
 
 /// Finds the first positive shell-crossing root xi_sc in (0, xi_max] where
 /// J_RZA(xi) = 1 + xi*I + xi^2*II + xi^3*III <= 0, if one exists.
-fn find_first_caustic_xi(inv_i: f64, inv_ii: f64, inv_iii: f64, xi_max: f64) -> Option<f64> {
+pub(crate) fn find_first_caustic_xi(inv_i: f64, inv_ii: f64, inv_iii: f64, xi_max: f64) -> Option<f64> {
     if xi_max <= 0.0 {
         return None;
     }
@@ -177,7 +177,7 @@ fn eval_rza2_q_d(
 /// with C^2 window W(u) = (1 - u^3)^3, eliminating spurious post-caustic RZA poles
 /// in anisotropic expanding voids (where <I>_A > 0 but <III>_A < 0).
 #[inline]
-fn eval_rza2_q_d_caustic_filtered(
+pub(crate) fn eval_rza2_q_d_caustic_filtered(
     t_gyr: f64,
     t1_gyr: f64,
     a_init: f64,
@@ -192,37 +192,55 @@ fn eval_rza2_q_d_caustic_filtered(
     let q = a_eds_from_t(t_gyr, t1_gyr);
     let q_dot = adot_eds_from_t(t_gyr, t1_gyr);
     let xi = (q - a_init) / a_init;
+    let xi_dot = q_dot / a_init;
+
+    if inv_i > 0.0 {
+        // Expanding void domain: 3D volume expands monotonically with J_void >= (1 + xi * I / 3)^3.
+        // Single-stream boundary shear shuts off smoothly when the bounding wall shell-crosses.
+        let shear_rate = (0.5 * (-gamma_1).max(0.0)).sqrt();
+        let xi_wall = if shear_rate > 1e-12 {
+            1.0 / shear_rate
+        } else {
+            1e12
+        };
+        let x_cut = xi_sc.map_or(xi_wall, |xsc| xsc.min(xi_wall));
+        if xi >= x_cut {
+            return 0.0;
+        }
+        let u = (xi / x_cut).clamp(0.0, 1.0);
+        let win = (1.0 - u * u).powi(3);
+        let j_void = (1.0 + (1.0 / 3.0) * xi * inv_i).powi(3);
+        return win * xi_dot * xi_dot * gamma_1 / (j_void * j_void);
+    }
+
     if let Some(xsc) = xi_sc {
         if xi >= xsc {
             return 0.0;
         }
         let u = (xi / xsc).clamp(0.0, 1.0);
-        let win = (1.0 - u * u * u).powi(3);
-        let xi_dot = q_dot / a_init;
-        let denom = 1.0 + xi * inv_i + xi * xi * inv_ii + xi * xi * xi * inv_iii;
-        let eps_sc = 0.05_f64;
+        let win = (1.0 - u * u).powi(3);
+        let denom = (1.0 + xi * inv_i + xi * xi * inv_ii + xi * xi * xi * inv_iii).max(0.25);
         return win
             * xi_dot
             * xi_dot
             * (gamma_1 + xi * gamma_2 + xi * xi * gamma_3)
-            / (denom * denom + eps_sc * eps_sc);
+            / (denom * denom);
     }
-    let xi_dot = q_dot / a_init;
-    let denom = 1.0 + xi * inv_i + xi * xi * inv_ii + xi * xi * xi * inv_iii;
-    xi_dot * xi_dot * (gamma_1 + xi * gamma_2 + xi * xi * gamma_3) / (denom * denom + 1e-12)
+    let denom = (1.0 + xi * inv_i + xi * xi * inv_ii + xi * xi * xi * inv_iii).max(0.25);
+    xi_dot * xi_dot * (gamma_1 + xi * gamma_2 + xi * xi * gamma_3) / (denom * denom)
 }
 
 /// Per-domain trajectory sampled on the output time grid.
-struct DomainTrajectory {
-    a: Vec<f64>,
-    adot: Vec<f64>,
-    addot: Vec<f64>,
-    q_d: Vec<f64>,
-    collapsed_mask: Vec<bool>,
+pub(crate) struct DomainTrajectory {
+    pub(crate) a: Vec<f64>,
+    pub(crate) adot: Vec<f64>,
+    pub(crate) addot: Vec<f64>,
+    pub(crate) q_d: Vec<f64>,
+    pub(crate) collapsed_mask: Vec<bool>,
 }
 
 /// Adaptive RKF45 (Fehlberg 4(5)) step for y = [a, adot].
-fn rkf45_step<F>(t: f64, y: [f64; 2], h: f64, rhs: &F) -> ([f64; 2], [f64; 2])
+pub(crate) fn rkf45_step<F>(t: f64, y: [f64; 2], h: f64, rhs: &F) -> ([f64; 2], [f64; 2])
 where
     F: Fn(f64, [f64; 2]) -> [f64; 2],
 {
@@ -304,7 +322,7 @@ where
 ///   `find_collapse_time` with `MAX_DEL_A_D_ACCEPTABLE = 1000.0` and `DETECT_SUDDEN_COLLAPSE`).
 /// - When `snap_to_grid == false`: physical caustic-filtered RZA2 evolution where wall shell-crossing
 ///   singularities are filtered cleanly and only genuinely collapsing basins virialise.
-fn integrate_dust_domain(
+pub(crate) fn integrate_dust_domain(
     dom: &DomainInput,
     t_grid: &[f64],
     t1_gyr: f64,
@@ -699,24 +717,27 @@ fn integrate_smooth_virial_domain(
 
     let omega_vir = ((2.0 * a_const) / (3.0 * a_vir_safe.powi(3))).sqrt();
     let dt_collapse = (t_coll_exact - t_turn).max(0.05);
-    let tau_relax = (0.35 * dt_collapse).max(0.06);
-    let t_gate = t_turn + 0.25 * dt_collapse;
-    let gate_w = tau_relax;
+    let gate_w = (0.35 * dt_collapse).max(0.05);
 
     let rhs = |t: f64, y: [f64; 2]| -> [f64; 2] {
-        let a_val = y[0].max(0.2 * a_vir_safe);
-        let s_vir = 0.5 * (1.0 + ((t - t_gate) / gate_w).tanh());
-
         let q_rza = eval_rza2_q_d_caustic_filtered(
             t, t1_gyr, a_init, inv_i, inv_ii, inv_iii, gamma_1, gamma_2, gamma_3, xi_sc,
         );
-        let q_macro = (1.0 - s_vir) * q_rza;
-        let p_disp_term = s_vir * a_const * (a_vir_safe * a_vir_safe) / a_val.powi(4);
-        let damping = 2.2 * s_vir * omega_vir * y[1];
-
-        let addot =
-            (1.0 / 3.0) * (q_macro * a_val - a_const / (a_val * a_val) + p_disp_term) - damping;
-        [y[1], addot]
+        if t <= t_turn {
+            let a_val = y[0].max(1e-8);
+            let addot = (1.0 / 3.0) * (q_rza * a_val - a_const / (a_val * a_val));
+            [y[1], addot]
+        } else {
+            let u = ((t - t_turn) / gate_w).clamp(0.0, 1.0);
+            let s_vir = u * u * (3.0 - 2.0 * u);
+            let a_val = y[0].max(0.5 * a_vir_safe);
+            let q_macro = (1.0 - s_vir) * q_rza;
+            let p_disp_term = s_vir * a_const * (a_vir_safe * a_vir_safe) / a_val.powi(4);
+            let damping = 2.0 * s_vir * omega_vir * y[1];
+            let addot =
+                (1.0 / 3.0) * (q_macro * a_val - a_const / (a_val * a_val) + p_disp_term) - damping;
+            [y[1], addot]
+        }
     };
 
     let mut a_out = vec![0.0_f64; n_t];
@@ -763,7 +784,12 @@ fn integrate_smooth_virial_domain(
             }
         }
 
-        let s_vir = 0.5 * (1.0 + ((t_target - t_gate) / gate_w).tanh());
+        let s_vir = if t_target <= t_turn {
+            0.0
+        } else {
+            let u = ((t_target - t_turn) / gate_w).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
         a_out[i_t] = y_curr[0];
         adot_out[i_t] = y_curr[1];
         addot_out[i_t] = rhs(t_target, y_curr)[1];
