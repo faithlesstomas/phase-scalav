@@ -50,7 +50,18 @@ pub struct DomainFinalState {
     pub initial_i: f64,
 }
 
-struct DomainTracker {
+/// Configuration for HDF5 phase-space snapshot dumps and checkpoint/restart.
+#[derive(Clone, Debug, Default)]
+pub struct HybridSnapConfig {
+    /// Save an HDF5 snapshot `{tag}_snap_{step:04}.h5` and update `{tag}_checkpoint_latest.h5`
+    /// every `save_interval` steps (0 = disabled).
+    pub save_interval: usize,
+    /// Optional path to an existing `.h5` snapshot or checkpoint file to resume from.
+    pub restart_from: Option<std::path::PathBuf>,
+}
+
+/// Tracks boundary volume and BOB26 scalar averaging history for a given domain partition.
+pub struct DomainTracker {
     pub label: String,
     pub d_size: usize,
     pub boundary_mesh: LagrangianBoundaryMesh,
@@ -298,6 +309,31 @@ pub fn run_hybrid_simulation(
     apsd: ApsdConfig,
     domain_partitions: &[usize],
 ) -> Result<Vec<HybridStepRecord>, String> {
+    run_hybrid_simulation_with_snapshots(
+        ic_dir,
+        out_dir,
+        tag,
+        z_switch,
+        n_steps_nbody,
+        custom_box_size,
+        apsd,
+        domain_partitions,
+        HybridSnapConfig::default(),
+    )
+}
+
+/// Executes the full Hybrid VQZA -> TetPM simulation pipeline with HDF5 snapshots and checkpoint/restart.
+pub fn run_hybrid_simulation_with_snapshots(
+    ic_dir: &Path,
+    out_dir: &Path,
+    tag: &str,
+    z_switch: f64,
+    n_steps_nbody: usize,
+    custom_box_size: Option<f64>,
+    apsd: ApsdConfig,
+    domain_partitions: &[usize],
+    snap_cfg: HybridSnapConfig,
+) -> Result<Vec<HybridStepRecord>, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("Failed to create output directory: {}", e))?;
 
     let partitions = if domain_partitions.is_empty() {
@@ -321,6 +357,15 @@ pub fn run_hybrid_simulation(
         );
     } else {
         println!(" APSD Refinement: DISABLED (static Kuhn simplicial mesh)");
+    }
+    if snap_cfg.save_interval > 0 {
+        println!(
+            " HDF5 Snapshots & Checkpoints: ENABLED (every {} steps -> {:?})",
+            snap_cfg.save_interval, out_dir
+        );
+    }
+    if let Some(ref rst) = snap_cfg.restart_from {
+        println!(" Restarting from HDF5 checkpoint: {:?}", rst);
     }
     println!("==================================================================");
 
@@ -412,61 +457,117 @@ pub fn run_hybrid_simulation(
         history: Vec::new(),
     };
 
-    // ------------------------------------------------------------------
-    // PHASE 1: Analytic High-Redshift Lagrangian Evolution (z_start -> z_switch)
-    // ------------------------------------------------------------------
-    println!("\n[PHASE 1] Executing Analytic Lagrangian RZA Evolution (z: {:.1} -> {:.1})...", z_start, z_switch);
-    let t_switch_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_switch.powf(1.5);
-    let n_analytic_samples = 6;
+    let (mut sim, mut first_sc, start_step) = if let Some(ref ckpt_path) = snap_cfg.restart_from {
+        println!("\n[RESTART] Restoring simulation state and BOB26 trackers from {:?}...", ckpt_path);
+        let loaded = crate::snapshot::load_hdf5_snapshot(
+            ckpt_path,
+            Some(&mut trackers),
+            Some(&mut ws_tracker),
+        )?;
+        let resume_step = loaded.sim.step_count + 1;
+        println!(
+            "[RESTART COMPLETE] Restored at Step {} | t = {:.4} Gyr | a_box = {:.6} | Resuming from Step {}",
+            loaded.sim.step_count, loaded.sim.t_cosmic_gyr, loaded.sim.a_d, resume_step
+        );
+        (loaded.sim, loaded.first_sc, resume_step)
+    } else {
+        // ------------------------------------------------------------------
+        // PHASE 1: Analytic High-Redshift Lagrangian Evolution (z_start -> z_switch)
+        // ------------------------------------------------------------------
+        println!("\n[PHASE 1] Executing Analytic Lagrangian RZA Evolution (z: {:.1} -> {:.1})...", z_start, z_switch);
+        let t_switch_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_switch.powf(1.5);
+        let n_analytic_samples = 6;
 
-    for i in 0..=n_analytic_samples {
-        let frac = (i as f64) / (n_analytic_samples as f64);
-        let a_curr = a_start + frac * (a_switch - a_start);
-        let z_curr = (1.0 / a_curr) - 1.0;
-        let t_curr_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_curr.powf(1.5);
-        let h_curr_inv_gyr = h0_inv_gyr / a_curr.powf(1.5);
-        let h_curr_kms = h_curr_inv_gyr * KMS_PER_MPCGYR;
-        let delta_a = (a_curr - a_start) / a_start;
+        for i in 0..=n_analytic_samples {
+            let frac = (i as f64) / (n_analytic_samples as f64);
+            let a_curr = a_start + frac * (a_switch - a_start);
+            let z_curr = (1.0 / a_curr) - 1.0;
+            let t_curr_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_curr.powf(1.5);
+            let h_curr_inv_gyr = h0_inv_gyr / a_curr.powf(1.5);
+            let h_curr_kms = h_curr_inv_gyr * KMS_PER_MPCGYR;
+            let delta_a = (a_curr - a_start) / a_start;
 
-        for (tracker, (_, init_doms)) in trackers.iter_mut().zip(&initial_domain_deformations) {
-            let mut a_k_cubed_sum = 0.0_f64;
-            let mut void_vol_sum = 0.0_f64;
-            let n_doms_f = init_doms.len() as f64;
-            for (k, d) in init_doms.iter().enumerate() {
-                // Positive d.i_av = div(Psi) > 0 corresponds to an expanding void
-                let i_psi = d.i_av;
-                let a_k = (a_curr * (1.0 + (1.0 / 3.0) * i_psi * delta_a)).max(1e-4);
-                let v_k = a_k.powi(3) / n_doms_f;
-                a_k_cubed_sum += v_k;
-                if i_psi > 0.0 {
-                    void_vol_sum += v_k;
+            for (tracker, (_, init_doms)) in trackers.iter_mut().zip(&initial_domain_deformations) {
+                let mut a_k_cubed_sum = 0.0_f64;
+                let mut void_vol_sum = 0.0_f64;
+                let n_doms_f = init_doms.len() as f64;
+                for (k, d) in init_doms.iter().enumerate() {
+                    // Positive d.i_av = div(Psi) > 0 corresponds to an expanding void
+                    let i_psi = d.i_av;
+                    let a_k = (a_curr * (1.0 + (1.0 / 3.0) * i_psi * delta_a)).max(1e-4);
+                    let v_k = a_k.powi(3) / n_doms_f;
+                    a_k_cubed_sum += v_k;
+                    if i_psi > 0.0 {
+                        void_vol_sum += v_k;
+                    } else {
+                        let v_com_k = (1.0 / n_doms_f) * box_vol * (a_k / a_curr).powi(3);
+                        tracker.min_vol_halo[k] = tracker.min_vol_halo[k].min(v_com_k);
+                    }
+                }
+                let a_eff = a_k_cubed_sum.cbrt();
+                let f_void = (void_vol_sum / a_k_cubed_sum.max(1e-30)).clamp(0.0, 1.0);
+                if i == 0 {
+                    tracker.initial_f_void = f_void.max(1e-4);
+                }
+                tracker.a_d_curr = a_eff;
+                tracker.h_d_prev_inv_gyr = h_curr_inv_gyr;
+                tracker.prev_t_gyr = t_curr_gyr;
+                tracker.history.push(HybridStepRecord {
+                    phase: "Phase1_AnalyticRZA",
+                    step: 0,
+                    t_gyr: t_curr_gyr,
+                    z: z_curr,
+                    a_eds: a_curr,
+                    a_box: a_curr,
+                    a_eff,
+                    h_eff_kmsmpc: h_curr_kms,
+                    q_eff: 0.5,
+                    om_m_eff: 1.0,
+                    om_r_eff: 0.0,
+                    om_q_eff: 0.0,
+                    f_void,
+                    sigma_h_kmsmpc: 0.0,
+                    max_v_kms: 0.0,
+                    apsd_refined_tets: 0,
+                    apsd_sub_tets: 0,
+                    inverted_tets: 0,
+                });
+            }
+
+            // Phase 1 for the watershed tracker
+            let mut ws_v_tot = 0.0_f64;
+            let mut ws_v_void = 0.0_f64;
+            for (k, b) in ws_part.basins.iter().enumerate() {
+                let a_k = (a_curr * (1.0 + (1.0 / 3.0) * b.i_av * delta_a)).max(1e-4);
+                let w_k = ws_tracker.boundary_mesh.w_lagrangian[k];
+                let v_k = w_k * a_k.powi(3);
+                ws_v_tot += v_k;
+                if b.is_void {
+                    ws_v_void += v_k;
                 } else {
-                    let v_com_k = (1.0 / n_doms_f) * box_vol * (a_k / a_curr).powi(3);
-                    tracker.min_vol_halo[k] = tracker.min_vol_halo[k].min(v_com_k);
+                    let v_com_k = w_k * box_vol * (a_k / a_curr).powi(3);
+                    ws_tracker.min_vol_halo[k] = ws_tracker.min_vol_halo[k].min(v_com_k);
                 }
             }
-            let a_eff = a_k_cubed_sum.cbrt();
-            let f_void = (void_vol_sum / a_k_cubed_sum.max(1e-30)).clamp(0.0, 1.0);
-            if i == 0 {
-                tracker.initial_f_void = f_void.max(1e-4);
-            }
-            tracker.a_d_curr = a_eff;
-            tracker.h_d_prev_inv_gyr = h_curr_inv_gyr;
-            tracker.prev_t_gyr = t_curr_gyr;
-            tracker.history.push(HybridStepRecord {
+            let ws_a_eff = ws_v_tot.cbrt();
+            let ws_f_void = (ws_v_void / ws_v_tot.max(1e-30)).clamp(0.0, 1.0);
+            ws_tracker.a_d_curr = ws_a_eff;
+            ws_tracker.h_d_prev_inv_gyr = h_curr_inv_gyr;
+            ws_tracker.prev_t_gyr = t_curr_gyr;
+            ws_tracker.history.push(HybridStepRecord {
                 phase: "Phase1_AnalyticRZA",
                 step: 0,
                 t_gyr: t_curr_gyr,
                 z: z_curr,
                 a_eds: a_curr,
                 a_box: a_curr,
-                a_eff,
+                a_eff: ws_a_eff,
                 h_eff_kmsmpc: h_curr_kms,
                 q_eff: 0.5,
                 om_m_eff: 1.0,
                 om_r_eff: 0.0,
                 om_q_eff: 0.0,
-                f_void,
+                f_void: ws_f_void,
                 sigma_h_kmsmpc: 0.0,
                 max_v_kms: 0.0,
                 apsd_refined_tets: 0,
@@ -475,89 +576,67 @@ pub fn run_hybrid_simulation(
             });
         }
 
-        // Phase 1 for the watershed tracker
-        let mut ws_v_tot = 0.0_f64;
-        let mut ws_v_void = 0.0_f64;
-        for (k, b) in ws_part.basins.iter().enumerate() {
-            let a_k = (a_curr * (1.0 + (1.0 / 3.0) * b.i_av * delta_a)).max(1e-4);
-            let w_k = ws_tracker.boundary_mesh.w_lagrangian[k];
-            let v_k = w_k * a_k.powi(3);
-            ws_v_tot += v_k;
-            if b.is_void {
-                ws_v_void += v_k;
-            } else {
-                let v_com_k = w_k * box_vol * (a_k / a_curr).powi(3);
-                ws_tracker.min_vol_halo[k] = ws_tracker.min_vol_halo[k].min(v_com_k);
-            }
+        // Advance sheet coordinates and velocities analytically to exact a_switch
+        sheet.advance_analytic_eds(a_start, a_switch);
+        println!("[PHASE 1 COMPLETE] Phase-space sheet analytically positioned at a_switch = {:.4} (t = {:.4} Gyr)", a_switch, t_switch_gyr);
+
+        // ------------------------------------------------------------------
+        // PHASE 2: Symplectic TetPM N-body Handover & Evolution (z_switch -> z = 0)
+        // ------------------------------------------------------------------
+        println!("\n[PHASE 2] Handover to Symplectic TetPM N-body Engine with Gauss-Stokes Boundary Mesh...");
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let n_total = pos.len();
+        for i in 0..n_total {
+            pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
         }
-        let ws_a_eff = ws_v_tot.cbrt();
-        let ws_f_void = (ws_v_void / ws_v_tot.max(1e-30)).clamp(0.0, 1.0);
-        ws_tracker.a_d_curr = ws_a_eff;
-        ws_tracker.h_d_prev_inv_gyr = h_curr_inv_gyr;
-        ws_tracker.prev_t_gyr = t_curr_gyr;
-        ws_tracker.history.push(HybridStepRecord {
-            phase: "Phase1_AnalyticRZA",
-            step: 0,
-            t_gyr: t_curr_gyr,
-            z: z_curr,
-            a_eds: a_curr,
-            a_box: a_curr,
-            a_eff: ws_a_eff,
-            h_eff_kmsmpc: h_curr_kms,
-            q_eff: 0.5,
-            om_m_eff: 1.0,
-            om_r_eff: 0.0,
-            om_q_eff: 0.0,
-            f_void: ws_f_void,
-            sigma_h_kmsmpc: 0.0,
-            max_v_kms: 0.0,
-            apsd_refined_tets: 0,
-            apsd_sub_tets: 0,
-            inverted_tets: 0,
-        });
-    }
+        let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
+        let u_scale = a_switch / KMS_PER_MPCGYR;
+        for i in 0..n_total {
+            vel[i] = [
+                sheet.vx[i] * u_scale,
+                sheet.vy[i] * u_scale,
+                sheet.vz[i] * u_scale,
+            ];
+        }
 
-    // Advance sheet coordinates and velocities analytically to exact a_switch
-    sheet.advance_analytic_eds(a_start, a_switch);
-    println!("[PHASE 1 COMPLETE] Phase-space sheet analytically positioned at a_switch = {:.4} (t = {:.4} Gyr)", a_switch, t_switch_gyr);
+        let total_mass = 1.0e12_f64;
+        let sim_init = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            total_mass,
+            pos,
+            vel,
+            tets,
+            h0_inv_gyr,
+            hdr.omegam,
+            a_switch,
+            t_switch_gyr,
+            CosmologyMode::EdS,
+            apsd,
+        );
 
-    // ------------------------------------------------------------------
-    // PHASE 2: Symplectic TetPM N-body Handover & Evolution (z_switch -> z = 0)
-    // ------------------------------------------------------------------
-    println!("\n[PHASE 2] Handover to Symplectic TetPM N-body Engine with Gauss-Stokes Boundary Mesh...");
-    let (mut pos, tets) = generate_kuhn_mesh(n_grid);
-    let n_total = pos.len();
-    for i in 0..n_total {
-        pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
-    }
-    let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
-    let u_scale = a_switch / KMS_PER_MPCGYR;
-    for i in 0..n_total {
-        vel[i] = [
-            sheet.vx[i] * u_scale,
-            sheet.vy[i] * u_scale,
-            sheet.vz[i] * u_scale,
-        ];
-    }
+        if snap_cfg.save_interval > 0 {
+            let snap0 = out_dir.join(format!("{}_snap_0000.h5", tag));
+            let ckpt = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
+            crate::snapshot::write_hdf5_snapshot(
+                &snap0,
+                &sim_init,
+                hdr.omegam,
+                z_switch,
+                None,
+                &trackers,
+                Some(&ws_tracker),
+                Some(&ws_part.cell_basin_id),
+                true,
+            )?;
+            let _ = fs::copy(&snap0, &ckpt);
+            println!("  [HDF5 SNAPSHOT] Saved initial handover state to {:?}", snap0);
+        }
 
-    let total_mass = 1.0e12_f64;
-    let mut sim = TetPmSimulation::new_with_params(
-        n_grid,
-        box_size,
-        total_mass,
-        pos,
-        vel,
-        tets,
-        h0_inv_gyr,
-        hdr.omegam,
-        a_switch,
-        t_switch_gyr,
-        CosmologyMode::EdS,
-        apsd,
-    );
+        (sim_init, None, 1usize)
+    };
 
     let max_steps = if n_steps_nbody == 0 { 5000 } else { n_steps_nbody };
-    let mut first_sc: Option<(usize, f64, f64)> = None;
 
     if n_steps_nbody == 0 {
         println!("\n[PHASE 2 TARGET] Integrating dynamically until present epoch a_box >= 1.0 (z = 0)...");
@@ -565,7 +644,7 @@ pub fn run_hybrid_simulation(
         println!("\n[PHASE 2 TARGET] Integrating up to {} steps (or until a_box >= 1.0)...", n_steps_nbody);
     }
 
-    for step in 1..=max_steps {
+    for step in start_step..=max_steps {
         if sim.a_d >= 1.0 - 1e-6 {
             println!(
                 "==> Already at present epoch (a_box = {:.6}). Stopping.",
@@ -647,7 +726,8 @@ pub fn run_hybrid_simulation(
             diag.inverted_tets,
         );
 
-        if step % 10 == 0 || step == 1 || diag.a_d >= a_target - 1e-6 || step == max_steps {
+        let is_final = diag.a_d >= a_target - 1e-6 || step == max_steps;
+        if step % 10 == 0 || step == start_step || is_final {
             let primary = trackers.iter().find(|t| t.d_size == 8).unwrap_or(&trackers[0]);
             let rec = primary.history.last().unwrap();
             let ws_rec = ws_tracker.history.last().unwrap();
@@ -663,6 +743,36 @@ pub fn run_hybrid_simulation(
                 ws_rec.om_r_eff,
                 rec.q_eff,
                 rec.f_void * 100.0
+            );
+        }
+
+        if snap_cfg.save_interval > 0 && (step % snap_cfg.save_interval == 0 || is_final) {
+            let snap_path = out_dir.join(format!("{}_snap_{:04}.h5", tag, step));
+            let ckpt_path = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
+            crate::snapshot::write_hdf5_snapshot(
+                &snap_path,
+                &sim,
+                hdr.omegam,
+                z_switch,
+                first_sc,
+                &trackers,
+                Some(&ws_tracker),
+                Some(&ws_part.cell_basin_id),
+                true,
+            )?;
+            let _ = fs::copy(&snap_path, &ckpt_path);
+
+            // Also flush intermediate CSV histories on every checkpoint
+            for tracker in &trackers {
+                let history_path = out_dir.join(format!("{}_{}_hybrid_history.csv", tag, tracker.label));
+                export_history_csv(&history_path, &tracker.history)?;
+            }
+            let ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
+            export_history_csv(&ws_path, &ws_tracker.history)?;
+
+            println!(
+                "  [HDF5 SNAPSHOT] Step {:04} (z = {:.3}, a_box = {:.4}) saved to {:?}",
+                step, z_curr, diag.a_d, snap_path
             );
         }
 
@@ -697,3 +807,4 @@ pub fn run_hybrid_simulation(
 
     Ok(primary.history.clone())
 }
+

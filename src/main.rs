@@ -37,9 +37,9 @@ fn print_usage() {
     println!("  --compare-log <log>                         Replay RAMSES invariants through libinhomog");
     println!("  --paper-suite <ic_dir> <out_dir> <tag> [ramses_log] [min_cells]");
     println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
-    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd]");
+    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--restart <file.h5>]");
     println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
-    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N]");
+    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--restart <file.h5>]");
     println!("                                              Run Hybrid pipeline: Phase 1 (analytic RZA to z_switch) + Phase 2 (TetPM APSD to z=0)");
     println!("  --bench-all <out_dir> [ic_dir] [ramses_log] Run full 4-benchmark suite and export publication CSVs");
     println!("  --bench-zeldovich <out_dir> [n_grid] [steps] Run Benchmark 1 (1D Zel'dovich Pancake collapse)");
@@ -1167,6 +1167,7 @@ fn run_tetpm_simulation(
     n_steps: usize,
     custom_box_size: Option<f64>,
     apsd: phase_scalav::apsd::ApsdConfig,
+    snap_cfg: phase_scalav::hybrid::HybridSnapConfig,
 ) {
     fs::create_dir_all(out_dir).expect("Failed to create output directory");
     println!("==================================================================");
@@ -1181,71 +1182,123 @@ fn run_tetpm_simulation(
     } else {
         println!(" APSD (Adaptive Phase-Space Density): DISABLED (static Kuhn simplicial mesh)");
     }
+    if snap_cfg.save_interval > 0 {
+        println!(
+            " HDF5 Snapshots & Checkpoints: ENABLED (every {} steps -> {:?})",
+            snap_cfg.save_interval, out_dir
+        );
+    }
+    if let Some(ref rst) = snap_cfg.restart_from {
+        println!(" Restarting from HDF5 checkpoint: {:?}", rst);
+    }
     println!("==================================================================");
 
     let t_start = Instant::now();
-    let sheet = PhaseSpaceSheet::from_grafic_dir(ic_dir).expect("Failed to read GRAFIC files");
     let hdr = phase_scalav::grafic::read_grafic_header(&ic_dir.join("ic_velcx")).unwrap();
-    let n_grid = sheet.n_grid;
-    let box_size = custom_box_size.unwrap_or(sheet.box_size);
-    let h0_inv_gyr = hdr.h0 * COSM_H_0_INV_GYR;
 
-    println!(
-        "Grid: {}^3 = {} vertices, Box size: {:.3} Mpc (dx = {:.3} Mpc)",
-        n_grid,
-        n_grid * n_grid * n_grid,
-        box_size,
-        box_size / n_grid as f64
-    );
+    let (mut sim, start_step) = if let Some(ref ckpt_path) = snap_cfg.restart_from {
+        let loaded = phase_scalav::snapshot::load_hdf5_snapshot(ckpt_path, None, None)
+            .expect("Failed to load HDF5 snapshot for TetPM restart");
+        let resume_step = loaded.sim.step_count + 1;
+        println!(
+            "[RESTART] Restored TetPM at Step {} (t = {:.4} Gyr, a_D = {:.6}) -> Resuming from Step {}",
+            loaded.sim.step_count, loaded.sim.t_cosmic_gyr, loaded.sim.a_d, resume_step
+        );
+        (loaded.sim, resume_step)
+    } else {
+        let sheet = PhaseSpaceSheet::from_grafic_dir(ic_dir).expect("Failed to read GRAFIC files");
+        let n_grid = sheet.n_grid;
+        let box_size = custom_box_size.unwrap_or(sheet.box_size);
+        let h0_inv_gyr = hdr.h0 * COSM_H_0_INV_GYR;
 
-    let (mut pos, tets) = generate_kuhn_mesh(n_grid);
-    let n_tets = tets.len();
-    println!("Simplicial Kuhn Mesh: {} tetrahedra initialized", n_tets);
+        println!(
+            "Grid: {}^3 = {} vertices, Box size: {:.3} Mpc (dx = {:.3} Mpc)",
+            n_grid,
+            n_grid * n_grid * n_grid,
+            box_size,
+            box_size / n_grid as f64
+        );
 
-    for p in &mut pos {
-        p[0] *= box_size;
-        p[1] *= box_size;
-        p[2] *= box_size;
-    }
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let n_tets = tets.len();
+        println!("Simplicial Kuhn Mesh: {} tetrahedra initialized", n_tets);
 
-    let n_total = pos.len();
-    let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
-    for i in 0..n_total {
-        vel[i] = [
-            sheet.vx[i] / KMS_PER_MPCGYR,
-            sheet.vy[i] / KMS_PER_MPCGYR,
-            sheet.vz[i] / KMS_PER_MPCGYR,
-        ];
-    }
+        for p in &mut pos {
+            p[0] *= box_size;
+            p[1] *= box_size;
+            p[2] *= box_size;
+        }
 
-    let total_mass = 1.0e12_f64;
+        let n_total = pos.len();
+        let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
+        let u_scale = hdr.astart / KMS_PER_MPCGYR;
+        for i in 0..n_total {
+            vel[i] = [
+                sheet.vx[i] * u_scale,
+                sheet.vy[i] * u_scale,
+                sheet.vz[i] * u_scale,
+            ];
+        }
 
-    let mut sim = TetPmSimulation::new(
-        n_grid,
-        box_size,
-        total_mass,
-        pos,
-        vel,
-        tets,
-        h0_inv_gyr,
-        hdr.omegam,
-    );
+        let total_mass = 1.0e12_f64;
 
-    sim.apsd = apsd;
-    sim.a_d = hdr.astart;
-    sim.a_d_prev = hdr.astart;
-    sim.t_cosmic_gyr = 0.0521;
-    sim.recompute_forces();
+        let mut sim_init = TetPmSimulation::new(
+            n_grid,
+            box_size,
+            total_mass,
+            pos,
+            vel,
+            tets,
+            h0_inv_gyr,
+            hdr.omegam,
+        );
+
+        sim_init.apsd = apsd;
+        sim_init.a_d = hdr.astart;
+        sim_init.a_d_prev = hdr.astart;
+        sim_init.t_cosmic_gyr = 0.0521;
+        sim_init.recompute_forces();
+
+        if snap_cfg.save_interval > 0 {
+            let snap0 = out_dir.join(format!("{}_snap_0000.h5", tag));
+            let ckpt = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
+            phase_scalav::snapshot::write_hdf5_snapshot(
+                &snap0,
+                &sim_init,
+                hdr.omegam,
+                (1.0 / hdr.astart) - 1.0,
+                None,
+                &[],
+                None,
+                None,
+                true,
+            )
+            .expect("Failed to write initial TetPM HDF5 snapshot");
+            let _ = fs::copy(&snap0, &ckpt);
+        }
+
+        (sim_init, 1usize)
+    };
 
     let history_path = out_dir.join(format!("{}_tetpm_history.csv", tag));
-    let mut w_hist = BufWriter::new(File::create(&history_path).expect("Failed to create history CSV"));
-    writeln!(
-        w_hist,
-        "step,t_cosmic_gyr,tau_supercomoving,dtau,dt_gyr,a_d,h_d_kmsmpc,om_m,om_r,max_vel_kms,max_accel,total_vol,apsd_refined_tets,apsd_sub_tets,apsd_max_depth"
-    )
-    .unwrap();
+    let mut w_hist = if start_step > 1 && history_path.exists() {
+        BufWriter::new(
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&history_path)
+                .expect("Failed to open history CSV for append"),
+        )
+    } else {
+        let mut w = BufWriter::new(File::create(&history_path).expect("Failed to create history CSV"));
+        writeln!(
+            w,
+            "step,t_cosmic_gyr,tau_supercomoving,dtau,dt_gyr,a_d,h_d_kmsmpc,om_m,om_r,max_vel_kms,max_accel,total_vol,apsd_refined_tets,apsd_sub_tets,apsd_max_depth"
+        )
+        .unwrap();
+        w
+    };
 
-    for step in 1..=n_steps {
+    for step in start_step..=n_steps {
         let diag = sim.step(None);
         writeln!(
             w_hist,
@@ -1267,8 +1320,10 @@ fn run_tetpm_simulation(
             diag.apsd_max_depth
         )
         .unwrap();
+        let _ = w_hist.flush();
 
-        if step % 5 == 0 || step == 1 || step == n_steps {
+        let is_final = diag.a_d >= 1.05 || step == n_steps;
+        if step % 5 == 0 || step == start_step || is_final {
             print!(
                 "Step {:4} | t = {:6.3} Gyr | a_D = {:6.4} | H_D = {:6.2} km/s/Mpc | Om_R = {:+6.3} | max_v = {:6.1} km/s",
                 diag.step,
@@ -1284,6 +1339,25 @@ fn run_tetpm_simulation(
             println!();
         }
 
+        if snap_cfg.save_interval > 0 && (step % snap_cfg.save_interval == 0 || is_final) {
+            let snap_path = out_dir.join(format!("{}_snap_{:04}.h5", tag, step));
+            let ckpt_path = out_dir.join(format!("{}_checkpoint_latest.h5", tag));
+            phase_scalav::snapshot::write_hdf5_snapshot(
+                &snap_path,
+                &sim,
+                hdr.omegam,
+                (1.0 / hdr.astart) - 1.0,
+                None,
+                &[],
+                None,
+                None,
+                true,
+            )
+            .expect("Failed to write TetPM HDF5 snapshot");
+            let _ = fs::copy(&snap_path, &ckpt_path);
+            println!("  [HDF5 SNAPSHOT] Step {:04} saved to {:?}", step, snap_path);
+        }
+
         if diag.a_d >= 1.05 {
             println!("==> Reached present epoch (a_D = {:.4} >= 1.05) at step {}. Stopping simulation.", diag.a_d, step);
             break;
@@ -1292,9 +1366,22 @@ fn run_tetpm_simulation(
 
     let elapsed = t_start.elapsed().as_secs_f64();
     println!("==================================================================");
-    println!(" TetPM Simulation completed in {:.2} s ({:.3} s/step)", elapsed, elapsed / n_steps as f64);
+    println!(" TetPM Simulation completed in {:.2} s ({:.3} s/step)", elapsed, elapsed / n_steps.max(1) as f64);
     println!(" History saved to: {:?}", history_path);
     println!("==================================================================");
+}
+
+fn parse_flag_value<T: std::str::FromStr>(args: &[String], flag_names: &[&str]) -> Option<T> {
+    for flag in flag_names {
+        if let Some(pos) = args.iter().position(|a| a == flag) {
+            if let Some(val_str) = args.get(pos + 1) {
+                if let Ok(val) = val_str.parse::<T>() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn main() {
@@ -1396,23 +1483,27 @@ fn main() {
         "--tetpm" => {
             if args.len() < 5 {
                 eprintln!(
-                    "Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd]"
+                    "Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--restart <file.h5>]"
                 );
                 return;
             }
             let ic_dir = Path::new(&args[2]);
             let out_dir = Path::new(&args[3]);
             let tag = &args[4];
-            let n_steps = if args.len() >= 6 && !args[5].starts_with("--") {
-                args[5].parse::<usize>().unwrap_or(20)
-            } else {
-                20
-            };
-            let custom_box_size = if args.len() >= 7 && !args[6].starts_with("--") {
-                args[6].parse::<f64>().ok()
-            } else {
-                None
-            };
+            let n_steps = parse_flag_value::<usize>(&args, &["--steps", "--n-steps"]).unwrap_or_else(|| {
+                if args.len() >= 6 && !args[5].starts_with("--") {
+                    args[5].parse::<usize>().unwrap_or(20)
+                } else {
+                    20
+                }
+            });
+            let custom_box_size = parse_flag_value::<f64>(&args, &["--box-size"]).or_else(|| {
+                if args.len() >= 7 && !args[6].starts_with("--") {
+                    args[6].parse::<f64>().ok()
+                } else {
+                    None
+                }
+            });
 
             let mut apsd = phase_scalav::apsd::ApsdConfig::disabled();
             if let Some(pos) = args.iter().position(|a| a == "--enable-apsd") {
@@ -1421,12 +1512,21 @@ fn main() {
                 apsd = phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
             }
 
-            run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size, apsd);
+            let save_interval =
+                parse_flag_value::<usize>(&args, &["--save-interval", "--snap-every"]).unwrap_or(0);
+            let restart_from = parse_flag_value::<String>(&args, &["--restart"])
+                .map(std::path::PathBuf::from);
+            let snap_cfg = phase_scalav::hybrid::HybridSnapConfig {
+                save_interval,
+                restart_from,
+            };
+
+            run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size, apsd, snap_cfg);
         }
         "--hybrid" => {
             if args.len() < 5 {
                 eprintln!(
-                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N]"
+                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--restart <file.h5>]"
                 );
                 return;
             }
@@ -1434,21 +1534,27 @@ fn main() {
             let out_dir = Path::new(&args[3]);
             let tag = &args[4];
 
-            let z_switch = if args.len() >= 6 && !args[5].starts_with("--") {
-                args[5].parse::<f64>().unwrap_or(10.0)
-            } else {
-                10.0
-            };
-            let n_steps = if args.len() >= 7 && !args[6].starts_with("--") {
-                args[6].parse::<usize>().unwrap_or(0)
-            } else {
-                0
-            };
-            let custom_box_size = if args.len() >= 8 && !args[7].starts_with("--") {
-                args[7].parse::<f64>().ok()
-            } else {
-                None
-            };
+            let z_switch = parse_flag_value::<f64>(&args, &["--z-switch"]).unwrap_or_else(|| {
+                if args.len() >= 6 && !args[5].starts_with("--") {
+                    args[5].parse::<f64>().unwrap_or(10.0)
+                } else {
+                    10.0
+                }
+            });
+            let n_steps = parse_flag_value::<usize>(&args, &["--steps", "--n-steps"]).unwrap_or_else(|| {
+                if args.len() >= 7 && !args[6].starts_with("--") {
+                    args[6].parse::<usize>().unwrap_or(0)
+                } else {
+                    0
+                }
+            });
+            let custom_box_size = parse_flag_value::<f64>(&args, &["--box-size"]).or_else(|| {
+                if args.len() >= 8 && !args[7].starts_with("--") {
+                    args[7].parse::<f64>().ok()
+                } else {
+                    None
+                }
+            });
 
             let mut apsd = phase_scalav::apsd::ApsdConfig::disabled();
             if let Some(pos) = args.iter().position(|a| a == "--enable-apsd") {
@@ -1471,7 +1577,16 @@ fn main() {
                 vec![8]
             };
 
-            if let Err(e) = phase_scalav::hybrid::run_hybrid_simulation(
+            let save_interval =
+                parse_flag_value::<usize>(&args, &["--save-interval", "--snap-every"]).unwrap_or(0);
+            let restart_from = parse_flag_value::<String>(&args, &["--restart"])
+                .map(std::path::PathBuf::from);
+            let snap_cfg = phase_scalav::hybrid::HybridSnapConfig {
+                save_interval,
+                restart_from,
+            };
+
+            if let Err(e) = phase_scalav::hybrid::run_hybrid_simulation_with_snapshots(
                 ic_dir,
                 out_dir,
                 tag,
@@ -1480,6 +1595,7 @@ fn main() {
                 custom_box_size,
                 apsd,
                 &domain_partitions,
+                snap_cfg,
             ) {
                 eprintln!("[ERROR] Hybrid simulation failed: {}", e);
                 std::process::exit(1);

@@ -74,6 +74,8 @@ pub struct TetPmSimulation {
     /// Cumulative history integral \int_{t_i}^t Q_D(t') d(a_D^2(t')) (BOB26 Eq. 38).
     pub q_a2_integral: f64,
     pub q_prev: f64,
+    pub last_rho_grid: Vec<f64>,
+    pub last_phi_grid: Vec<f64>,
 }
 
 impl TetPmSimulation {
@@ -155,6 +157,8 @@ impl TetPmSimulation {
             last_apsd_stats: Default::default(),
             q_a2_integral: 0.0,
             q_prev: 0.0,
+            last_rho_grid: Vec::new(),
+            last_phi_grid: Vec::new(),
         };
 
         sim.recompute_forces();
@@ -190,9 +194,12 @@ impl TetPmSimulation {
         );
         self.last_apsd_stats = stats;
 
-        let (_, gx, gy, gz) = self
+        let (phi_grid, gx, gy, gz) = self
             .poisson
             .solve_poisson_and_forces(&rho_grid, self.a_d, true);
+
+        self.last_rho_grid = rho_grid;
+        self.last_phi_grid = phi_grid;
 
         let forces = &mut self.forces;
         let pos = &self.pos;
