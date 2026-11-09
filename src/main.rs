@@ -1197,8 +1197,15 @@ fn run_tetpm_simulation(
     let hdr = phase_scalav::grafic::read_grafic_header(&ic_dir.join("ic_velcx")).unwrap();
 
     let (mut sim, start_step) = if let Some(ref ckpt_path) = snap_cfg.restart_from {
-        let loaded = phase_scalav::snapshot::load_hdf5_snapshot(ckpt_path, None, None)
+        let mut loaded = phase_scalav::snapshot::load_hdf5_snapshot(ckpt_path, None, None)
             .expect("Failed to load HDF5 snapshot for TetPM restart");
+        if apsd.enabled {
+            println!(
+                "  [RESTART NOTICE] Applying CLI APSD configuration over checkpoint: thresh = {:.2}, depth = {}",
+                apsd.edge_threshold, apsd.max_depth
+            );
+            loaded.sim.apsd = apsd;
+        }
         let resume_step = loaded.sim.step_count + 1;
         println!(
             "[RESTART] Restored TetPM at Step {} (t = {:.4} Gyr, a_D = {:.6}) -> Resuming from Step {}",
@@ -1436,6 +1443,50 @@ fn parse_flag_value<T: std::str::FromStr>(args: &[String], flag_names: &[&str]) 
     None
 }
 
+/// Robust parser for APSD CLI arguments:
+/// Handles `--enable-apsd [thresh] [depth]`, `--enable_apsd`, `--apsd`,
+/// formats like `--enable-apsd=1.8,3`, trailing dots like `1.8.`,
+/// and single-string shell arguments with embedded whitespace.
+fn parse_apsd_config(args: &[String]) -> phase_scalav::apsd::ApsdConfig {
+    if args.iter().any(|a| a == "--no-apsd") {
+        return phase_scalav::apsd::ApsdConfig::disabled();
+    }
+    // 1. Check for single-string arguments with embedded spaces (e.g. bash quoting errors: "--enable-apsd 1.8 3")
+    for arg in args {
+        let trimmed = arg.trim();
+        if trimmed.starts_with("--enable-apsd ") || trimmed.starts_with("--enable_apsd ") || trimmed.starts_with("--apsd ") {
+            let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            if tokens.len() >= 2 {
+                let thresh = tokens.get(1).and_then(|s| s.trim_end_matches('.').parse::<f64>().ok()).unwrap_or(1.8);
+                let depth = tokens.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(3);
+                return phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
+            }
+        }
+    }
+    // 2. Check for standard flags: --enable-apsd, --enable_apsd, --apsd
+    let flags = ["--enable-apsd", "--enable_apsd", "--apsd"];
+    for flag in &flags {
+        if let Some(pos) = args.iter().position(|a| a == flag || a.starts_with(&format!("{}=", flag))) {
+            let arg_val = &args[pos];
+            if arg_val.contains('=') {
+                let parts: Vec<&str> = arg_val.split('=').nth(1).unwrap_or("").split(',').collect();
+                let thresh = parts.first().and_then(|s| s.trim_end_matches('.').parse::<f64>().ok()).unwrap_or(1.8);
+                let depth = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(3);
+                return phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
+            } else {
+                let thresh = args.get(pos + 1)
+                    .and_then(|s| s.trim_end_matches('.').parse::<f64>().ok())
+                    .unwrap_or(1.8);
+                let depth = args.get(pos + 2)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(3);
+                return phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
+            }
+        }
+    }
+    phase_scalav::apsd::ApsdConfig::disabled()
+}
+
 /// Parses `--save-interval`, `--z-snap`, `--z-snap-interval`, and `--restart` with the exact
 /// complementary default logic:
 /// - Both `--save-interval` and `--z-snap-interval` default to `20` steps.
@@ -1602,12 +1653,7 @@ fn main() {
                 }
             });
 
-            let mut apsd = phase_scalav::apsd::ApsdConfig::disabled();
-            if let Some(pos) = args.iter().position(|a| a == "--enable-apsd") {
-                let thresh = args.get(pos + 1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(2.0);
-                let depth = args.get(pos + 2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(2);
-                apsd = phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
-            }
+            let apsd = parse_apsd_config(&args);
 
             let snap_cfg = parse_snap_config(&args);
             run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size, apsd, snap_cfg);
@@ -1645,12 +1691,7 @@ fn main() {
                 }
             });
 
-            let mut apsd = phase_scalav::apsd::ApsdConfig::disabled();
-            if let Some(pos) = args.iter().position(|a| a == "--enable-apsd") {
-                let thresh = args.get(pos + 1).and_then(|s| s.parse::<f64>().ok()).unwrap_or(1.5);
-                let depth = args.get(pos + 2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(2);
-                apsd = phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
-            }
+            let apsd = parse_apsd_config(&args);
 
             let domain_partitions: Vec<usize> = if let Some(pos) = args.iter().position(|a| a == "--domains") {
                 if let Some(s) = args.get(pos + 1) {

@@ -832,11 +832,18 @@ pub fn run_hybrid_simulation_with_snapshots(
             "\n[RESTART] Restoring simulation state and BOB26 trackers from {:?}...",
             ckpt_path
         );
-        let loaded = crate::snapshot::load_hdf5_snapshot(
+        let mut loaded = crate::snapshot::load_hdf5_snapshot(
             ckpt_path,
             Some(&mut trackers),
             Some(&mut ws_tracker),
         )?;
+        if apsd.enabled {
+            println!(
+                "  [RESTART NOTICE] Applying CLI APSD configuration over checkpoint: thresh = {:.2}, depth = {}",
+                apsd.edge_threshold, apsd.max_depth
+            );
+            loaded.sim.apsd = apsd;
+        }
         let z_restored = ((1.0 / loaded.sim.a_d.max(1e-8)) - 1.0).max(0.0);
         for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
             if zt >= z_restored - 1e-4 {
