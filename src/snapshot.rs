@@ -832,6 +832,17 @@ fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<()
             .iter()
             .map(|r| r.inverted_tets as u64)
             .collect();
+        let a_void: Vec<f64> = tracker.history.iter().map(|r| r.a_void).collect();
+        let h_void: Vec<f64> = tracker.history.iter().map(|r| r.h_void_kmsmpc).collect();
+        let q_void: Vec<f64> = tracker.history.iter().map(|r| r.q_void_gyr2).collect();
+        let om_r_void: Vec<f64> = tracker.history.iter().map(|r| r.om_r_void).collect();
+        let a_halo: Vec<f64> = tracker.history.iter().map(|r| r.a_halo).collect();
+        let h_halo: Vec<f64> = tracker.history.iter().map(|r| r.h_halo_kmsmpc).collect();
+        let q_halo: Vec<f64> = tracker.history.iter().map(|r| r.q_halo_gyr2).collect();
+        let om_r_halo: Vec<f64> = tracker.history.iter().map(|r| r.om_r_halo).collect();
+        let q_biscale: Vec<f64> = tracker.history.iter().map(|r| r.q_biscale_gyr2).collect();
+        let sigma_q_sub: Vec<f64> = tracker.history.iter().map(|r| r.sigma_q_sub_gyr2).collect();
+        let sigma_om_r_sub: Vec<f64> = tracker.history.iter().map(|r| r.sigma_om_r_sub).collect();
 
         write_dataset_u8(grp.id, "history_phase", &[nh], &phase_u8)?;
         write_dataset_u64(grp.id, "history_step", &[nh], &steps)?;
@@ -851,6 +862,17 @@ fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<()
         write_dataset_u64(grp.id, "history_apsd_refined_tets", &[nh], &apsd_ref)?;
         write_dataset_u64(grp.id, "history_apsd_sub_tets", &[nh], &apsd_sub)?;
         write_dataset_u64(grp.id, "history_inverted_tets", &[nh], &inv_tets)?;
+        write_dataset_f64(grp.id, "history_a_void", &[nh], &a_void)?;
+        write_dataset_f64(grp.id, "history_h_void_kmsmpc", &[nh], &h_void)?;
+        write_dataset_f64(grp.id, "history_q_void_gyr2", &[nh], &q_void)?;
+        write_dataset_f64(grp.id, "history_om_r_void", &[nh], &om_r_void)?;
+        write_dataset_f64(grp.id, "history_a_halo", &[nh], &a_halo)?;
+        write_dataset_f64(grp.id, "history_h_halo_kmsmpc", &[nh], &h_halo)?;
+        write_dataset_f64(grp.id, "history_q_halo_gyr2", &[nh], &q_halo)?;
+        write_dataset_f64(grp.id, "history_om_r_halo", &[nh], &om_r_halo)?;
+        write_dataset_f64(grp.id, "history_q_biscale_gyr2", &[nh], &q_biscale)?;
+        write_dataset_f64(grp.id, "history_sigma_q_sub_gyr2", &[nh], &sigma_q_sub)?;
+        write_dataset_f64(grp.id, "history_sigma_om_r_sub", &[nh], &sigma_om_r_sub)?;
     }
 
     Ok(())
@@ -948,6 +970,17 @@ pub fn restore_tracker_from_group(
         let apsd_ref = read_dataset_u64(grp.id, "history_apsd_refined_tets")?;
         let apsd_sub = read_dataset_u64(grp.id, "history_apsd_sub_tets")?;
         let inv_tets = read_dataset_u64(grp.id, "history_inverted_tets")?;
+        let a_void = read_dataset_f64(grp.id, "history_a_void").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let h_void = read_dataset_f64(grp.id, "history_h_void_kmsmpc").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let q_void = read_dataset_f64(grp.id, "history_q_void_gyr2").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let om_r_void = read_dataset_f64(grp.id, "history_om_r_void").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let a_halo = read_dataset_f64(grp.id, "history_a_halo").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let h_halo = read_dataset_f64(grp.id, "history_h_halo_kmsmpc").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let q_halo = read_dataset_f64(grp.id, "history_q_halo_gyr2").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let om_r_halo = read_dataset_f64(grp.id, "history_om_r_halo").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let q_biscale = read_dataset_f64(grp.id, "history_q_biscale_gyr2").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let sigma_q_sub = read_dataset_f64(grp.id, "history_sigma_q_sub_gyr2").unwrap_or_else(|_| vec![0.0; steps.len()]);
+        let sigma_om_r_sub = read_dataset_f64(grp.id, "history_sigma_om_r_sub").unwrap_or_else(|_| vec![0.0; steps.len()]);
 
         for i in 0..steps.len() {
             tracker.history.push(HybridStepRecord {
@@ -973,6 +1006,17 @@ pub fn restore_tracker_from_group(
                 apsd_refined_tets: apsd_ref[i] as usize,
                 apsd_sub_tets: apsd_sub[i] as usize,
                 inverted_tets: inv_tets[i] as usize,
+                a_void: a_void[i],
+                h_void_kmsmpc: h_void[i],
+                q_void_gyr2: q_void[i],
+                om_r_void: om_r_void[i],
+                a_halo: a_halo[i],
+                h_halo_kmsmpc: h_halo[i],
+                q_halo_gyr2: q_halo[i],
+                om_r_halo: om_r_halo[i],
+                q_biscale_gyr2: q_biscale[i],
+                sigma_q_sub_gyr2: sigma_q_sub[i],
+                sigma_om_r_sub: sigma_om_r_sub[i],
             });
         }
     }

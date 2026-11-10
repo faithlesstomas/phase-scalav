@@ -43,6 +43,19 @@ pub struct HybridStepRecord {
     pub apsd_refined_tets: usize,
     pub apsd_sub_tets: usize,
     pub inverted_tets: usize,
+    // --- BOB26 Biscale Macro-domains (Eq. 55) ---
+    pub a_void: f64,
+    pub h_void_kmsmpc: f64,
+    pub q_void_gyr2: f64,
+    pub om_r_void: f64,
+    pub a_halo: f64,
+    pub h_halo_kmsmpc: f64,
+    pub q_halo_gyr2: f64,
+    pub om_r_halo: f64,
+    pub q_biscale_gyr2: f64,
+    // --- Regional subdomain dispersion ---
+    pub sigma_q_sub_gyr2: f64,
+    pub sigma_om_r_sub: f64,
 }
 
 /// Domain properties at final epoch.
@@ -321,14 +334,14 @@ fn export_history_csv(path: &Path, history: &[HybridStepRecord]) -> Result<(), S
     let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
     writeln!(
         w,
-        "phase,step,t_gyr,z,a_eds,a_box,a_eff,h_eff_kmsmpc,q_eff,om_m_eff,om_r_eff,om_q_eff,f_void,sigma_h_kmsmpc,max_v_kms,apsd_refined_tets,apsd_sub_tets,inverted_tets"
+        "phase,step,t_gyr,z,a_eds,a_box,a_eff,h_eff_kmsmpc,q_eff,om_m_eff,om_r_eff,om_q_eff,f_void,sigma_h_kmsmpc,max_v_kms,apsd_refined_tets,apsd_sub_tets,inverted_tets,a_void,h_void_kmsmpc,q_void_gyr2,om_r_void,a_halo,h_halo_kmsmpc,q_halo_gyr2,om_r_halo,q_biscale_gyr2,sigma_q_sub_gyr2,sigma_om_r_sub"
     )
     .map_err(|e| e.to_string())?;
 
     for rec in history {
         writeln!(
             w,
-            "{},{},{:.6e},{:.4},{:.6e},{:.6e},{:.6e},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{},{}",
+            "{},{},{:.6e},{:.4},{:.6e},{:.6e},{:.6e},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.2},{},{},{},{:.6e},{:.4},{:.6e},{:.4},{:.6e},{:.4},{:.6e},{:.4},{:.6e},{:.6e},{:.4}",
             rec.phase,
             rec.step,
             rec.t_gyr,
@@ -346,7 +359,18 @@ fn export_history_csv(path: &Path, history: &[HybridStepRecord]) -> Result<(), S
             rec.max_v_kms,
             rec.apsd_refined_tets,
             rec.apsd_sub_tets,
-            rec.inverted_tets
+            rec.inverted_tets,
+            rec.a_void,
+            rec.h_void_kmsmpc,
+            rec.q_void_gyr2,
+            rec.om_r_void,
+            rec.a_halo,
+            rec.h_halo_kmsmpc,
+            rec.q_halo_gyr2,
+            rec.om_r_halo,
+            rec.q_biscale_gyr2,
+            rec.sigma_q_sub_gyr2,
+            rec.sigma_om_r_sub
         )
         .map_err(|e| e.to_string())?;
     }
@@ -484,25 +508,36 @@ fn advance_tracker_to_time(
         })
         .collect();
 
-    // Assemble global BOB26 quantities (Eqs. 46, 49a-c, 67)
+    // Assemble global and biscale BOB26 quantities (Eqs. 46, 49a-c, 55, 67)
     let mut v_tot = 0.0_f64;
     let mut v_dot = 0.0_f64;
     let mut v_ddot = 0.0_f64;
     let mut v_void = 0.0_f64;
+    let mut v_dot_void = 0.0_f64;
+    let mut w_void_sum = 0.0_f64;
+    let mut v_halo = 0.0_f64;
+    let mut v_dot_halo = 0.0_f64;
+    let mut w_halo_sum = 0.0_f64;
 
     for (k, &(a_k, adot_k, addot_k, q_k, r_k, is_vir)) in evolved.iter().enumerate() {
         let sub = &tracker.subdomains[k];
         let w = sub.w_lag;
         let a3 = a_k * a_k * a_k;
         let w_a3 = w * a3;
+        let w_vdot = 3.0 * w * a_k * a_k * adot_k;
 
         v_tot += w_a3;
-        v_dot += 3.0 * w * a_k * a_k * adot_k;
+        v_dot += w_vdot;
         v_ddot += w * (6.0 * a_k * adot_k * adot_k + 3.0 * a_k * a_k * addot_k);
 
         if sub.inv_i > 0.0 {
             v_void += w_a3;
+            v_dot_void += w_vdot;
+            w_void_sum += w;
         } else {
+            v_halo += w_a3;
+            v_dot_halo += w_vdot;
+            w_halo_sum += w;
             let v_com_k = w * box_vol * (a_k / a_box.max(1e-8)).powi(3);
             tracker.min_vol_halo[k] = tracker.min_vol_halo[k].min(v_com_k);
         }
@@ -525,24 +560,82 @@ fn advance_tracker_to_time(
     let adot_eff = a_eff * h_eff_inv_gyr;
     let addot_eff = (v_ddot - 6.0 * a_eff * adot_eff * adot_eff) / (3.0 * a_eff * a_eff).max(1e-30);
 
+    // Void and halo macro-domain scale factors and expansion rates (BOB26 Section 4)
+    let a_void = if w_void_sum > 0.0 {
+        (v_void / w_void_sum).cbrt()
+    } else {
+        a_eff
+    };
+    let h_void_inv_gyr = if v_void > 0.0 {
+        v_dot_void / (3.0 * v_void)
+    } else {
+        h_eff_inv_gyr
+    };
+
+    let a_halo = if w_halo_sum > 0.0 {
+        (v_halo / w_halo_sum).cbrt()
+    } else {
+        a_eff
+    };
+    let h_halo_inv_gyr = if v_halo > 0.0 {
+        v_dot_halo / (3.0 * v_halo)
+    } else {
+        h_eff_inv_gyr
+    };
+
     // BOB26 Eq. (46): Q_D(t) = sum_k lambda_k Q_k^eff + 6 sum_k lambda_k (H_k - H_D)^2
     let mut sigma_h_sq = 0.0_f64;
     let mut q_internal_sum = 0.0_f64;
     let mut r_curv_total = 0.0_f64;
     let inv_6_heff_sq = 1.0 / (6.0 * h_eff_inv_gyr * h_eff_inv_gyr).max(1e-30);
 
+    let mut sigma_h_void_sq = 0.0_f64;
+    let mut q_void_internal = 0.0_f64;
+    let mut r_void_total = 0.0_f64;
+
+    let mut sigma_h_halo_sq = 0.0_f64;
+    let mut q_halo_internal = 0.0_f64;
+    let mut r_halo_total = 0.0_f64;
+
+    let mut q_mean_sub = 0.0_f64;
+    let mut om_r_mean_sub = 0.0_f64;
+
     for k in 0..nb {
-        let w = tracker.subdomains[k].w_lag;
+        let sub = &tracker.subdomains[k];
+        let w = sub.w_lag;
         let a_k = tracker.a_sub[k];
+        let w_a3 = w * a_k * a_k * a_k;
         // BOB26 Eq. (49a): lambda_k(t) = w_k a_k^3(t) / a_D^3(t)
-        let lambda_k = (w * a_k * a_k * a_k) / v_tot.max(1e-30);
+        let lambda_k = w_a3 / v_tot.max(1e-30);
         let h_k = tracker.adot_sub[k] / a_k;
         let diff_h = h_k - h_eff_inv_gyr;
 
         sigma_h_sq += lambda_k * diff_h * diff_h;
         q_internal_sum += lambda_k * tracker.q_sub_gyr2[k];
         r_curv_total += lambda_k * tracker.r_curv_sub_gyr2[k];
-        tracker.omega_r_sub[k] = -tracker.r_curv_sub_gyr2[k] * inv_6_heff_sq;
+        let om_r_k = -tracker.r_curv_sub_gyr2[k] * inv_6_heff_sq;
+        tracker.omega_r_sub[k] = om_r_k;
+
+        q_mean_sub += lambda_k * tracker.q_sub_gyr2[k];
+        om_r_mean_sub += lambda_k * om_r_k;
+
+        if sub.inv_i > 0.0 {
+            if v_void > 0.0 {
+                let lambda_void_k = w_a3 / v_void;
+                let diff_h_void = h_k - h_void_inv_gyr;
+                sigma_h_void_sq += lambda_void_k * diff_h_void * diff_h_void;
+                q_void_internal += lambda_void_k * tracker.q_sub_gyr2[k];
+                r_void_total += lambda_void_k * tracker.r_curv_sub_gyr2[k];
+            }
+        } else {
+            if v_halo > 0.0 {
+                let lambda_halo_k = w_a3 / v_halo;
+                let diff_h_halo = h_k - h_halo_inv_gyr;
+                sigma_h_halo_sq += lambda_halo_k * diff_h_halo * diff_h_halo;
+                q_halo_internal += lambda_halo_k * tracker.q_sub_gyr2[k];
+                r_halo_total += lambda_halo_k * tracker.r_curv_sub_gyr2[k];
+            }
+        }
     }
 
     let q_total_box = q_internal_sum + 6.0 * sigma_h_sq;
@@ -553,6 +646,35 @@ fn advance_tracker_to_time(
     let om_r_eff = -r_curv_total * inv_6_heff_sq;
     let q_eff = -(addot_eff / a_eff) / (h_eff_inv_gyr * h_eff_inv_gyr).max(1e-30);
     let f_void = (v_void / v_tot.max(1e-30)).clamp(0.0, 1.0);
+
+    // BOB26 Two-scale / Biscale decomposition (Eq. 55)
+    let q_void_gyr2 = q_void_internal + 6.0 * sigma_h_void_sq;
+    let om_r_void = -r_void_total / (6.0 * h_void_inv_gyr * h_void_inv_gyr).max(1e-30);
+
+    let q_halo_gyr2 = q_halo_internal + 6.0 * sigma_h_halo_sq;
+    let om_r_halo = -r_halo_total / (6.0 * h_halo_inv_gyr * h_halo_inv_gyr).max(1e-30);
+
+    let lambda_void = f_void;
+    let lambda_halo = 1.0 - lambda_void;
+
+    let q_biscale_gyr2 = lambda_void * q_void_gyr2
+        + lambda_halo * q_halo_gyr2
+        + 6.0 * lambda_void * lambda_halo * (h_void_inv_gyr - h_halo_inv_gyr).powi(2);
+
+    // Regional subdomain dispersion (variance across individual subdomains)
+    let mut var_q_sub = 0.0_f64;
+    let mut var_om_r_sub = 0.0_f64;
+    for k in 0..nb {
+        let w = tracker.subdomains[k].w_lag;
+        let a_k = tracker.a_sub[k];
+        let lambda_k = (w * a_k * a_k * a_k) / v_tot.max(1e-30);
+        let dq = tracker.q_sub_gyr2[k] - q_mean_sub;
+        let dom = tracker.omega_r_sub[k] - om_r_mean_sub;
+        var_q_sub += lambda_k * dq * dq;
+        var_om_r_sub += lambda_k * dom * dom;
+    }
+    let sigma_q_sub_gyr2 = var_q_sub.max(0.0).sqrt();
+    let sigma_om_r_sub = var_om_r_sub.max(0.0).sqrt();
 
     tracker.a_d_curr = a_eff;
     tracker.h_d_prev_inv_gyr = h_eff_inv_gyr;
@@ -576,6 +698,17 @@ fn advance_tracker_to_time(
         apsd_refined_tets,
         apsd_sub_tets,
         inverted_tets,
+        a_void,
+        h_void_kmsmpc: h_void_inv_gyr * KMS_PER_MPCGYR,
+        q_void_gyr2,
+        om_r_void,
+        a_halo,
+        h_halo_kmsmpc: h_halo_inv_gyr * KMS_PER_MPCGYR,
+        q_halo_gyr2,
+        om_r_halo,
+        q_biscale_gyr2,
+        sigma_q_sub_gyr2,
+        sigma_om_r_sub,
     });
 }
 
