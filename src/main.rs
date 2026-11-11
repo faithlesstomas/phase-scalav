@@ -3,8 +3,9 @@ use phase_scalav::benchmarks::{
     run_benchmark_zeldovich,
 };
 use phase_scalav::deposit::generate_kuhn_mesh;
+use phase_scalav::hybrid::{DomainEvolutionMode, HybridSnapConfig};
 use phase_scalav::inhomog::run_vqza;
-use phase_scalav::integrator::TetPmSimulation;
+use phase_scalav::integrator::{CosmologyMode, TetPmSimulation};
 use phase_scalav::observables::{
     compute_dressed_lightcone, compute_dressed_lightcone_at_tbare, compute_sachs_lightcone,
     LightConeObservables,
@@ -14,39 +15,16 @@ use phase_scalav::vqza_native::{
     solve_vqza_native, solve_vqza_native_with_tmax, DomainInput, NativeVqzaHistory, VqzaMode,
     COSM_H_0_INV_GYR, KMS_PER_MPCGYR,
 };
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use phase_scalav::watershed::{
-    compute_cell_quantities, compute_watershed_partition_full, MorphologicalBiscale, H_EFF_REF,
+    compute_cell_quantities, compute_watershed_partition_full, twd_min_cells_from_physical_scale,
+    MorphologicalBiscale, DEFAULT_TWD_MIN_SCALE_MPC, H_EFF_REF,
 };
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-fn print_usage() {
-    println!("Usage: phase-scalav <MODE> [OPTIONS]");
-    println!("Modes:");
-    println!("  --test-stokes                               Run exact Stokes theorem machine-precision verification");
-    println!("  --stokes-csv <out.csv>                      Run Stokes benchmark for N=32,64,128,256 and write CSV");
-    println!("  --test-vir128 <path>                        Load flat 128^3 binary velocity file and compute invariants");
-    println!("  --test-vqza-mock                            Run mock VQZA test via libinhomog FFI and cross-check native RKF45");
-    println!("  --grafic <dir>                              Run Kuhn simplicial averaging on 8^3 cubic domains and solve VQZA");
-    println!("  --compare-dtfe-kuhn <dir> <log>             Direct scatter and Stokes comparison between Kuhn and RAMSES DTFE");
-    println!("  --watershed-biscale <dir>                   Morphological bi-scale partition (expanding voids vs collapsing halos)");
-    println!("  --watershed <dir> [min_cells]               3D gradient flow watershed segmentation into physical basins");
-    println!("  --compare-log <log>                         Replay RAMSES invariants through libinhomog");
-    println!("  --paper-suite <ic_dir> <out_dir> <tag> [ramses_log] [min_cells]");
-    println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
-    println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]");
-    println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
-    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--hier-domains N1,N2|none] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]");
-    println!("                                              Run Hybrid pipeline: Phase 1 (analytic RZA to z_switch) + Phase 2 (TetPM APSD to z=0)");
-    println!("  --bench-all <out_dir> [ic_dir] [ramses_log] Run full 4-benchmark suite and export publication CSVs");
-    println!("  --bench-zeldovich <out_dir> [n_grid] [steps] Run Benchmark 1 (1D Zel'dovich Pancake collapse)");
-    println!("  --bench-tophat <out_dir> [n_grid] [steps]    Run Benchmark 2 (3D Top-Hat spherical collapse)");
-    println!("  --bench-stokes <out_dir> [n_grid] [steps]    Run Benchmark 3 (Stokes zero-leakage & Hamiltonian constraint)");
-    println!("  --bench-ramses <out_dir> <ic_dir> <log> [steps] Run Benchmark 4 (Confrontation with RAMSES-SCALAV)");
-}
 
 fn test_stokes() {
     println!("============================================================");
@@ -437,11 +415,14 @@ fn run_watershed_biscale(dir: &Path) {
     );
 }
 
-fn run_watershed(dir: &Path, min_cells: usize) {
+fn run_watershed(dir: &Path, min_cells_opt: Option<usize>, twd_min_scale_mpc: f64) {
     let sheet = PhaseSpaceSheet::from_grafic_dir(dir).expect("Failed to read GRAFIC");
     let hdr = phase_scalav::grafic::read_grafic_header(&dir.join("ic_velcx")).unwrap();
     let unit_scale = hdr.astart.sqrt() / hdr.h0;
     let cells = compute_cell_quantities(&sheet, unit_scale);
+    let min_cells = min_cells_opt.unwrap_or_else(|| {
+        twd_min_cells_from_physical_scale(sheet.box_size, sheet.n_grid, twd_min_scale_mpc)
+    });
     let part = compute_watershed_partition_full(&sheet, &cells, min_cells);
     let basins = &part.basins;
 
@@ -449,8 +430,9 @@ fn run_watershed(dir: &Path, min_cells: usize) {
     let n_halos = basins.iter().filter(|b| !b.is_void).count();
     let sum_w: f64 = basins.iter().map(|b| b.w_lagrangian).sum();
     println!(
-        "Watershed (min_cells={}): {} basins ({} voids, {} halos), sum_w = {:.12}, Stokes <I> = {:+.4e}",
+        "TWD Watershed (min_cells={}, min_L={:.2} Mpc): {} basins ({} voids, {} halos), sum_w = {:.12}, Stokes <I> = {:+.4e}",
         min_cells,
+        twd_min_scale_mpc,
         basins.len(),
         n_voids,
         n_halos,
@@ -576,6 +558,7 @@ fn run_paper_suite(
     tag: &str,
     ramses_log: Option<&Path>,
     min_cells_opt: Option<usize>,
+    twd_min_scale_mpc: f64,
 ) {
     fs::create_dir_all(out_dir).expect("Failed to create output directory");
     let t_start = Instant::now();
@@ -594,12 +577,8 @@ fn run_paper_suite(
     let l_box_mpc = sheet.box_size;
     let l_box_mpch = l_box_mpc * H_EFF_REF;
 
-    // Default minimum cells scales with (N/64)^3 so physical persistence volume V_min / V_box
-    // is invariant across grid resolutions (16 at 64^3, 128 at 128^3, 1024 at 256^3)
-    let min_cells = min_cells_opt.unwrap_or_else(|| match n_grid {
-        256 => 1024,
-        128 => 128,
-        _ => 16,
+    let min_cells = min_cells_opt.unwrap_or_else(|| {
+        twd_min_cells_from_physical_scale(l_box_mpc, n_grid, twd_min_scale_mpc)
     });
 
     // 1. Cubic 8^3 Kuhn domain averages + Stokes benchmark
@@ -1261,6 +1240,7 @@ fn run_tetpm_simulation(
         );
 
         sim_init.apsd = apsd;
+        sim_init.cosmology_mode = snap_cfg.cosmology_mode;
         sim_init.a_d = hdr.astart;
         sim_init.a_d_prev = hdr.astart;
         sim_init.t_cosmic_gyr = 0.0521;
@@ -1430,424 +1410,825 @@ fn run_tetpm_simulation(
     println!("==================================================================");
 }
 
-fn parse_flag_value<T: std::str::FromStr>(args: &[String], flag_names: &[&str]) -> Option<T> {
-    for flag in flag_names {
-        if let Some(pos) = args.iter().position(|a| a == flag) {
-            if let Some(val_str) = args.get(pos + 1) {
-                if let Ok(val) = val_str.parse::<T>() {
-                    return Some(val);
+#[derive(Parser, Debug)]
+#[command(
+    name = "phase-scalav",
+    version,
+    about = "Lagrangian TetPM N-body & Vlasov-Buchert cosmological averaging engine (TWD vs CLD)",
+    arg_required_else_help = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Args, Debug, Clone)]
+struct ApsdCliArgs {
+    /// Enable Adaptive Phase-Space Density (APSD) dynamic tetrahedral refinement
+    #[arg(long = "enable-apsd", aliases = ["enable_apsd", "apsd"], conflicts_with = "no_apsd")]
+    enable_apsd: bool,
+
+    /// Explicitly disable APSD refinement
+    #[arg(long = "no-apsd")]
+    no_apsd: bool,
+
+    /// APSD dimensionless edge stretch refinement threshold (default: 1.8)
+    #[arg(long = "apsd-thresh", value_name = "FLOAT")]
+    apsd_thresh: Option<f64>,
+
+    /// APSD maximum recursive subdivision depth (default: 3)
+    #[arg(long = "apsd-depth", value_name = "DEPTH")]
+    apsd_depth: Option<usize>,
+}
+
+impl ApsdCliArgs {
+    fn to_config(&self) -> phase_scalav::apsd::ApsdConfig {
+        if self.no_apsd || !self.enable_apsd {
+            phase_scalav::apsd::ApsdConfig::disabled()
+        } else {
+            let thresh = self.apsd_thresh.unwrap_or(1.8);
+            let depth = self.apsd_depth.unwrap_or(3);
+            phase_scalav::apsd::ApsdConfig::enabled(thresh, depth)
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliCosmologyMode {
+    #[value(name = "eds")]
+    Eds,
+    #[value(name = "closed-loop-buchert")]
+    ClosedLoopBuchert,
+}
+
+impl From<CliCosmologyMode> for CosmologyMode {
+    fn from(val: CliCosmologyMode) -> Self {
+        match val {
+            CliCosmologyMode::Eds => CosmologyMode::EdS,
+            CliCosmologyMode::ClosedLoopBuchert => CosmologyMode::ClosedLoopBuchert,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliEvolutionMode {
+    #[value(name = "direct")]
+    Direct,
+    #[value(name = "rza2")]
+    Rza2,
+}
+
+impl From<CliEvolutionMode> for DomainEvolutionMode {
+    fn from(val: CliEvolutionMode) -> Self {
+        match val {
+            CliEvolutionMode::Direct => DomainEvolutionMode::TetpmDirect,
+            CliEvolutionMode::Rza2 => DomainEvolutionMode::Rza2,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+struct SnapCliArgs {
+    /// Save lightweight HDF5 restart checkpoint every N steps (0 = disabled)
+    #[arg(long = "save-interval", default_value_t = 20, value_name = "N")]
+    save_interval: usize,
+
+    /// Comma-separated target redshifts for full HDF5 analysis snapshots (e.g. 10.0,3.0,1.0,0.0)
+    #[arg(long = "z-snap", value_delimiter = ',', value_name = "Z1,Z2,...")]
+    z_snap: Vec<f64>,
+
+    /// Step interval for full HDF5 snapshots (default: 20, or 0 when --z-snap is used without this flag)
+    #[arg(long = "z-snap-interval", alias = "snap-every", value_name = "N")]
+    z_snap_interval: Option<usize>,
+
+    /// Resume simulation from an existing HDF5 checkpoint or snapshot file
+    #[arg(long = "restart", value_name = "FILE.h5")]
+    restart: Option<PathBuf>,
+
+    /// Physical comoving minimum basin scale L_min [Mpc] for Topological Watershed Domains (TWD)
+    #[arg(
+        long = "twd-min-scale-mpc",
+        default_value_t = DEFAULT_TWD_MIN_SCALE_MPC,
+        value_name = "MPC"
+    )]
+    twd_min_scale_mpc: f64,
+
+    /// Optional explicit TWD cell-count threshold override (overrides --twd-min-scale-mpc)
+    #[arg(long = "twd-min-cells", value_name = "CELLS")]
+    twd_min_cells: Option<usize>,
+
+    /// Background cosmology mode during Phase 2 TetPM evolution
+    #[arg(long = "cosmology", value_enum, default_value_t = CliCosmologyMode::Eds)]
+    cosmology: CliCosmologyMode,
+
+    /// Phase-2 subdomain evolution backend ('direct' = Gauss-Stokes boundary integrals, 'rza2' = analytic RZA2 ODE)
+    #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
+    evolution: CliEvolutionMode,
+}
+
+impl SnapCliArgs {
+    fn to_config(&self) -> HybridSnapConfig {
+        const DEFAULT_INTERVAL: usize = 20;
+        let z_snap_interval = match self.z_snap_interval {
+            Some(n) => n,
+            None => {
+                if !self.z_snap.is_empty() {
+                    0
+                } else {
+                    DEFAULT_INTERVAL
                 }
             }
+        };
+        HybridSnapConfig {
+            save_interval: self.save_interval,
+            z_snap_targets: self.z_snap.clone(),
+            z_snap_interval,
+            restart_from: self.restart.clone(),
+            twd_min_scale_mpc: self.twd_min_scale_mpc,
+            twd_min_cells_override: self.twd_min_cells,
+            cosmology_mode: self.cosmology.into(),
+            evolution_mode: self.evolution.into(),
         }
     }
-    None
 }
 
-/// Robust parser for APSD CLI arguments:
-/// Handles `--enable-apsd [thresh] [depth]`, `--enable_apsd`, `--apsd`,
-/// formats like `--enable-apsd=1.8,3`, trailing dots like `1.8.`,
-/// and single-string shell arguments with embedded whitespace.
-fn parse_apsd_config(args: &[String]) -> phase_scalav::apsd::ApsdConfig {
-    if args.iter().any(|a| a == "--no-apsd") {
-        return phase_scalav::apsd::ApsdConfig::disabled();
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run exact Stokes theorem machine-precision verification
+    #[command(name = "test-stokes")]
+    TestStokes,
+
+    /// Run Stokes benchmark for N=32,64,128,256 and write CSV
+    #[command(name = "stokes-csv")]
+    StokesCsv {
+        /// Output CSV path
+        #[arg(default_value = "stokes_benchmark.csv")]
+        out_csv: PathBuf,
+    },
+
+    /// Load flat 128^3 binary velocity file and compute invariants
+    #[command(name = "test-vir128")]
+    TestVir128 {
+        /// Path to binary .a_vel file
+        #[arg(default_value = "/home/tomasz/Dokumenty/doktorat/test_vir_reg_0.4-0.8_res128.a_vel")]
+        path: PathBuf,
+    },
+
+    /// Run mock VQZA test via libinhomog FFI and cross-check native RKF45
+    #[command(name = "test-vqza-mock")]
+    TestVqzaMock,
+
+    /// Run Kuhn simplicial averaging on 8^3 cubic domains and solve VQZA
+    #[command(name = "grafic")]
+    Grafic {
+        /// GRAFIC initial conditions directory
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
+        dir: PathBuf,
+    },
+
+    /// Direct scatter and Stokes comparison between Kuhn and RAMSES DTFE
+    #[command(name = "compare-dtfe-kuhn")]
+    CompareDtfeKuhn {
+        /// GRAFIC initial conditions directory
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
+        dir: PathBuf,
+        /// Path to RAMSES-SCALAV log file
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")]
+        log: PathBuf,
+    },
+
+    /// Morphological bi-scale partition (expanding voids vs collapsing halos)
+    #[command(name = "watershed-biscale")]
+    WatershedBiscale {
+        /// GRAFIC initial conditions directory
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
+        dir: PathBuf,
+    },
+
+    /// 3D gradient flow Topological Watershed Domain (TWD) segmentation into physical basins
+    #[command(name = "watershed", alias = "twd")]
+    Watershed {
+        /// GRAFIC initial conditions directory
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
+        dir: PathBuf,
+        /// Optional legacy positional minimum cell threshold override
+        min_cells: Option<usize>,
+        /// Physical comoving minimum basin scale L_min [Mpc]
+        #[arg(long = "twd-min-scale-mpc", default_value_t = DEFAULT_TWD_MIN_SCALE_MPC)]
+        twd_min_scale_mpc: f64,
+    },
+
+    /// Replay RAMSES invariants through libinhomog
+    #[command(name = "compare-log")]
+    CompareLog {
+        /// Path to RAMSES-SCALAV log file
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/logs_256/ramses_256_2p0.log")]
+        path: PathBuf,
+    },
+
+    /// Full publication pipeline: Kuhn, DTFE check, TWD, VQZA & light-cone
+    #[command(name = "paper-suite")]
+    PaperSuite {
+        /// GRAFIC initial conditions directory
+        ic_dir: PathBuf,
+        /// Output directory
+        out_dir: PathBuf,
+        /// Simulation run tag
+        tag: String,
+        /// Optional RAMSES log path (or "none")
+        ramses_log: Option<PathBuf>,
+        /// Optional legacy positional minimum TWD cell count override
+        min_cells: Option<usize>,
+        /// Physical comoving minimum basin scale L_min [Mpc] for TWD
+        #[arg(long = "twd-min-scale-mpc", default_value_t = DEFAULT_TWD_MIN_SCALE_MPC)]
+        twd_min_scale_mpc: f64,
+    },
+
+    /// Run dynamic phase-space sheet TetPM N-body simulation
+    #[command(name = "tetpm")]
+    Tetpm {
+        /// GRAFIC initial conditions directory
+        ic_dir: PathBuf,
+        /// Output directory
+        out_dir: PathBuf,
+        /// Simulation run tag
+        tag: String,
+        /// Positional N-body steps (legacy compatible)
+        steps_pos: Option<usize>,
+        /// Positional custom box size [Mpc] (legacy compatible)
+        box_size_pos: Option<f64>,
+        /// Maximum N-body steps
+        #[arg(long = "steps", alias = "n-steps")]
+        steps_opt: Option<usize>,
+        /// Override simulation box size [Mpc]
+        #[arg(long = "box-size")]
+        box_size_opt: Option<f64>,
+        #[command(flatten)]
+        apsd: ApsdCliArgs,
+        #[command(flatten)]
+        snap: SnapCliArgs,
+    },
+
+    /// Run Hybrid pipeline: Phase 1 (analytic RZA -> z_switch) + Phase 2 (TetPM) comparing TWD vs CLD simultaneously
+    #[command(name = "hybrid")]
+    Hybrid {
+        /// GRAFIC initial conditions directory
+        ic_dir: PathBuf,
+        /// Output directory
+        out_dir: PathBuf,
+        /// Simulation run tag
+        tag: String,
+        /// Positional transition redshift (legacy compatible)
+        z_switch_pos: Option<f64>,
+        /// Positional maximum N-body steps (0 = auto to z=0, legacy compatible)
+        steps_pos: Option<usize>,
+        /// Positional custom box size [Mpc] (legacy compatible)
+        box_size_pos: Option<f64>,
+        /// Transition redshift from Phase 1 RZA to Phase 2 TetPM (default: 10.0)
+        #[arg(long = "z-switch")]
+        z_switch_opt: Option<f64>,
+        /// Maximum N-body steps (0 = auto advance to z=0)
+        #[arg(long = "steps", alias = "n-steps")]
+        steps_opt: Option<usize>,
+        /// Override simulation box size [Mpc]
+        #[arg(long = "box-size")]
+        box_size_opt: Option<f64>,
+        /// Cubic Lagrangian Domain (CLD) 1D grid divisions N_D (comma-separated, e.g. 4,8,16,32)
+        #[arg(long = "domains", alias = "cld-domains", value_delimiter = ',')]
+        domains: Option<Vec<usize>>,
+        #[command(flatten)]
+        apsd: ApsdCliArgs,
+        #[command(flatten)]
+        snap: SnapCliArgs,
+    },
+
+    /// Run full 4-benchmark suite and export publication CSVs
+    #[command(name = "bench-all")]
+    BenchAll {
+        /// Benchmark output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// GRAFIC initial conditions directory
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
+        ic_dir: PathBuf,
+        /// RAMSES log path for benchmark 4
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")]
+        log_path: PathBuf,
+    },
+
+    /// Run Benchmark 1 (1D Zel'dovich Pancake collapse)
+    #[command(name = "bench-zeldovich")]
+    BenchZeldovich {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// Grid resolution
+        #[arg(default_value_t = 64)]
+        n_grid: usize,
+        /// Number of N-body steps
+        #[arg(default_value_t = 30)]
+        n_steps: usize,
+    },
+
+    /// Run Benchmark 2 (3D Top-Hat spherical collapse)
+    #[command(name = "bench-tophat")]
+    BenchTophat {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// Grid resolution
+        #[arg(default_value_t = 32)]
+        n_grid: usize,
+        /// Number of N-body steps
+        #[arg(default_value_t = 50)]
+        n_steps: usize,
+    },
+
+    /// Run Benchmark 3 (Stokes zero-leakage & Hamiltonian constraint)
+    #[command(name = "bench-stokes")]
+    BenchStokes {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// Grid resolution
+        #[arg(default_value_t = 32)]
+        n_grid: usize,
+        /// Number of N-body steps
+        #[arg(default_value_t = 40)]
+        n_steps: usize,
+    },
+
+    /// Run Benchmark 4 (Confrontation with RAMSES-SCALAV)
+    #[command(name = "bench-ramses")]
+    BenchRamses {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// GRAFIC initial conditions directory
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
+        ic_dir: PathBuf,
+        /// RAMSES log path
+        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")]
+        log_path: PathBuf,
+        /// Number of N-body steps
+        #[arg(default_value_t = 60)]
+        n_steps: usize,
+    },
+}
+
+/// Normalizes legacy CLI flags (`--hybrid` subcommand style and multi-value `--enable-apsd T D` /
+/// `--enable-apsd=T,D` / single-quoted `"--enable-apsd T D"`) into clean `clap` arguments while
+/// preserving `--help`/`--version` and typed validation.
+fn normalize_legacy_args<I>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let raw: Vec<String> = args.into_iter().collect();
+    if raw.is_empty() {
+        return raw;
     }
-    // 1. Check for single-string arguments with embedded spaces (e.g. bash quoting errors: "--enable-apsd 1.8 3")
-    for arg in args {
+
+    let mut out = Vec::with_capacity(raw.len() + 4);
+    out.push(raw[0].clone());
+
+    let mut i = 1;
+    if i < raw.len() {
+        let mapped = match raw[i].as_str() {
+            "--test-stokes" => Some("test-stokes"),
+            "--stokes-csv" => Some("stokes-csv"),
+            "--test-vir128" => Some("test-vir128"),
+            "--test-vqza-mock" => Some("test-vqza-mock"),
+            "--grafic" => Some("grafic"),
+            "--compare-dtfe-kuhn" => Some("compare-dtfe-kuhn"),
+            "--watershed-biscale" => Some("watershed-biscale"),
+            "--watershed" => Some("watershed"),
+            "--compare-log" => Some("compare-log"),
+            "--paper-suite" => Some("paper-suite"),
+            "--tetpm" => Some("tetpm"),
+            "--hybrid" => Some("hybrid"),
+            "--bench-all" => Some("bench-all"),
+            "--bench-zeldovich" => Some("bench-zeldovich"),
+            "--bench-tophat" => Some("bench-tophat"),
+            "--bench-stokes" => Some("bench-stokes"),
+            "--bench-ramses" => Some("bench-ramses"),
+            _ => None,
+        };
+        if let Some(sub) = mapped {
+            out.push(sub.to_string());
+            i += 1;
+        }
+    }
+
+    while i < raw.len() {
+        let arg = &raw[i];
         let trimmed = arg.trim();
-        if trimmed.starts_with("--enable-apsd ") || trimmed.starts_with("--enable_apsd ") || trimmed.starts_with("--apsd ") {
+
+        if trimmed.starts_with("--enable-apsd ")
+            || trimmed.starts_with("--enable_apsd ")
+            || trimmed.starts_with("--apsd ")
+        {
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-            if tokens.len() >= 2 {
-                let thresh = tokens.get(1).and_then(|s| s.trim_end_matches('.').parse::<f64>().ok()).unwrap_or(1.8);
-                let depth = tokens.get(2).and_then(|s| s.parse::<usize>().ok()).unwrap_or(3);
-                return phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
+            out.push("--enable-apsd".to_string());
+            if let Some(t) = tokens.get(1) {
+                let cleaned = t.trim_end_matches('.');
+                if cleaned.parse::<f64>().is_ok() {
+                    out.push("--apsd-thresh".to_string());
+                    out.push(cleaned.to_string());
+                }
+            }
+            if let Some(d) = tokens.get(2) {
+                if d.parse::<usize>().is_ok() {
+                    out.push("--apsd-depth".to_string());
+                    out.push((*d).to_string());
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if let Some((flag, val)) = arg.split_once('=') {
+            if matches!(flag, "--enable-apsd" | "--enable_apsd" | "--apsd") {
+                let parts: Vec<&str> = val.split(',').collect();
+                out.push("--enable-apsd".to_string());
+                if let Some(t) = parts.first().map(|s| s.trim_end_matches('.')) {
+                    if !t.is_empty() {
+                        out.push("--apsd-thresh".to_string());
+                        out.push(t.to_string());
+                    }
+                }
+                if let Some(d) = parts.get(1) {
+                    if !d.is_empty() {
+                        out.push("--apsd-depth".to_string());
+                        out.push((*d).to_string());
+                    }
+                }
+                i += 1;
+                continue;
             }
         }
-    }
-    // 2. Check for standard flags: --enable-apsd, --enable_apsd, --apsd
-    let flags = ["--enable-apsd", "--enable_apsd", "--apsd"];
-    for flag in &flags {
-        if let Some(pos) = args.iter().position(|a| a == flag || a.starts_with(&format!("{}=", flag))) {
-            let arg_val = &args[pos];
-            if arg_val.contains('=') {
-                let parts: Vec<&str> = arg_val.split('=').nth(1).unwrap_or("").split(',').collect();
-                let thresh = parts.first().and_then(|s| s.trim_end_matches('.').parse::<f64>().ok()).unwrap_or(1.8);
-                let depth = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(3);
-                return phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
-            } else {
-                let thresh = args.get(pos + 1)
-                    .and_then(|s| s.trim_end_matches('.').parse::<f64>().ok())
-                    .unwrap_or(1.8);
-                let depth = args.get(pos + 2)
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(3);
-                return phase_scalav::apsd::ApsdConfig::enabled(thresh, depth);
+
+        if matches!(arg.as_str(), "--enable-apsd" | "--enable_apsd" | "--apsd") {
+            out.push("--enable-apsd".to_string());
+            i += 1;
+            if i < raw.len() && !raw[i].starts_with('-') {
+                let cleaned = raw[i].trim_end_matches('.');
+                if cleaned.parse::<f64>().is_ok() {
+                    out.push("--apsd-thresh".to_string());
+                    out.push(cleaned.to_string());
+                    i += 1;
+                    if i < raw.len()
+                        && !raw[i].starts_with('-')
+                        && raw[i].parse::<usize>().is_ok()
+                    {
+                        out.push("--apsd-depth".to_string());
+                        out.push(raw[i].clone());
+                        i += 1;
+                    }
+                }
             }
+            continue;
         }
+
+        out.push(arg.clone());
+        i += 1;
     }
-    phase_scalav::apsd::ApsdConfig::disabled()
-}
 
-/// Parses `--save-interval`, `--z-snap`, `--z-snap-interval`, and `--restart` with the exact
-/// complementary default logic:
-/// - Both `--save-interval` and `--z-snap-interval` default to `20` steps.
-/// - If `--z-snap <z1,z2,...>` is provided, the default for `--z-snap-interval` is turned off (`0`)
-///   unless `--z-snap-interval <N>` is ALSO explicitly passed on the CLI.
-/// - `--save-interval` always retains its default (`20`) unless explicitly overridden.
-fn parse_snap_config(args: &[String]) -> phase_scalav::hybrid::HybridSnapConfig {
-    const DEFAULT_INTERVAL: usize = 20;
-
-    let save_interval =
-        parse_flag_value::<usize>(args, &["--save-interval"]).unwrap_or(DEFAULT_INTERVAL);
-
-    let z_snap_targets: Vec<f64> = if let Some(s) = parse_flag_value::<String>(args, &["--z-snap"])
-    {
-        s.split(',')
-            .filter_map(|x| x.trim().parse::<f64>().ok())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let explicit_z_snap_interval =
-        parse_flag_value::<usize>(args, &["--z-snap-interval", "--snap-every"]);
-    let z_snap_interval = match explicit_z_snap_interval {
-        Some(n) => n,
-        None => {
-            if !z_snap_targets.is_empty() {
-                0
-            } else {
-                DEFAULT_INTERVAL
-            }
-        }
-    };
-
-    let restart_from =
-        parse_flag_value::<String>(args, &["--restart"]).map(std::path::PathBuf::from);
-
-    let hier_domains: Option<Vec<usize>> =
-        parse_flag_value::<String>(args, &["--hier-domains"]).map(|s| {
-            let trimmed = s.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
-                Vec::new()
-            } else {
-                trimmed
-                    .split(',')
-                    .filter_map(|x| x.trim().parse::<usize>().ok())
-                    .filter(|&d| d >= 1)
-                    .collect()
-            }
-        });
-
-    phase_scalav::hybrid::HybridSnapConfig {
-        save_interval,
-        z_snap_targets,
-        z_snap_interval,
-        restart_from,
-        hier_domains,
-    }
+    out
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        print_usage();
-        return;
-    }
+    let normalized = normalize_legacy_args(env::args());
+    let cli = Cli::parse_from(normalized);
 
-    match args[1].as_str() {
-        "--test-stokes" => test_stokes(),
-        "--stokes-csv" => {
-            let out_csv = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("stokes_benchmark.csv")
-            };
-            run_stokes_csv(out_csv);
+    match cli.command {
+        Commands::TestStokes => test_stokes(),
+        Commands::StokesCsv { out_csv } => run_stokes_csv(&out_csv),
+        Commands::TestVir128 { path } => test_vir128(&path),
+        Commands::TestVqzaMock => test_vqza_mock(),
+        Commands::Grafic { dir } => run_grafic(&dir),
+        Commands::CompareDtfeKuhn { dir, log } => compare_dtfe_kuhn(&dir, &log),
+        Commands::WatershedBiscale { dir } => run_watershed_biscale(&dir),
+        Commands::Watershed {
+            dir,
+            min_cells,
+            twd_min_scale_mpc,
+        } => run_watershed(&dir, min_cells, twd_min_scale_mpc),
+        Commands::CompareLog { path } => compare_log(&path),
+        Commands::PaperSuite {
+            ic_dir,
+            out_dir,
+            tag,
+            ramses_log,
+            min_cells,
+            twd_min_scale_mpc,
+        } => {
+            let log_opt = ramses_log.as_deref().filter(|p| p.as_os_str() != "none");
+            run_paper_suite(&ic_dir, &out_dir, &tag, log_opt, min_cells, twd_min_scale_mpc);
         }
-        "--test-vir128" => {
-            let path = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("/home/tomasz/Dokumenty/doktorat/test_vir_reg_0.4-0.8_res128.a_vel")
-            };
-            test_vir128(path);
+        Commands::Tetpm {
+            ic_dir,
+            out_dir,
+            tag,
+            steps_pos,
+            box_size_pos,
+            steps_opt,
+            box_size_opt,
+            apsd,
+            snap,
+        } => {
+            let n_steps = steps_opt.or(steps_pos).unwrap_or(20);
+            let custom_box_size = box_size_opt.or(box_size_pos);
+            run_tetpm_simulation(
+                &ic_dir,
+                &out_dir,
+                &tag,
+                n_steps,
+                custom_box_size,
+                apsd.to_config(),
+                snap.to_config(),
+            );
         }
-        "--test-vqza-mock" => test_vqza_mock(),
-        "--grafic" => {
-            let path = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
-            };
-            run_grafic(path);
-        }
-        "--compare-dtfe-kuhn" => {
-            let dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
-            };
-            let log = if args.len() >= 4 {
-                Path::new(&args[3])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")
-            };
-            compare_dtfe_kuhn(dir, log);
-        }
-        "--watershed-biscale" => {
-            let dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
-            };
-            run_watershed_biscale(dir);
-        }
-        "--watershed" => {
-            let dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
-            };
-            let min_cells = if args.len() >= 4 {
-                args[3].parse::<usize>().unwrap_or(20)
-            } else {
-                20
-            };
-            run_watershed(dir, min_cells);
-        }
-        "--compare-log" => {
-            let path = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/logs_256/ramses_256_2p0.log")
-            };
-            compare_log(path);
-        }
-        "--paper-suite" => {
-            if args.len() < 5 {
-                eprintln!("Usage: phase-scalav --paper-suite <ic_dir> <out_dir> <tag> [ramses_log] [min_cells]");
-                return;
-            }
-            let ic_dir = Path::new(&args[2]);
-            let out_dir = Path::new(&args[3]);
-            let tag = &args[4];
-            let ramses_log = if args.len() >= 6 && args[5] != "none" {
-                Some(Path::new(&args[5]))
-            } else {
-                None
-            };
-            let min_cells = if args.len() >= 7 {
-                args[6].parse::<usize>().ok()
-            } else {
-                None
-            };
-            run_paper_suite(ic_dir, out_dir, tag, ramses_log, min_cells);
-        }
-        "--tetpm" => {
-            if args.len() < 5 {
-                eprintln!(
-                    "Usage: phase-scalav --tetpm <ic_dir> <out_dir> <tag> [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]"
-                );
-                return;
-            }
-            let ic_dir = Path::new(&args[2]);
-            let out_dir = Path::new(&args[3]);
-            let tag = &args[4];
-            let n_steps = parse_flag_value::<usize>(&args, &["--steps", "--n-steps"]).unwrap_or_else(|| {
-                if args.len() >= 6 && !args[5].starts_with("--") {
-                    args[5].parse::<usize>().unwrap_or(20)
-                } else {
-                    20
-                }
-            });
-            let custom_box_size = parse_flag_value::<f64>(&args, &["--box-size"]).or_else(|| {
-                if args.len() >= 7 && !args[6].starts_with("--") {
-                    args[6].parse::<f64>().ok()
-                } else {
-                    None
-                }
-            });
-
-            let apsd = parse_apsd_config(&args);
-
-            let snap_cfg = parse_snap_config(&args);
-            run_tetpm_simulation(ic_dir, out_dir, tag, n_steps, custom_box_size, apsd, snap_cfg);
-        }
-        "--hybrid" => {
-            if args.len() < 5 {
-                eprintln!(
-                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--hier-domains N1,N2|none] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]"
-                );
-                return;
-            }
-            let ic_dir = Path::new(&args[2]);
-            let out_dir = Path::new(&args[3]);
-            let tag = &args[4];
-
-            let z_switch = parse_flag_value::<f64>(&args, &["--z-switch"]).unwrap_or_else(|| {
-                if args.len() >= 6 && !args[5].starts_with("--") {
-                    args[5].parse::<f64>().unwrap_or(10.0)
-                } else {
-                    10.0
-                }
-            });
-            let n_steps = parse_flag_value::<usize>(&args, &["--steps", "--n-steps"]).unwrap_or_else(|| {
-                if args.len() >= 7 && !args[6].starts_with("--") {
-                    args[6].parse::<usize>().unwrap_or(0)
-                } else {
-                    0
-                }
-            });
-            let custom_box_size = parse_flag_value::<f64>(&args, &["--box-size"]).or_else(|| {
-                if args.len() >= 8 && !args[7].starts_with("--") {
-                    args[7].parse::<f64>().ok()
-                } else {
-                    None
-                }
-            });
-
-            let apsd = parse_apsd_config(&args);
-
-            let domain_partitions: Vec<usize> = if let Some(pos) = args.iter().position(|a| a == "--domains") {
-                if let Some(s) = args.get(pos + 1) {
-                    let parsed: Vec<usize> = s
-                        .split(',')
-                        .filter_map(|x| x.trim().parse::<usize>().ok())
-                        .collect();
-                    if parsed.is_empty() { vec![8] } else { parsed }
-                } else {
-                    vec![8]
-                }
-            } else {
-                vec![8]
-            };
-
-            let snap_cfg = parse_snap_config(&args);
+        Commands::Hybrid {
+            ic_dir,
+            out_dir,
+            tag,
+            z_switch_pos,
+            steps_pos,
+            box_size_pos,
+            z_switch_opt,
+            steps_opt,
+            box_size_opt,
+            domains,
+            apsd,
+            snap,
+        } => {
+            let z_switch = z_switch_opt.or(z_switch_pos).unwrap_or(10.0);
+            let n_steps = steps_opt.or(steps_pos).unwrap_or(0);
+            let custom_box_size = box_size_opt.or(box_size_pos);
+            let domain_partitions = domains
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| vec![8]);
 
             if let Err(e) = phase_scalav::hybrid::run_hybrid_simulation_with_snapshots(
-                ic_dir,
-                out_dir,
-                tag,
+                &ic_dir,
+                &out_dir,
+                &tag,
                 z_switch,
                 n_steps,
                 custom_box_size,
-                apsd,
+                apsd.to_config(),
                 &domain_partitions,
-                snap_cfg,
+                snap.to_config(),
             ) {
                 eprintln!("[ERROR] Hybrid simulation failed: {}", e);
                 std::process::exit(1);
             }
         }
-        "--bench-zeldovich" => {
-            let out_dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("benchmarks")
-            };
-            let n_grid = if args.len() >= 4 {
-                args[3].parse::<usize>().unwrap_or(64)
-            } else {
-                64
-            };
-            let n_steps = if args.len() >= 5 {
-                args[4].parse::<usize>().unwrap_or(30)
-            } else {
-                30
-            };
-            run_benchmark_zeldovich(out_dir, n_grid, n_steps);
+        Commands::BenchZeldovich {
+            out_dir,
+            n_grid,
+            n_steps,
+        } => {
+            run_benchmark_zeldovich(&out_dir, n_grid, n_steps);
         }
-        "--bench-tophat" => {
-            let out_dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("benchmarks")
-            };
-            let n_grid = if args.len() >= 4 {
-                args[3].parse::<usize>().unwrap_or(32)
-            } else {
-                32
-            };
-            let n_steps = if args.len() >= 5 {
-                args[4].parse::<usize>().unwrap_or(50)
-            } else {
-                50
-            };
-            run_benchmark_tophat(out_dir, n_grid, n_steps);
+        Commands::BenchTophat {
+            out_dir,
+            n_grid,
+            n_steps,
+        } => {
+            run_benchmark_tophat(&out_dir, n_grid, n_steps);
         }
-        "--bench-stokes" => {
-            let out_dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("benchmarks")
-            };
-            let n_grid = if args.len() >= 4 {
-                args[3].parse::<usize>().unwrap_or(32)
-            } else {
-                32
-            };
-            let n_steps = if args.len() >= 5 {
-                args[4].parse::<usize>().unwrap_or(40)
-            } else {
-                40
-            };
-            run_benchmark_stokes_hamilton(out_dir, n_grid, n_steps);
+        Commands::BenchStokes {
+            out_dir,
+            n_grid,
+            n_steps,
+        } => {
+            run_benchmark_stokes_hamilton(&out_dir, n_grid, n_steps);
         }
-        "--bench-ramses" => {
-            let out_dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("benchmarks")
-            };
-            let ic_dir = if args.len() >= 4 {
-                Path::new(&args[3])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
-            };
-            let log_path = if args.len() >= 5 {
-                Path::new(&args[4])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")
-            };
-            let n_steps = if args.len() >= 6 {
-                args[5].parse::<usize>().unwrap_or(60)
-            } else {
-                60
-            };
-            run_benchmark_ramses_compare(ic_dir, log_path, out_dir, n_steps);
+        Commands::BenchRamses {
+            out_dir,
+            ic_dir,
+            log_path,
+            n_steps,
+        } => {
+            run_benchmark_ramses_compare(&ic_dir, &log_path, &out_dir, n_steps);
         }
-        "--bench-all" => {
-            let out_dir = if args.len() >= 3 {
-                Path::new(&args[2])
-            } else {
-                Path::new("benchmarks")
-            };
-            let ic_dir = if args.len() >= 4 {
-                Path::new(&args[3])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")
-            };
-            let log_path = if args.len() >= 5 {
-                Path::new(&args[4])
-            } else {
-                Path::new("/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")
-            };
+        Commands::BenchAll {
+            out_dir,
+            ic_dir,
+            log_path,
+        } => {
             println!("============================================================");
             println!(" Running Complete phase-scalav TetPM Verification Suite     ");
             println!(" Target Directory: {:?}", out_dir);
             println!("============================================================");
             let t0 = Instant::now();
-            run_benchmark_zeldovich(out_dir, 64, 30);
-            run_benchmark_tophat(out_dir, 32, 50);
-            run_benchmark_stokes_hamilton(out_dir, 32, 40);
-            run_benchmark_ramses_compare(ic_dir, log_path, out_dir, 60);
+            run_benchmark_zeldovich(&out_dir, 64, 30);
+            run_benchmark_tophat(&out_dir, 32, 50);
+            run_benchmark_stokes_hamilton(&out_dir, 32, 40);
+            run_benchmark_ramses_compare(&ic_dir, &log_path, &out_dir, 60);
             println!("============================================================");
-            println!(" All 4 Benchmarks completed in {:.2} s!", t0.elapsed().as_secs_f64());
+            println!(
+                " All 4 Benchmarks completed in {:.2} s!",
+                t0.elapsed().as_secs_f64()
+            );
             println!("============================================================");
         }
-        _ => {
-            eprintln!("Unknown mode: {}", args[1]);
-            print_usage();
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        let norm = normalize_legacy_args(args.iter().map(|s| (*s).to_string()));
+        Cli::try_parse_from(norm)
+    }
+
+    #[test]
+    fn test_legacy_hybrid_command_with_apsd_and_cld_domains() {
+        let cli = parse(&[
+            "phase-scalav",
+            "--hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "box128",
+            "10.0",
+            "0",
+            "--enable-apsd",
+            "1.5",
+            "2",
+            "--domains",
+            "4,8,16,32",
+            "--z-snap",
+            "10.0,1.0,0.0",
+            "--twd-min-scale-mpc",
+            "6.5",
+        ])
+        .expect("Failed to parse legacy hybrid args");
+
+        match cli.command {
+            Commands::Hybrid {
+                ic_dir,
+                out_dir,
+                tag,
+                z_switch_pos,
+                steps_pos,
+                domains,
+                apsd,
+                snap,
+                ..
+            } => {
+                assert_eq!(ic_dir, PathBuf::from("/tmp/ic"));
+                assert_eq!(out_dir, PathBuf::from("/tmp/out"));
+                assert_eq!(tag, "box128");
+                assert_eq!(z_switch_pos, Some(10.0));
+                assert_eq!(steps_pos, Some(0));
+                assert_eq!(domains, Some(vec![4, 8, 16, 32]));
+                let apsd_cfg = apsd.to_config();
+                assert!(apsd_cfg.enabled);
+                assert!((apsd_cfg.edge_threshold - 1.5).abs() < 1e-12);
+                assert_eq!(apsd_cfg.max_depth, 2);
+                let snap_cfg = snap.to_config();
+                assert_eq!(snap_cfg.z_snap_targets, vec![10.0, 1.0, 0.0]);
+                assert_eq!(snap_cfg.z_snap_interval, 0);
+                assert!((snap_cfg.twd_min_scale_mpc - 6.5).abs() < 1e-12);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_modern_hybrid_cld_alias_and_apsd_equals_form() {
+        let cli = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--z-switch",
+            "12.0",
+            "--steps",
+            "200",
+            "--box-size",
+            "256.0",
+            "--cld-domains",
+            "8,16",
+            "--enable-apsd=1.8.,4",
+        ])
+        .expect("Failed to parse modern hybrid args");
+
+        match cli.command {
+            Commands::Hybrid {
+                z_switch_opt,
+                steps_opt,
+                box_size_opt,
+                domains,
+                apsd,
+                ..
+            } => {
+                assert_eq!(z_switch_opt, Some(12.0));
+                assert_eq!(steps_opt, Some(200));
+                assert_eq!(box_size_opt, Some(256.0));
+                assert_eq!(domains, Some(vec![8, 16]));
+                let apsd_cfg = apsd.to_config();
+                assert!(apsd_cfg.enabled);
+                assert!((apsd_cfg.edge_threshold - 1.8).abs() < 1e-12);
+                assert_eq!(apsd_cfg.max_depth, 4);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_removed_hier_domains_flag_is_rejected() {
+        let res = parse(&[
+            "phase-scalav",
+            "--hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--hier-domains",
+            "4,8",
+        ]);
+        assert!(res.is_err(), "--hier-domains should be rejected cleanly by clap");
+    }
+
+    #[test]
+    fn test_twd_subcommand_alias() {
+        let cli = parse(&["phase-scalav", "twd", "/tmp/ic", "--twd-min-scale-mpc", "7.5"])
+            .expect("Expected twd subcommand alias to parse");
+        match cli.command {
+            Commands::Watershed {
+                dir,
+                twd_min_scale_mpc,
+                ..
+            } => {
+                assert_eq!(dir, PathBuf::from("/tmp/ic"));
+                assert!((twd_min_scale_mpc - 7.5).abs() < 1e-12);
+            }
+            other => panic!("Expected Watershed command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_hybrid_cosmology_and_evolution_flags_and_defaults() {
+        let defaults = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
+            .expect("Expected default hybrid invocation to parse");
+        match defaults.command {
+            Commands::Hybrid { snap, .. } => {
+                let cfg = snap.to_config();
+                assert_eq!(cfg.cosmology_mode, CosmologyMode::EdS);
+                assert_eq!(cfg.evolution_mode, DomainEvolutionMode::TetpmDirect);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+
+        let overrides = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--cosmology",
+            "closed-loop-buchert",
+            "--evolution",
+            "rza2",
+        ])
+        .expect("Expected explicit cosmology and evolution flags to parse");
+        match overrides.command {
+            Commands::Hybrid { snap, .. } => {
+                let cfg = snap.to_config();
+                assert_eq!(cfg.cosmology_mode, CosmologyMode::ClosedLoopBuchert);
+                assert_eq!(cfg.evolution_mode, DomainEvolutionMode::Rza2);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_invalid_cosmology_and_evolution_values_rejected() {
+        let bad_cosmo = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--cosmology",
+            "lambda-cdm",
+        ]);
+        assert!(bad_cosmo.is_err());
+
+        let bad_evol = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--evolution",
+            "foo",
+        ]);
+        assert!(bad_evol.is_err());
     }
 }

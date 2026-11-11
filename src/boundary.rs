@@ -40,7 +40,11 @@ pub struct LagrangianBoundaryMesh {
 /// Evaluated kinematic and volumetric state of a single Lagrangian domain at time t.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BasinBoundaryState {
+    /// Positive-clamped Eulerian comoving volume `V_D = max(v_raw_signed, 1e-6 * v_lag)`.
     pub volume: f64,
+    /// Unclamped signed Eulerian volume `V_lag + dV_flux` from the boundary 2-form integral
+    /// (can become `<= 0` when a domain collapses and turns inside out across a caustic).
+    pub v_raw_signed: f64,
     pub i_av: f64,
     pub ii_av: f64,
     pub iii_av: f64,
@@ -48,6 +52,13 @@ pub struct BasinBoundaryState {
     pub q_kin: f64,
     /// Internal velocity dispersion scalar Pi_D = (1/3) (<v^2>_D - |<v>_D|^2).
     pub pi_disp: f64,
+    /// Fraction of the domain's Lagrangian boundary area whose triangles have flipped outward
+    /// orientation (`(dx_ab x dx_ac) . (dq_ab x dq_ac) < 0`).
+    pub folded_area_frac: f64,
+    /// True when the signed Eulerian volume dropped below `1e-6 * v_lag` (multi-stream fold);
+    /// singular boundary-averaged invariants (`i_av`, `ii_av`, `iii_av`, `q_kin`) are zeroed
+    /// while `pi_disp` remains live for virial relaxation.
+    pub caustic_folded: bool,
 }
 
 #[inline(always)]
@@ -263,12 +274,13 @@ impl LagrangianBoundaryMesh {
 
         // Parallel reduction over boundary triangles:
         // Each face updates `basin_out` (+flux) and `basin_in` (-flux), guaranteeing Stokes cancellation!
-        // Accumulator per basin: [delta_vol_flux, i_flux, ii_flux, iii_flux]
-        let flux_totals: Vec<[f64; 4]> = self
+        // Accumulator per basin:
+        // [delta_vol_flux, i_flux, ii_flux, iii_flux, lag_area, folded_lag_area]
+        let flux_totals: Vec<[f64; 6]> = self
             .faces
             .par_chunks(4096)
             .fold(
-                || vec![[0.0_f64; 4]; nb],
+                || vec![[0.0_f64; 6]; nb],
                 |mut acc, chunk| {
                     for f in chunk {
                         let ia = f.v[0];
@@ -327,10 +339,13 @@ impl LagrangianBoundaryMesh {
                         let du_ac = [uc[0] - ua[0], uc[1] - ua[1], uc[2] - ua[2]];
 
                         let mut two_da = cross(dx_ab, dx_ac);
+                        let lag_area = dot(two_daq, two_daq).sqrt();
+                        let tri_folded = dot(two_da, two_daq) < 0.0;
                         // Preserve outward normal orientation if boundary triangle folded across a caustic
-                        if dot(two_da, two_daq) < 0.0 {
+                        if tri_folded {
                             two_da = [-two_da[0], -two_da[1], -two_da[2]];
                         }
+                        let folded_lag_area = if tri_folded { lag_area } else { 0.0 };
                         let u_sum = [ua[0] + ub[0] + uc[0], ua[1] + ub[1] + uc[1], ua[2] + ub[2] + uc[2]];
 
                         // 1. First invariant flux: (1/6) u_sum . (dx_ab x dx_ac)
@@ -350,23 +365,26 @@ impl LagrangianBoundaryMesh {
                         acc[f.basin_out][1] += di_flux;
                         acc[f.basin_out][2] += dii_flux;
                         acc[f.basin_out][3] += diii_flux;
+                        acc[f.basin_out][4] += lag_area;
+                        acc[f.basin_out][5] += folded_lag_area;
 
                         acc[f.basin_in][0] -= dvol_flux;
                         acc[f.basin_in][1] -= di_flux;
                         acc[f.basin_in][2] -= dii_flux;
                         acc[f.basin_in][3] -= diii_flux;
+                        acc[f.basin_in][4] += lag_area;
+                        acc[f.basin_in][5] += folded_lag_area;
                     }
                     acc
                 },
             )
             .reduce(
-                || vec![[0.0_f64; 4]; nb],
+                || vec![[0.0_f64; 6]; nb],
                 |mut a, b| {
                     for k in 0..nb {
-                        a[k][0] += b[k][0];
-                        a[k][1] += b[k][1];
-                        a[k][2] += b[k][2];
-                        a[k][3] += b[k][3];
+                        for m in 0..6 {
+                            a[k][m] += b[k][m];
+                        }
                     }
                     a
                 },
@@ -392,13 +410,29 @@ impl LagrangianBoundaryMesh {
             .map(|k| {
                 let v_lag = self.w_lagrangian[k] * box_vol;
                 let v_raw = v_lag + flux_totals[k][0];
-                let vol = v_raw.max(1e-12 * v_lag);
+                let caustic_folded = v_raw <= 1e-6 * v_lag;
+                let vol = v_raw.max(1e-6 * v_lag);
 
-                let inv_vol = 1.0 / vol.max(1e-30);
-                let i_av = (flux_totals[k][1] * inv_vol) * s1;
-                let ii_av = (flux_totals[k][2] * inv_vol) * s2;
-                let iii_av = (flux_totals[k][3] * inv_vol) * s3;
-                let q_kin = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
+                let lag_area = flux_totals[k][4];
+                let folded_area_frac = if lag_area > 0.0 {
+                    (flux_totals[k][5] / lag_area).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+
+                // Zero singular boundary flux derivatives once the domain volume collapses across
+                // a multi-stream caustic (preventing 1 / 1e-12 numerical spikes), while preserving
+                // live particle velocity dispersion Pi_k for smooth virial relaxation.
+                let (i_av, ii_av, iii_av, q_kin) = if caustic_folded {
+                    (0.0, 0.0, 0.0, 0.0)
+                } else {
+                    let inv_vol = 1.0 / vol.max(1e-30);
+                    let i_av = (flux_totals[k][1] * inv_vol) * s1;
+                    let ii_av = (flux_totals[k][2] * inv_vol) * s2;
+                    let iii_av = (flux_totals[k][3] * inv_vol) * s3;
+                    let q_kin = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
+                    (i_av, ii_av, iii_av, q_kin)
+                };
 
                 let cnt = v_stats[k][0].max(1.0);
                 let vx_m = v_stats[k][1] / cnt;
@@ -409,14 +443,34 @@ impl LagrangianBoundaryMesh {
 
                 BasinBoundaryState {
                     volume: vol,
+                    v_raw_signed: v_raw,
                     i_av,
                     ii_av,
                     iii_av,
                     q_kin,
                     pi_disp,
+                    folded_area_frac,
+                    caustic_folded,
                 }
             })
             .collect()
+    }
+
+    /// Evaluates exact domain boundary kinematics directly from `TetPM` comoving positions `x`
+    /// and canonical supercomoving peculiar velocities `u = a_box^2 * dx/dt`.
+    ///
+    /// Converts `u` derivatives into cosmic-time peculiar gradients `d(dx_i/dt)/dx_j` via
+    /// `unit_scale = 1.0 / a_box^2`, returning peculiar `<I>`, `<II>`, `<III>`, and the
+    /// Hubble-invariant kinematical backreaction `Q_k = 2*<II> - (2/3)*<I>^2`.
+    /// Raw particle dispersion `pi_disp` remains in squared `vel` units (`u^2`).
+    pub fn evaluate_basins_tetpm(
+        &self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        a_box: f64,
+    ) -> Vec<BasinBoundaryState> {
+        let a_safe = a_box.abs().max(1e-8);
+        self.evaluate_basins(pos, vel, 1.0 / (a_safe * a_safe))
     }
 }
 
@@ -481,5 +535,123 @@ mod tests {
             assert!(abs_ii_err < 1e-12, "Basin {} <II> err: {:e}", b.id, abs_ii_err);
             assert!(abs_iii_err < 1e-12, "Basin {} <III> err: {:e}", b.id, abs_iii_err);
         }
+    }
+
+    #[test]
+    fn test_evaluate_basins_tetpm_supercomoving_scaling() {
+        let n_grid = 16usize;
+        let box_size = 10.0_f64;
+        let two_pi = 2.0 * PI / box_size;
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let n_tot = n_grid * n_grid * n_grid;
+        for idx in 0..n_tot {
+            let x = sheet.x[idx];
+            let y = sheet.y[idx];
+            let z = sheet.z[idx];
+            sheet.x[idx] = (x + 0.04 * (two_pi * x).sin()).rem_euclid(box_size);
+            sheet.y[idx] = (y + 0.03 * (two_pi * y).cos()).rem_euclid(box_size);
+            sheet.z[idx] = (z + 0.04 * (two_pi * z).sin()).rem_euclid(box_size);
+
+            sheet.vx[idx] = 12.0 * (two_pi * x + two_pi * y).sin();
+            sheet.vy[idx] = -9.0 * (two_pi * y - two_pi * z).cos();
+            sheet.vz[idx] = 11.0 * (two_pi * z + two_pi * x).sin();
+        }
+
+        let cells = compute_cell_quantities(&sheet, 1.0);
+        let part = compute_watershed_partition_full(&sheet, &cells, 8);
+        let bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &part);
+
+        let a_box = 0.25_f64;
+        let a2 = a_box * a_box;
+        let pos: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel_phys: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.vx[i], sheet.vy[i], sheet.vz[i]]).collect();
+        let vel_supercomoving: Vec<[f64; 3]> = vel_phys
+            .iter()
+            .map(|v| [a2 * v[0], a2 * v[1], a2 * v[2]])
+            .collect();
+
+        let ref_states = bmesh.evaluate_basins(&pos, &vel_phys, 1.0);
+        let tetpm_states = bmesh.evaluate_basins_tetpm(&pos, &vel_supercomoving, a_box);
+
+        for (r, t) in ref_states.iter().zip(&tetpm_states) {
+            assert!(!t.caustic_folded);
+            assert!(t.folded_area_frac < 1e-15);
+            assert!((t.volume - r.volume).abs() / r.volume < 1e-13);
+            assert!((t.i_av - r.i_av).abs() < 1e-12);
+            assert!((t.ii_av - r.ii_av).abs() < 1e-12);
+            assert!((t.iii_av - r.iii_av).abs() < 1e-12);
+            assert!((t.q_kin - r.q_kin).abs() < 1e-12);
+            // pi_disp stays in squared `vel` units, scaling as a_box^4 between dx/dt and u = a^2 dx/dt.
+            assert!((t.pi_disp - a2 * a2 * r.pi_disp).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_boundary_caustic_fold_regularization() {
+        let n_grid = 8usize;
+        let box_size = 10.0_f64;
+        let n_tot = n_grid * n_grid * n_grid;
+
+        let mut cell_basin_id = vec![1usize; n_tot];
+        let mut inside_cells = 0usize;
+        for ci in 0..n_grid {
+            for cj in 0..n_grid {
+                for ck in 0..n_grid {
+                    if (2..6).contains(&ci) && (2..6).contains(&cj) && (2..6).contains(&ck) {
+                        cell_basin_id[idx3d(ci, cj, ck, n_grid)] = 0;
+                        inside_cells += 1;
+                    }
+                }
+            }
+        }
+        let w0 = (inside_cells as f64) / (n_tot as f64);
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            2,
+            cell_basin_id,
+            vec![w0, 1.0 - w0],
+            vec![false, true],
+        );
+
+        let dx = box_size / (n_grid as f64);
+        let mut pos = vec![[0.0; 3]; n_tot];
+        let mut vel = vec![[0.0; 3]; n_tot];
+        for ix in 0..n_grid {
+            for iy in 0..n_grid {
+                for iz in 0..n_grid {
+                    let id = idx3d(ix, iy, iz, n_grid);
+                    let q = [(ix as f64) * dx, (iy as f64) * dx, (iz as f64) * dx];
+                    // Collapse the inner cube along x through x = 5.0 so its signed volume
+                    // turns negative and its y/z walls flip triangle orientation across a caustic.
+                    if (2..=6).contains(&ix) && (2..=6).contains(&iy) && (2..=6).contains(&iz) {
+                        pos[id] = [5.0 - 0.5 * (q[0] - 5.0), q[1], q[2]];
+                    } else {
+                        pos[id] = q;
+                    }
+                    let f = id as f64;
+                    vel[id] = [80.0 * f.sin(), -60.0 * (0.7 * f).cos(), 40.0 * (1.3 * f).sin()];
+                }
+            }
+        }
+
+        let states = bmesh.evaluate_basins_tetpm(&pos, &vel, 0.5);
+        let halo = &states[0];
+        let v_lag0 = w0 * box_size.powi(3);
+
+        assert!(halo.caustic_folded, "Expected caustic_folded=true for inverted halo");
+        assert!(halo.v_raw_signed < 0.0, "Expected negative signed volume, got {}", halo.v_raw_signed);
+        assert!((halo.volume - 1e-6 * v_lag0).abs() < 1e-12);
+        assert!(
+            halo.folded_area_frac > 0.5,
+            "Expected >50% folded area fraction, got {}",
+            halo.folded_area_frac
+        );
+        assert_eq!(halo.i_av, 0.0);
+        assert_eq!(halo.ii_av, 0.0);
+        assert_eq!(halo.iii_av, 0.0);
+        assert_eq!(halo.q_kin, 0.0);
+        assert!(halo.pi_disp.is_finite() && halo.pi_disp > 0.0);
     }
 }

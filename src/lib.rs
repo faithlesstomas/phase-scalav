@@ -13,4 +13,3 @@ pub mod benchmarks;
 pub mod hybrid;
 pub mod boundary;
 pub mod snapshot;
-pub mod hierarchy;

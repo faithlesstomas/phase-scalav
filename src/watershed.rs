@@ -15,6 +15,45 @@ use std::collections::HashMap;
 /// used in Roukema (2018) to report comoving scales in Mpc / h_eff.
 pub const H_EFF_REF: f64 = 0.6774;
 
+/// Default physical comoving minimum basin scale L_min (in Mpc) for Topological
+/// Watershed Domains (TWD).
+///
+/// Why a minimum scale threshold is needed at all:
+/// Unsmoothed discrete gradient flow on GRAFIC Gaussian initial conditions follows
+/// fluctuations all the way down to the grid Nyquist frequency (k_Nyq = pi * N / L_box).
+/// Without merging tiny sub-threshold fluctuations across same-sign saddles, raw basins
+/// fragment into grid-scale (~dx) UV noise artifacts whose size collapses as N grows.
+///
+/// Why this is expressed as a fixed physical scale (Mpc) instead of a fixed cell count:
+/// Previously, `min_cells` was hardcoded by grid size (16 for 64^3, 128 for 128^3,
+/// 1024 for 256^3), which held `V_min / V_box = 1 / 16384` constant—so changing `L_box`
+/// from 64 to 500 Mpc secretly changed the physical UV cutoff from 2.5 Mpc to 19.7 Mpc
+/// (and broke for N = 512^3). Fixing L_min in Mpc makes the UV cutoff invariant across
+/// both grid resolution N and box size L_box, while staying well below macro-void scales.
+///
+/// Why 5.0 Mpc:
+/// Calibrated directly from the legacy `box128` baseline (`L_box = 128 Mpc, N = 64`):
+/// `(16 cells)^(1/3) * (128 / 64 Mpc) = 5.04 Mpc`, reproducing 16 / 125 / 1000 cells
+/// on 128 Mpc at 64^3 / 128^3 / 256^3 while enforcing the exact same UV floor everywhere.
+pub const DEFAULT_TWD_MIN_SCALE_MPC: f64 = 5.0;
+
+/// Converts a physical comoving minimum basin scale `min_scale_mpc` (in Mpc)
+/// into the equivalent Lagrangian cell-count threshold `N_min = round((L_min / dx)^3)`
+/// for a simulation box of size `box_size_mpc` at resolution `n_grid`.
+pub fn twd_min_cells_from_physical_scale(
+    box_size_mpc: f64,
+    n_grid: usize,
+    min_scale_mpc: f64,
+) -> usize {
+    if n_grid == 0 || box_size_mpc <= 0.0 || min_scale_mpc <= 0.0 || !min_scale_mpc.is_finite() {
+        return 1;
+    }
+    let dx = box_size_mpc / (n_grid as f64);
+    let n_total = (n_grid * n_grid * n_grid) as f64;
+    let raw = (min_scale_mpc / dx).powi(3).round();
+    raw.clamp(1.0, n_total) as usize
+}
+
 /// Cell-level kinematic quantities computed from 6 Kuhn tetrahedra per cell.
 #[derive(Clone, Copy, Debug)]
 pub struct CellQuantities {
@@ -369,7 +408,8 @@ pub fn compute_watershed_partition_full(
         }
 
         // Iteratively merge sub-threshold components across their strongest same-sign saddle
-        for _pass in 0..8 {
+        // until convergence (at most n_raw merges are possible).
+        for _pass in 0..n_raw {
             let mut merged_any = false;
             // Process smallest components first
             let mut order: Vec<usize> = (0..n_raw)
@@ -554,4 +594,98 @@ pub fn compute_watershed_partition(
     min_basin_cells: usize,
 ) -> Vec<WatershedBasin> {
     compute_watershed_partition_full(sheet, cells, min_basin_cells).basins
+}
+
+/// Computes Topological Watershed Domains (TWD) using a physical comoving
+/// minimum scale `min_scale_mpc` (in Mpc), converting it consistently to grid cells
+/// so the physical basin threshold remains invariant across grid resolutions N.
+pub fn compute_watershed_partition_physical(
+    sheet: &PhaseSpaceSheet,
+    cells: &[CellQuantities],
+    min_scale_mpc: f64,
+) -> WatershedPartition {
+    let min_cells = twd_min_cells_from_physical_scale(sheet.box_size, sheet.n_grid, min_scale_mpc);
+    compute_watershed_partition_full(sheet, cells, min_cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_twd_min_cells_physical_scale_scaling() {
+        let box_mpc = 128.0;
+        let l_min = 5.0;
+        let c64 = twd_min_cells_from_physical_scale(box_mpc, 64, l_min);
+        let c128 = twd_min_cells_from_physical_scale(box_mpc, 128, l_min);
+        let c256 = twd_min_cells_from_physical_scale(box_mpc, 256, l_min);
+        assert_eq!(c64, 16);
+        assert_eq!(c128, 125);
+        assert_eq!(c256, 1000);
+        // Box size doubling at fixed N=64 halves resolution dx -> decreases cell threshold by 8x
+        let c_big_box = twd_min_cells_from_physical_scale(256.0, 64, l_min);
+        assert_eq!(c_big_box, 2);
+    }
+
+    #[test]
+    fn test_twd_resolution_invariance_32_vs_64() {
+        let box_size = 128.0;
+        let l_min = 16.0;
+        let k1 = 2.0 * std::f64::consts::PI / box_size;
+
+        let make_sheet = |n_grid| {
+            let mut s = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+            s.apply_sinusoidal_wave(k1, 0.0, 0.0, 0.02);
+            s.apply_sinusoidal_wave(0.0, 2.0 * k1, 0.0, 0.015);
+            s.apply_sinusoidal_wave(0.0, 0.0, k1, 0.01);
+            s
+        };
+
+        let s32 = make_sheet(32);
+        let c32 = compute_cell_quantities(&s32, 1.0);
+        let p32 = compute_watershed_partition_physical(&s32, &c32, l_min);
+
+        let s64 = make_sheet(64);
+        let c64 = compute_cell_quantities(&s64, 1.0);
+        let p64 = compute_watershed_partition_physical(&s64, &c64, l_min);
+
+        assert!(p32.stokes_i_sum.abs() < 1e-12);
+        assert!(p64.stokes_i_sum.abs() < 1e-12);
+        let w32: f64 = p32.basins.iter().map(|b| b.w_lagrangian).sum();
+        let w64: f64 = p64.basins.iter().map(|b| b.w_lagrangian).sum();
+        assert!((w32 - 1.0).abs() < 1e-12);
+        assert!((w64 - 1.0).abs() < 1e-12);
+
+        let l_tb_32: f64 = p32.basins.iter().map(|b| b.w_lagrangian * b.l_eff_mpch).sum();
+        let l_tb_64: f64 = p64.basins.iter().map(|b| b.w_lagrangian * b.l_eff_mpch).sum();
+        let rel_diff = (l_tb_32 - l_tb_64).abs() / l_tb_64.max(1e-12);
+        assert_eq!(p32.basins.len(), p64.basins.len());
+        assert!(
+            rel_diff < 0.05,
+            "Expected L_TB invariance across N=32^3 ({:.3}) and N=64^3 ({:.3})",
+            l_tb_32,
+            l_tb_64
+        );
+    }
+
+    #[test]
+    fn test_watershed_merging_converges_past_eight_passes() {
+        // Construct a 1D chain of small disjoint attractors inside a 16^3 box by superposing
+        // high-frequency modes so merging genuinely requires >1 pass to consolidate.
+        let box_size = 16.0;
+        let mut s = PhaseSpaceSheet::new_unperturbed(16, box_size);
+        let k = 2.0 * std::f64::consts::PI / box_size;
+        s.apply_sinusoidal_wave(3.0 * k, 0.0, 0.0, 0.01);
+        s.apply_sinusoidal_wave(0.0, 2.0 * k, 0.0, 0.01);
+        let cells = compute_cell_quantities(&s, 1.0);
+        // Set min_basin_cells large enough to force full merging per sign cluster
+        let part = compute_watershed_partition_full(&s, &cells, 512);
+        assert!(
+            part.basins.len() <= 24,
+            "Expected sub-threshold attractors to consolidate, got {} basins",
+            part.basins.len()
+        );
+        let w_tot: f64 = part.basins.iter().map(|b| b.w_lagrangian).sum();
+        assert!((w_tot - 1.0).abs() < 1e-12);
+    }
 }

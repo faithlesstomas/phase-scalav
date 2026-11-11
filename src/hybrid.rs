@@ -13,7 +13,6 @@ use crate::apsd::ApsdConfig;
 use crate::boundary::{BasinBoundaryState, LagrangianBoundaryMesh};
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
-use crate::hierarchy::{build_nested_watershed_partition, HierarchicalDomainTracker};
 use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::sheet::PhaseSpaceSheet;
 use crate::vqza_native::{
@@ -21,7 +20,10 @@ use crate::vqza_native::{
     find_first_caustic_xi, integrate_dust_domain, rkf45_step, t_eds_from_a, DomainInput,
     COSM_H_0_INV_GYR, DELTA_VIRIAL_EDS, KMS_PER_MPCGYR,
 };
-use crate::watershed::{compute_cell_quantities, compute_watershed_partition_full, H_EFF_REF};
+use crate::watershed::{
+    compute_cell_quantities, compute_watershed_partition_full, twd_min_cells_from_physical_scale,
+    DEFAULT_TWD_MIN_SCALE_MPC, H_EFF_REF,
+};
 
 /// Record for a single step in the unified cosmological history.
 #[derive(Clone, Debug, Default)]
@@ -69,7 +71,24 @@ pub struct DomainFinalState {
     pub initial_i: f64,
 }
 
-/// Configuration for HDF5 phase-space snapshot dumps and checkpoint/restart.
+/// Subdomain cosmological evolution backend during Phase 2 (`TetPM`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainEvolutionMode {
+    /// Measure subdomain kinematics `(a_k, H_k, ddot{a}_k, Q_k, <R>_k)` directly from evolving
+    /// `TetPM` particles via Gauss-Stokes boundary 2-form surface integrals, transitioning collapsed
+    /// or caustic-folded halos smoothly into dispersion-driven virial relaxation.
+    TetpmDirect,
+    /// Legacy analytic RZA2 + damped virial ODE driven weakly at boundary-dispersion updates.
+    Rza2,
+}
+
+impl Default for DomainEvolutionMode {
+    fn default() -> Self {
+        Self::TetpmDirect
+    }
+}
+
+/// Configuration for HDF5 phase-space snapshot dumps, checkpoint/restart, TWD scale, and physics modes.
 #[derive(Clone, Debug)]
 pub struct HybridSnapConfig {
     /// Save lightweight restart state to `{tag}_checkpoint_latest.h5` every `save_interval` steps
@@ -84,10 +103,16 @@ pub struct HybridSnapConfig {
     pub z_snap_interval: usize,
     /// Optional path to an existing `.h5` snapshot or checkpoint file to resume from.
     pub restart_from: Option<std::path::PathBuf>,
-    /// Optional explicit domain grid divisions N_D for 3-level BOB26 hierarchy tracking.
-    /// `None` = auto-select divisions N_D from `--domains` with (N_grid / N_D) >= 8 and N_D <= 16.
-    /// `Some(vec![])` = explicitly disabled (`--hier-domains none`).
-    pub hier_domains: Option<Vec<usize>>,
+    /// Physical comoving minimum basin scale L_min (in Mpc) for Topological Watershed Domains (TWD).
+    /// Default: `DEFAULT_TWD_MIN_SCALE_MPC` (5.0 Mpc).
+    pub twd_min_scale_mpc: f64,
+    /// Optional explicit grid cell count override for TWD minimum basin size (if `Some`, overrides `twd_min_scale_mpc`).
+    pub twd_min_cells_override: Option<usize>,
+    /// Background cosmology mode for Phase 2 `TetPM` integration.
+    /// Default: `CosmologyMode::EdS` (until Stage 3.2 audits `ClosedLoopBuchert` volume handling).
+    pub cosmology_mode: CosmologyMode,
+    /// Subdomain evolution backend during Phase 2 (`TetpmDirect` default vs `Rza2` reference).
+    pub evolution_mode: DomainEvolutionMode,
 }
 
 impl Default for HybridSnapConfig {
@@ -97,7 +122,10 @@ impl Default for HybridSnapConfig {
             z_snap_targets: Vec::new(),
             z_snap_interval: 20,
             restart_from: None,
-            hier_domains: None,
+            twd_min_scale_mpc: DEFAULT_TWD_MIN_SCALE_MPC,
+            twd_min_cells_override: None,
+            cosmology_mode: CosmologyMode::EdS,
+            evolution_mode: DomainEvolutionMode::TetpmDirect,
         }
     }
 }
@@ -383,56 +411,147 @@ fn export_history_csv(path: &Path, history: &[HybridStepRecord]) -> Result<(), S
     Ok(())
 }
 
+/// Writes a unified step-by-step comparison CSV confronting Topological Watershed Domains (TWD)
+/// directly against every Cubic Lagrangian Domain (CLD) scale $L_{\mathcal{D}} = L_{\mathrm{box}}/N_D$.
+fn export_twd_vs_cld_comparison_csv(
+    path: &Path,
+    box_size_mpc: f64,
+    twd_tracker: &DomainTracker,
+    cld_trackers: &[DomainTracker],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    writeln!(
+        w,
+        "phase,step,t_gyr,z,a_box,cld_d_size,cld_l_dom_mpc,cld_l_dom_mpch,twd_l_tb_mpch,twd_a_eff,cld_a_eff,delta_a_eff,rel_diff_a_eff,twd_h_eff_kmsmpc,cld_h_eff_kmsmpc,delta_h_eff_kmsmpc,twd_q_eff,cld_q_eff,delta_q_eff,twd_om_m_eff,cld_om_m_eff,twd_om_r_eff,cld_om_r_eff,delta_om_r_eff,twd_om_q_eff,cld_om_q_eff,twd_f_void,cld_f_void"
+    )
+    .map_err(|e| e.to_string())?;
+
+    let twd_l_tb_mpch = twd_tracker.l_eff_weighted_mpch;
+    for cld in cld_trackers {
+        let cld_l_dom_mpc = box_size_mpc / (cld.d_size.max(1) as f64);
+        let cld_l_dom_mpch = cld_l_dom_mpc * H_EFF_REF;
+        let n_rows = twd_tracker.history.len().min(cld.history.len());
+        for idx in 0..n_rows {
+            let tw = &twd_tracker.history[idx];
+            let cl = &cld.history[idx];
+            let delta_a = tw.a_eff - cl.a_eff;
+            let rel_a = delta_a / cl.a_eff.max(1e-12);
+            writeln!(
+                w,
+                "{},{},{:.6e},{:.4},{:.6e},{},{:.4},{:.4},{:.4},{:.6e},{:.6e},{:+.6e},{:+.6e},{:.4},{:.4},{:+.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:.4},{:.4},{:+.4},{:.4},{:.4},{:.4},{:.4}",
+                tw.phase,
+                tw.step,
+                tw.t_gyr,
+                tw.z,
+                tw.a_box,
+                cld.d_size,
+                cld_l_dom_mpc,
+                cld_l_dom_mpch,
+                twd_l_tb_mpch,
+                tw.a_eff,
+                cl.a_eff,
+                delta_a,
+                rel_a,
+                tw.h_eff_kmsmpc,
+                cl.h_eff_kmsmpc,
+                tw.h_eff_kmsmpc - cl.h_eff_kmsmpc,
+                tw.q_eff,
+                cl.q_eff,
+                tw.q_eff - cl.q_eff,
+                tw.om_m_eff,
+                cl.om_m_eff,
+                tw.om_r_eff,
+                cl.om_r_eff,
+                tw.om_r_eff - cl.om_r_eff,
+                tw.om_q_eff,
+                cl.om_q_eff,
+                tw.f_void,
+                cl.f_void
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Exports simultaneous TWD & CLD CSV histories (canonical + legacy plot-compatible names)
+/// and the combined TWD-vs-CLD comparison CSV.
+fn write_hybrid_csv_outputs(
+    out_dir: &Path,
+    tag: &str,
+    box_size_mpc: f64,
+    cld_trackers: &[DomainTracker],
+    twd_tracker: &DomainTracker,
+) -> Result<(), String> {
+    for tracker in cld_trackers {
+        let cld_path = out_dir.join(format!("{}_cld_d{}_hybrid_history.csv", tag, tracker.d_size));
+        export_history_csv(&cld_path, &tracker.history)?;
+        // Compatibility filename expected by existing plotting scripts
+        let legacy_path = out_dir.join(format!("{}_{}_hybrid_history.csv", tag, tracker.label));
+        export_history_csv(&legacy_path, &tracker.history)?;
+    }
+
+    let twd_path = out_dir.join(format!("{}_twd_hybrid_history.csv", tag));
+    export_history_csv(&twd_path, &twd_tracker.history)?;
+    // Compatibility filename expected by existing plotting scripts
+    let legacy_ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
+    export_history_csv(&legacy_ws_path, &twd_tracker.history)?;
+
+    let cmp_path = out_dir.join(format!("{}_twd_vs_cld_comparison.csv", tag));
+    export_twd_vs_cld_comparison_csv(&cmp_path, box_size_mpc, twd_tracker, cld_trackers)?;
+
+    Ok(())
+}
+
 /// Advances all subdomains $\mathcal{F}_k$ in `tracker` from `tracker.prev_t_gyr` to `t_gyr`
 /// via the multi-scale Vlasov-Buchert / BOB26 Raychaudhuri equation coupled to the Gauss-Stokes
 /// boundary states `b_states` (when in Phase 2), and evaluates BOB26 Eqs. (46, 49a-c, 67).
-pub(crate) fn advance_tracker_to_time(
-    tracker: &mut DomainTracker,
-    b_states: Option<&[BasinBoundaryState]>,
-    phase: &'static str,
-    step: usize,
-    t_gyr: f64,
-    z_curr: f64,
-    a_eds: f64,
-    a_box: f64,
-    max_v_kms: f64,
-    apsd_refined_tets: usize,
-    apsd_sub_tets: usize,
-    inverted_tets: usize,
-) {
-    let t_start_step = tracker.prev_t_gyr;
-    tracker.prev_t_gyr = t_gyr;
-    let t1_gyr = tracker.t1_gyr;
-    let a_init = tracker.a_init;
-    let box_vol = tracker.boundary_mesh.box_size.powi(3);
-    let nb = tracker.subdomains.len();
-
-    // Update live N-body velocity dispersion virial support from Gauss-Stokes boundary states (if in Phase 2)
-    if let Some(states) = b_states {
-        let inv_a_box = 1.0 / a_box.max(1e-8);
-        for (k, st) in states.iter().enumerate() {
-            let sub = &mut tracker.subdomains[k];
-            if sub.will_collapse && t_gyr < sub.t_gate && sub.l_eff_mpc > 1e-6 {
-                let sigma_v_live = (3.0 * st.pi_disp.max(0.0)).sqrt() * KMS_PER_MPCGYR * inv_a_box;
-                let h_local = KMS_PER_MPCGYR / (1.5 * t_gyr.max(0.05));
-                let v_hubble = h_local * a_box * sub.l_eff_mpc;
-                let boost = (1.0 + 0.04 * (sigma_v_live / v_hubble.max(5.0)).powi(2)).clamp(1.0, 1.15);
-                let a_vir = sub.a_vir_base * boost;
-                sub.a_vir_safe = a_vir.min(0.85 * sub.a_turn.max(a_vir * 1.2)).max(0.5 * a_init);
-                sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
-            }
+#[inline]
+pub(crate) fn box_hubble_inv_gyr(sim: &TetPmSimulation) -> f64 {
+    match sim.cosmology_mode {
+        CosmologyMode::Static => 1.0,
+        CosmologyMode::EdS => (sim.h0_inv_gyr / sim.a_d.powf(1.5)).max(1e-6),
+        CosmologyMode::ClosedLoopBuchert => {
+            let h_eds_sq = (sim.h0_inv_gyr * sim.h0_inv_gyr) / sim.a_d.powi(3);
+            let curv_backreaction_term =
+                sim.q_a2_integral / (3.0 * sim.a_d * sim.a_d).max(1e-16);
+            (h_eds_sq + curv_backreaction_term).max(1e-12).sqrt()
         }
     }
+}
 
-    // Advance each subdomain (a_k, adot_k) from t_start_step to t_gyr in parallel
-    let sub_ref = &tracker.subdomains;
-    let evolved: Vec<(f64, f64, f64, f64, f64, bool)> = (0..nb)
-        .into_par_iter()
-        .map(|k| {
-            let sub = &sub_ref[k];
-            let mut y_curr = [tracker.a_sub[k], tracker.adot_sub[k]];
+#[derive(Clone, Copy)]
+enum SubdomainOdeKind {
+    /// Phase 1 / `Rza2` mode: analytic RZA2 backreaction with gated virial relaxation.
+    Rza2WithVirialGate,
+    /// Post-collapse damped Jeans-Buchert virial relaxation in `TetpmDirect` mode,
+    /// anchored to live `TetPM` velocity dispersion.
+    DirectPostCollapseVirial,
+}
 
-            let rhs = |t: f64, y: [f64; 2]| -> [f64; 2] {
+/// Integrates `[a_k, adot_k]` from `t_start` to `t_end` using adaptive RK45 for either
+/// the RZA2+virial system or post-collapse direct virial relaxation.
+#[allow(clippy::too_many_arguments)]
+fn evolve_subdomain_ode(
+    sub: &SubdomainRaychaudhuri,
+    kind: SubdomainOdeKind,
+    t_start: f64,
+    t_end: f64,
+    t1_gyr: f64,
+    a_init: f64,
+    y_init: [f64; 2],
+) -> (f64, f64, f64) {
+    let mut y_curr = y_init;
+    if matches!(kind, SubdomainOdeKind::DirectPostCollapseVirial) {
+        y_curr[0] = y_curr[0].max(0.5 * sub.a_vir_safe);
+    }
+
+    let rhs = |t: f64, y: [f64; 2]| -> [f64; 2] {
+        match kind {
+            SubdomainOdeKind::Rza2WithVirialGate => {
                 let q_rza = eval_rza2_q_d_caustic_filtered(
                     t,
                     t1_gyr,
@@ -462,42 +581,195 @@ pub(crate) fn advance_tracker_to_time(
                     let addot = (1.0 / 3.0) * (q_rza * a_val - sub.a_const / (a_val * a_val));
                     [y[1], addot]
                 }
+            }
+            SubdomainOdeKind::DirectPostCollapseVirial => {
+                let a_val = y[0].max(0.5 * sub.a_vir_safe);
+                let p_disp_term =
+                    sub.a_const * (sub.a_vir_safe * sub.a_vir_safe) / a_val.powi(4);
+                let damping = 2.0 * sub.omega_vir * y[1];
+                let addot =
+                    (1.0 / 3.0) * (-sub.a_const / (a_val * a_val) + p_disp_term) - damping;
+                [y[1], addot]
+            }
+        }
+    };
+
+    if t_end > t_start + 1e-12 {
+        let mut t_c = t_start;
+        let mut h_step = ((t_end - t_start) * 0.25).max(1e-5);
+        let rtol = 1e-8;
+        let atol = 1e-11;
+
+        while t_c < t_end {
+            if t_c + h_step > t_end {
+                h_step = t_end - t_c;
+            }
+            let (y_next, err) = rkf45_step(t_c, y_curr, h_step, &rhs);
+            let scale0 = atol + rtol * y_curr[0].abs().max(y_next[0].abs());
+            let scale1 = atol + rtol * y_curr[1].abs().max(y_next[1].abs());
+            let err_norm = (err[0] / scale0).max(err[1] / scale1);
+
+            if err_norm <= 1.0 || h_step <= 1e-10 {
+                t_c += h_step;
+                y_curr = y_next;
+                let factor = if err_norm > 1e-30 {
+                    (0.84 * err_norm.powf(-0.2)).clamp(0.2, 4.0)
+                } else {
+                    4.0
+                };
+                h_step *= factor;
+            } else {
+                let factor = (0.84 * err_norm.powf(-0.25)).clamp(0.1, 0.5);
+                h_step *= factor;
+            }
+        }
+    }
+
+    let a_k = y_curr[0].max(1e-8);
+    let adot_k = y_curr[1];
+    let addot_k = rhs(t_end, y_curr)[1];
+    (a_k, adot_k, addot_k)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_tracker_to_time(
+    tracker: &mut DomainTracker,
+    b_states: Option<&[BasinBoundaryState]>,
+    phase: &'static str,
+    step: usize,
+    t_gyr: f64,
+    z_curr: f64,
+    a_eds: f64,
+    a_box: f64,
+    h_box_inv_gyr: f64,
+    evolution_mode: DomainEvolutionMode,
+    max_v_kms: f64,
+    apsd_refined_tets: usize,
+    apsd_sub_tets: usize,
+    inverted_tets: usize,
+) {
+    let t_start_step = tracker.prev_t_gyr;
+    tracker.prev_t_gyr = t_gyr;
+    let t1_gyr = tracker.t1_gyr;
+    let a_init = tracker.a_init;
+    let box_vol = tracker.boundary_mesh.box_size.powi(3);
+    let nb = tracker.subdomains.len();
+
+    // Update virialization triggers and live N-body velocity dispersion support from TetPM boundary states
+    let mut use_virial_direct = vec![false; nb];
+    if let Some(states) = b_states {
+        let inv_a_box = 1.0 / a_box.max(1e-8);
+        for (k, st) in states.iter().enumerate() {
+            let v_lag = tracker.boundary_mesh.w_lagrangian[k] * box_vol;
+            let was_vir = tracker.is_virialised[k];
+            let sub = &mut tracker.subdomains[k];
+            let sigma_v_live = (3.0 * st.pi_disp.max(0.0)).sqrt() * KMS_PER_MPCGYR * inv_a_box;
+
+            let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
+                let is_compressed = st.v_raw_signed < 0.5 * v_lag;
+                let rho_ratio_live =
+                    (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30));
+                st.caustic_folded
+                    || (is_compressed
+                        && (rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
+                            || st.folded_area_frac >= 0.35))
+            } else {
+                false
+            };
+            use_virial_direct[k] = was_vir || collapse_trigger;
+
+            if evolution_mode == DomainEvolutionMode::TetpmDirect
+                && collapse_trigger
+                && !was_vir
+                && !sub.will_collapse
+            {
+                // Latch live collapse scale when 3D tidal infall collapses a subdomain not
+                // flagged by isolated 1D RZA at z_start.
+                sub.a_vir_base = (a_box / DELTA_VIRIAL_EDS.cbrt())
+                    .min(tracker.a_sub[k])
+                    .max(0.5 * a_init);
+                sub.a_turn =
+                    (tracker.a_sub[k] * DELTA_VIRIAL_EDS.cbrt()).max(sub.a_vir_base * 1.2);
+                sub.will_collapse = true;
+            }
+
+            let update_virial = match evolution_mode {
+                DomainEvolutionMode::Rza2 => {
+                    sub.will_collapse && t_gyr < sub.t_gate && sub.l_eff_mpc > 1e-6
+                }
+                DomainEvolutionMode::TetpmDirect => {
+                    (use_virial_direct[k] || (sub.will_collapse && t_gyr < sub.t_gate))
+                        && sub.l_eff_mpc > 1e-6
+                }
             };
 
-            if t_gyr > t_start_step + 1e-12 {
-                let mut t_c = t_start_step;
-                let mut h_step = ((t_gyr - t_start_step) * 0.25).max(1e-5);
-                let rtol = 1e-8;
-                let atol = 1e-11;
+            if update_virial {
+                let h_local = match evolution_mode {
+                    DomainEvolutionMode::Rza2 => KMS_PER_MPCGYR / (1.5 * t_gyr.max(0.05)),
+                    DomainEvolutionMode::TetpmDirect => h_box_inv_gyr * KMS_PER_MPCGYR,
+                };
+                let v_hubble = h_local * a_box * sub.l_eff_mpc;
+                let boost =
+                    (1.0 + 0.04 * (sigma_v_live / v_hubble.max(5.0)).powi(2)).clamp(1.0, 1.15);
+                let a_vir = sub.a_vir_base * boost;
+                sub.a_vir_safe = a_vir.min(0.85 * sub.a_turn.max(a_vir * 1.2)).max(0.5 * a_init);
+                sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
+            }
+        }
+    }
 
-                while t_c < t_gyr {
-                    if t_c + h_step > t_gyr {
-                        h_step = t_gyr - t_c;
+    // Advance each subdomain (a_k, adot_k) to t_gyr in parallel
+    let sub_ref = &tracker.subdomains;
+    let w_lag_ref = &tracker.boundary_mesh.w_lagrangian;
+    let a_sub_ref = &tracker.a_sub;
+    let adot_sub_ref = &tracker.adot_sub;
+    let evolved: Vec<(f64, f64, f64, f64, f64, bool)> = (0..nb)
+        .into_par_iter()
+        .map(|k| {
+            let sub = &sub_ref[k];
+            if evolution_mode == DomainEvolutionMode::TetpmDirect {
+                if let Some(states) = b_states {
+                    let st = &states[k];
+                    if use_virial_direct[k] {
+                        let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
+                            sub,
+                            SubdomainOdeKind::DirectPostCollapseVirial,
+                            t_start_step,
+                            t_gyr,
+                            t1_gyr,
+                            a_init,
+                            [a_sub_ref[k], adot_sub_ref[k]],
+                        );
+                        let h_k = adot_k / a_k;
+                        let q_k_eff = 3.0 * (addot_k / a_k) + sub.a_const / (a_k * a_k * a_k);
+                        let r_curv_k =
+                            4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
+                        return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, true);
                     }
-                    let (y_next, err) = rkf45_step(t_c, y_curr, h_step, &rhs);
-                    let scale0 = atol + rtol * y_curr[0].abs().max(y_next[0].abs());
-                    let scale1 = atol + rtol * y_curr[1].abs().max(y_next[1].abs());
-                    let err_norm = (err[0] / scale0).max(err[1] / scale1);
 
-                    if err_norm <= 1.0 || h_step <= 1e-10 {
-                        t_c += h_step;
-                        y_curr = y_next;
-                        let factor = if err_norm > 1e-30 {
-                            (0.84 * err_norm.powf(-0.2)).clamp(0.2, 4.0)
-                        } else {
-                            4.0
-                        };
-                        h_step *= factor;
-                    } else {
-                        let factor = (0.84 * err_norm.powf(-0.25)).clamp(0.1, 0.5);
-                        h_step *= factor;
-                    }
+                    // Direct Gauss-Stokes measurement on evolving TetPM subdomain boundaries:
+                    //   a_k = a_box * (V_k / V_lag)^(1/3),  H_k = H_box + <I_pec>_k / 3
+                    let v_lag = w_lag_ref[k] * box_vol;
+                    let a_k = (a_box * (st.volume / v_lag.max(1e-30)).cbrt()).max(0.5 * a_init);
+                    let h_k = h_box_inv_gyr + st.i_av / 3.0;
+                    let adot_k = a_k * h_k;
+                    let q_k_eff = st.q_kin;
+                    let addot_k = (1.0 / 3.0) * (q_k_eff * a_k - sub.a_const / (a_k * a_k));
+                    let r_curv_k =
+                        4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
+                    return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, false);
                 }
             }
 
-            let a_k = y_curr[0].max(1e-8);
-            let adot_k = y_curr[1];
-            let addot_k = rhs(t_gyr, y_curr)[1];
+            let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
+                sub,
+                SubdomainOdeKind::Rza2WithVirialGate,
+                t_start_step,
+                t_gyr,
+                t1_gyr,
+                a_init,
+                [a_sub_ref[k], adot_sub_ref[k]],
+            );
             let h_k = adot_k / a_k;
 
             // Effective subdomain backreaction (BOB26 Eq. 67 / B.19 in virial limit: Q_M -> +4 pi G <rho>_M):
@@ -777,6 +1049,10 @@ pub fn run_hybrid_simulation_with_snapshots(
         " N-body Steps: {} | Multi-scale Domain sweep: {:?}",
         n_steps_nbody, partitions
     );
+    println!(
+        " Background Cosmology: {:?} | Phase-2 Domain Evolution: {:?}",
+        snap_cfg.cosmology_mode, snap_cfg.evolution_mode
+    );
     if apsd.enabled {
         println!(
             " APSD Refinement: ENABLED (thresh = {:.2}, max_depth = {})",
@@ -887,20 +1163,18 @@ pub fn run_hybrid_simulation_with_snapshots(
                 box_size,
             );
             println!(
-                "  Initialized tracker {:>9}: {:6} domains | L_D = {:6.2} Mpc/h_eff",
+                "  Initialized CLD tracker {:>9}: {:6} domains | L_D = {:6.2} Mpc/h_eff",
                 tr.label, nb, tr.l_eff_weighted_mpch
             );
             tr
         })
         .collect();
 
-    // Also build the 3D topological watershed boundary tracker (zero Eulerian grid projection!)
+    // Also build the 3D Topological Watershed Domain (TWD) boundary tracker (zero Eulerian grid projection!)
     let cells_init = compute_cell_quantities(&sheet, unit_scale_init);
-    let min_cells = match n_grid {
-        256 => 1024,
-        128 => 128,
-        _ => 16,
-    };
+    let min_cells = snap_cfg.twd_min_cells_override.unwrap_or_else(|| {
+        twd_min_cells_from_physical_scale(box_size, n_grid, snap_cfg.twd_min_scale_mpc)
+    });
     let ws_part = compute_watershed_partition_full(&sheet, &cells_init, min_cells);
     let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_part);
     let ws_inputs: Vec<DomainInput> = ws_part
@@ -955,66 +1229,15 @@ pub fn run_hybrid_simulation_with_snapshots(
         0.0
     };
     println!(
-        "  Initialized tracker {:>9}: {:6} basins  | L_D^LWB = {:6.2} Mpc/h_eff (void: {:.2}, halo: {:.2} Mpc/h_eff)",
+        "  Initialized TWD tracker {:>9}: {:6} basins  | L_TB = {:6.2} Mpc/h_eff (void: {:.2}, halo: {:.2} Mpc/h_eff, min_L={:.2} Mpc -> min_cells={})",
         ws_tracker.label,
         ws_part.basins.len(),
         ws_tracker.l_eff_weighted_mpch,
         mean_void_scale,
-        mean_halo_scale
+        mean_halo_scale,
+        snap_cfg.twd_min_scale_mpc,
+        min_cells
     );
-
-    // Initialize independent 3-level BOB26 hierarchy trackers (Box -> Regional Domains D_j -> Nested Watershed Basins)
-    let mut hier_trackers: Vec<HierarchicalDomainTracker> = Vec::new();
-    if snap_cfg.restart_from.is_some() {
-        println!(
-            "  [HIERARCHY NOTICE] Restart mode enabled without hierarchical HDF5 state: skipping 3-level hierarchy trackers."
-        );
-    } else {
-        let mut hier_scales: Vec<usize> = match snap_cfg.hier_domains {
-            Some(ref explicit) => explicit.clone(),
-            None => partitions
-                .iter()
-                .copied()
-                .filter(|&d| d >= 1 && d <= 16 && n_grid % d == 0 && (n_grid / d) >= 8)
-                .collect(),
-        };
-        let mut seen = Vec::with_capacity(hier_scales.len());
-        hier_scales.retain(|&d| {
-            if seen.contains(&d) {
-                false
-            } else {
-                seen.push(d);
-                true
-            }
-        });
-
-        for d in hier_scales {
-            if n_grid % d != 0 {
-                return Err(format!(
-                    "Hierarchical domain scale {} does not divide grid resolution {}",
-                    d, n_grid
-                ));
-            }
-            let cpd = n_grid / d;
-            let reg_cells = cpd * cpd * cpd;
-            let min_sub_cells = (reg_cells / 64).clamp(4, 32);
-            let nested_part = build_nested_watershed_partition(
-                &sheet,
-                &cells_init,
-                &ws_part,
-                d,
-                min_sub_cells,
-            );
-            let n_reg = nested_part.n_regions;
-            let n_sub = nested_part.n_subbasins;
-            let ht = HierarchicalDomainTracker::new(nested_part, a_start, h0_inv_gyr, box_size);
-            println!(
-                "  Initialized tracker {:>9}: {:4} regions x nested ({:6} sub-basins, min_sub={}) | L_D = {:6.2} Mpc/h_eff",
-                ht.label, n_reg, n_sub, min_sub_cells, ht.l_dom_mpch
-            );
-            hier_trackers.push(ht);
-        }
-    }
 
     // Track which target redshifts in `--z-snap` have already been saved
     let mut z_snap_done = vec![false; snap_cfg.z_snap_targets.len()];
@@ -1035,6 +1258,12 @@ pub fn run_hybrid_simulation_with_snapshots(
                 apsd.edge_threshold, apsd.max_depth
             );
             loaded.sim.apsd = apsd;
+        }
+        if loaded.sim.cosmology_mode != snap_cfg.cosmology_mode {
+            println!(
+                "  [RESTART NOTICE] Preserving checkpoint cosmology {:?} (CLI configured {:?})",
+                loaded.sim.cosmology_mode, snap_cfg.cosmology_mode
+            );
         }
         let z_restored = ((1.0 / loaded.sim.a_d.max(1e-8)) - 1.0).max(0.0);
         for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
@@ -1064,6 +1293,7 @@ pub fn run_hybrid_simulation_with_snapshots(
             let a_curr = a_start + frac * (a_switch - a_start);
             let z_curr = (1.0 / a_curr) - 1.0;
             let t_curr_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_curr.powf(1.5);
+            let h_curr_inv_gyr = (h0_inv_gyr / a_curr.powf(1.5)).max(1e-6);
 
             for tracker in &mut trackers {
                 advance_tracker_to_time(
@@ -1075,6 +1305,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                     z_curr,
                     a_curr,
                     a_curr,
+                    h_curr_inv_gyr,
+                    snap_cfg.evolution_mode,
                     0.0,
                     0,
                     0,
@@ -1090,26 +1322,13 @@ pub fn run_hybrid_simulation_with_snapshots(
                 z_curr,
                 a_curr,
                 a_curr,
+                h_curr_inv_gyr,
+                snap_cfg.evolution_mode,
                 0.0,
                 0,
                 0,
                 0,
             );
-            for ht in &mut hier_trackers {
-                ht.advance_to_time(
-                    None,
-                    "Phase1_AnalyticRZA",
-                    0,
-                    t_curr_gyr,
-                    z_curr,
-                    a_curr,
-                    a_curr,
-                    0.0,
-                    0,
-                    0,
-                    0,
-                );
-            }
         }
 
         // Advance sheet coordinates and velocities analytically to exact a_switch
@@ -1150,7 +1369,7 @@ pub fn run_hybrid_simulation_with_snapshots(
             hdr.omegam,
             a_switch,
             t_switch_gyr,
-            CosmologyMode::EdS,
+            snap_cfg.cosmology_mode,
             apsd,
         );
 
@@ -1219,16 +1438,7 @@ pub fn run_hybrid_simulation_with_snapshots(
         let z_prev = ((1.0 / sim.a_d.max(1e-8)) - 1.0).max(0.0);
         let a_target = 1.0_f64;
         let nominal_dtau = sim.compute_adaptive_dtau(0.35, 0.8);
-        let h_curr = match sim.cosmology_mode {
-            CosmologyMode::Static => 1.0,
-            CosmologyMode::EdS => (sim.h0_inv_gyr / sim.a_d.powf(1.5)).max(1e-6),
-            CosmologyMode::ClosedLoopBuchert => {
-                let h_eds_sq = (sim.h0_inv_gyr * sim.h0_inv_gyr) / sim.a_d.powi(3);
-                let curv_backreaction_term =
-                    sim.q_a2_integral / (3.0 * sim.a_d * sim.a_d).max(1e-16);
-                (h_eds_sq + curv_backreaction_term).max(1e-12).sqrt()
-            }
-        };
+        let h_curr = box_hubble_inv_gyr(&sim);
         let d_ln_a_nominal = (sim.a_d * sim.a_d * h_curr * nominal_dtau).min(0.2);
         let a_pred = sim.a_d * d_ln_a_nominal.exp();
 
@@ -1241,6 +1451,7 @@ pub fn run_hybrid_simulation_with_snapshots(
         };
 
         let diag = sim.step(Some(dtau_to_use));
+        let h_box_inv_gyr = box_hubble_inv_gyr(&sim);
         let z_curr = ((1.0 / diag.a_d) - 1.0).max(0.0);
         let a_eds = (diag.t_cosmic_gyr / (2.0 / (3.0 * h0_inv_gyr))).powf(2.0 / 3.0);
 
@@ -1252,9 +1463,11 @@ pub fn run_hybrid_simulation_with_snapshots(
             first_sc = Some((step, diag.t_cosmic_gyr, z_curr));
         }
 
-        // Update all cubic partition trackers via Gauss-Stokes boundary surface integration + Raychaudhuri ODE
+        // Update all cubic partition trackers via Gauss-Stokes boundary integration or RZA2 ODE
         for tracker in &mut trackers {
-            let b_states = tracker.boundary_mesh.evaluate_basins(&sim.pos, &sim.vel, 1.0);
+            let b_states = tracker
+                .boundary_mesh
+                .evaluate_basins_tetpm(&sim.pos, &sim.vel, diag.a_d);
             advance_tracker_to_time(
                 tracker,
                 Some(&b_states),
@@ -1264,6 +1477,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                 z_curr,
                 a_eds,
                 diag.a_d,
+                h_box_inv_gyr,
+                snap_cfg.evolution_mode,
                 diag.max_velocity_kms,
                 diag.apsd_refined_tets,
                 diag.apsd_sub_tets,
@@ -1271,10 +1486,10 @@ pub fn run_hybrid_simulation_with_snapshots(
             );
         }
 
-        // Update pure Lagrangian watershed boundary tracker
+        // Update pure Lagrangian watershed boundary tracker (TWD)
         let ws_b_states = ws_tracker
             .boundary_mesh
-            .evaluate_basins(&sim.pos, &sim.vel, 1.0);
+            .evaluate_basins_tetpm(&sim.pos, &sim.vel, diag.a_d);
         advance_tracker_to_time(
             &mut ws_tracker,
             Some(&ws_b_states),
@@ -1284,26 +1499,13 @@ pub fn run_hybrid_simulation_with_snapshots(
             z_curr,
             a_eds,
             diag.a_d,
+            h_box_inv_gyr,
+            snap_cfg.evolution_mode,
             diag.max_velocity_kms,
             diag.apsd_refined_tets,
             diag.apsd_sub_tets,
             diag.inverted_tets,
         );
-        for ht in &mut hier_trackers {
-            ht.advance_to_time(
-                Some((&sim.pos, &sim.vel)),
-                "Phase2_TetPM_APSD",
-                step,
-                diag.t_cosmic_gyr,
-                z_curr,
-                a_eds,
-                diag.a_d,
-                diag.max_velocity_kms,
-                diag.apsd_refined_tets,
-                diag.apsd_sub_tets,
-                diag.inverted_tets,
-            );
-        }
 
         let is_final = diag.a_d >= a_target - 1e-6 || step == max_steps;
         if step % 10 == 0 || step == start_step || is_final {
@@ -1314,10 +1516,11 @@ pub fn run_hybrid_simulation_with_snapshots(
             let rec = primary.history.last().unwrap();
             let ws_rec = ws_tracker.history.last().unwrap();
             println!(
-                "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff(d8) = {:6.4} [ws: {:6.4}] | H_eff = {:6.2} | Om_R = {:+6.3} [ws: {:+6.3}] | q_eff = {:+6.3} | f_v = {:5.1}%",
+                "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff CLD(d{}) = {:6.4} [TWD: {:6.4}] | H_eff = {:6.2} | Om_R = {:+6.3} [TWD: {:+6.3}] | q_eff = {:+6.3} | f_v = {:5.1}%",
                 step,
                 diag.t_cosmic_gyr,
                 diag.a_d,
+                primary.d_size,
                 rec.a_eff,
                 ws_rec.a_eff,
                 rec.h_eff_kmsmpc,
@@ -1382,23 +1585,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                 Some(&ws_tracker),
             )?;
 
-            // Also flush intermediate CSV histories on every checkpoint
-            for tracker in &trackers {
-                let history_path =
-                    out_dir.join(format!("{}_{}_hybrid_history.csv", tag, tracker.label));
-                export_history_csv(&history_path, &tracker.history)?;
-            }
-            let ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
-            export_history_csv(&ws_path, &ws_tracker.history)?;
-            for ht in &hier_trackers {
-                let h_hist_path =
-                    out_dir.join(format!("{}_hier_dom{}_history.csv", tag, ht.d_size));
-                ht.write_history_csv(&h_hist_path)?;
-                let flat_match = trackers.iter().find(|t| t.d_size == ht.d_size);
-                let h_reg_path =
-                    out_dir.join(format!("{}_hier_dom{}_regions_latest.csv", tag, ht.d_size));
-                ht.write_regions_comparison_csv(&h_reg_path, flat_match)?;
-            }
+            // Also flush intermediate TWD + CLD CSV histories & comparison table on every checkpoint
+            write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, &ws_tracker)?;
 
             println!(
                 "  [HDF5 CHECKPOINT] Updated restart state at Step {:04} (z = {:.3}) -> {:?}",
@@ -1415,48 +1603,43 @@ pub fn run_hybrid_simulation_with_snapshots(
         }
     }
 
-    for tracker in &trackers {
-        let history_path = out_dir.join(format!("{}_{}_hybrid_history.csv", tag, tracker.label));
-        export_history_csv(&history_path, &tracker.history)?;
+    write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, &ws_tracker)?;
+
+    println!("\n---------------- TWD vs CLD Direct Comparison (Final Epoch) ----------------");
+    if let Some(twd_last) = ws_tracker.history.last() {
         println!(
-            " Domain scale ({:>5}, L_D = {:5.1} Mpc/h_eff) final a_eff = {:.4} | saved to: {:?}",
-            tracker.label,
-            tracker.l_eff_weighted_mpch,
-            tracker.a_d_curr,
-            history_path
+            " Method | Scale (L_D / L_TB) |   a_eff  | H_eff [km/s/Mpc] |  q_eff  |  Om_R  |  f_v   | d_a(TWD-CLD)"
         );
-    }
-
-    let ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
-    export_history_csv(&ws_path, &ws_tracker.history)?;
-    println!(
-        " Pure Lagrangian watershed (L_D^LWB = {:5.1} Mpc/h_eff) final a_eff = {:.4} | saved to: {:?}",
-        ws_tracker.l_eff_weighted_mpch,
-        ws_tracker.a_d_curr,
-        ws_path
-    );
-
-    for ht in &hier_trackers {
-        let h_hist_path = out_dir.join(format!("{}_hier_dom{}_history.csv", tag, ht.d_size));
-        ht.write_history_csv(&h_hist_path)?;
-        let flat_match = trackers.iter().find(|t| t.d_size == ht.d_size);
-        let h_reg_path = out_dir.join(format!("{}_hier_dom{}_regions_z0.csv", tag, ht.d_size));
-        ht.write_regions_comparison_csv(&h_reg_path, flat_match)?;
-        if let Some(last) = ht.history.last() {
-            println!(
-                " 3-Level Hierarchy (hier_dom{:>2}, L_D = {:5.1} Mpc/h_eff, {} regions -> {} basins): a_eff = {:.4} | Om_Q(intra/inter) = {:.3}/{:.3} | f_acc = {:.1}% | saved to: {:?}",
-                ht.d_size,
-                ht.l_dom_mpch,
-                last.n_regions,
-                last.n_subbasins_tot,
-                last.a_eff_hier,
-                last.om_q_intra,
-                last.om_q_inter,
-                100.0 * last.frac_regions_accelerating,
-                h_hist_path
-            );
+        println!(
+            " TWD    | L_TB = {:6.2} Mpc/h | {:8.5} | {:16.2} | {:+7.4} | {:+6.3} | {:5.1}% |     (ref)",
+            ws_tracker.l_eff_weighted_mpch,
+            twd_last.a_eff,
+            twd_last.h_eff_kmsmpc,
+            twd_last.q_eff,
+            twd_last.om_r_eff,
+            twd_last.f_void * 100.0
+        );
+        for tracker in &trackers {
+            if let Some(cl) = tracker.history.last() {
+                let da = twd_last.a_eff - cl.a_eff;
+                println!(
+                    " CLD-{:<2} | L_D  = {:6.2} Mpc/h | {:8.5} | {:16.2} | {:+7.4} | {:+6.3} | {:5.1}% | {:+11.5}",
+                    tracker.d_size,
+                    tracker.l_eff_weighted_mpch,
+                    cl.a_eff,
+                    cl.h_eff_kmsmpc,
+                    cl.q_eff,
+                    cl.om_r_eff,
+                    cl.f_void * 100.0,
+                    da
+                );
+            }
         }
     }
+    println!(
+        " TWD + CLD histories & comparison written to: {:?}/{{ {}_twd_*, {}_cld_d*_*, {}_twd_vs_cld_comparison.csv }}",
+        out_dir, tag, tag, tag
+    );
 
     let primary = trackers
         .iter()
@@ -1464,7 +1647,7 @@ pub fn run_hybrid_simulation_with_snapshots(
         .unwrap_or(&trackers[0]);
     let primary_path = out_dir.join(format!("{}_hybrid_history.csv", tag));
     export_history_csv(&primary_path, &primary.history)?;
-    println!(" Primary (canonical) history saved to: {:?}", primary_path);
+    println!(" Primary (canonical CLD) history saved to: {:?}", primary_path);
 
     let elapsed = t_start_total.elapsed().as_secs_f64();
     println!("==================================================================");
@@ -1476,3 +1659,309 @@ pub fn run_hybrid_simulation_with_snapshots(
 
     Ok(primary.history.clone())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boundary::LagrangianBoundaryMesh;
+
+    fn make_single_cell_cube_partition(
+        n_grid: usize,
+        box_size: f64,
+        inv_i_inner: f64,
+        inv_i_outer: f64,
+    ) -> (LagrangianBoundaryMesh, Vec<DomainInput>) {
+        let n_tot = n_grid * n_grid * n_grid;
+        let mut cell_basin_id = vec![1usize; n_tot];
+        let mut inside_cells = 0usize;
+        for ci in 0..n_grid {
+            for cj in 0..n_grid {
+                for ck in 0..n_grid {
+                    if (2..6).contains(&ci) && (2..6).contains(&cj) && (2..6).contains(&ck) {
+                        cell_basin_id[(ci * n_grid + cj) * n_grid + ck] = 0;
+                        inside_cells += 1;
+                    }
+                }
+            }
+        }
+        let w0 = (inside_cells as f64) / (n_tot as f64);
+        let w1 = 1.0 - w0;
+        let l0 = (w0 * box_size.powi(3)).cbrt();
+        let l1 = (w1 * box_size.powi(3)).cbrt();
+
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            2,
+            cell_basin_id,
+            vec![w0, w1],
+            vec![inv_i_inner > 0.0, inv_i_outer > 0.0],
+        );
+
+        let isotropic = |w_lag: f64, l_eff_mpc: f64, inv_i: f64| DomainInput {
+            w_lagrangian: w_lag,
+            i_av: inv_i,
+            ii_av: (inv_i * inv_i) / 3.0,
+            iii_av: (inv_i * inv_i * inv_i) / 27.0,
+            sigma_v_kms: 0.0,
+            l_eff_mpc,
+        };
+        (
+            bmesh,
+            vec![
+                isotropic(w0, l0, inv_i_inner),
+                isotropic(w1, l1, inv_i_outer),
+            ],
+        )
+    }
+
+    #[test]
+    fn test_tetpm_direct_homogeneous_eds_identity() {
+        let n_grid = 8usize;
+        let box_size = 64.0_f64;
+        let d_part = 2usize;
+        let nb = d_part * d_part * d_part;
+        let a_init = 0.1_f64;
+        let h0_inv_gyr = 70.0 * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0_inv_gyr;
+
+        let init_i = vec![0.0_f64; nb];
+        let bmesh = LagrangianBoundaryMesh::from_cubic_partition(n_grid, box_size, d_part, &init_i);
+        let w_unif = 1.0 / (nb as f64);
+        let l_eff = box_size / (d_part as f64);
+        let dom_inputs = vec![
+            DomainInput {
+                w_lagrangian: w_unif,
+                i_av: 0.0,
+                ii_av: 0.0,
+                iii_av: 0.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: l_eff,
+            };
+            nb
+        ];
+
+        let mut tracker = DomainTracker::new(
+            "tetpm_eds_id".to_string(),
+            d_part,
+            bmesh,
+            &dom_inputs,
+            a_init,
+            h0_inv_gyr,
+            box_size,
+        );
+
+        let a_box = 0.5_f64;
+        let t_gyr = t_eds_from_a(a_box, t1_gyr);
+        let h_box = h0_inv_gyr / a_box.powf(1.5);
+        let pos = tracker.boundary_mesh.q_lagrangian.clone();
+        let vel = vec![[0.0_f64; 3]; pos.len()];
+
+        let states = tracker
+            .boundary_mesh
+            .evaluate_basins_tetpm(&pos, &vel, a_box);
+        advance_tracker_to_time(
+            &mut tracker,
+            Some(&states),
+            "Phase2_TetPM_APSD",
+            1,
+            t_gyr,
+            1.0 / a_box - 1.0,
+            a_box,
+            a_box,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            0.0,
+            0,
+            0,
+            0,
+        );
+
+        let rec = tracker.history.last().expect("expected step record");
+        assert!((rec.a_eff - a_box).abs() < 1e-12, "a_eff mismatch: {}", rec.a_eff);
+        assert!(
+            (rec.h_eff_kmsmpc - h_box * KMS_PER_MPCGYR).abs() < 1e-10,
+            "H_eff mismatch: {}",
+            rec.h_eff_kmsmpc
+        );
+        assert!((rec.om_m_eff - 1.0).abs() < 1e-12, "om_m: {}", rec.om_m_eff);
+        assert!(rec.om_r_eff.abs() < 1e-12, "om_r: {}", rec.om_r_eff);
+        assert!(rec.om_q_eff.abs() < 1e-12, "om_q: {}", rec.om_q_eff);
+        assert!((rec.q_eff - 0.5).abs() < 1e-12, "q_eff: {}", rec.q_eff);
+        assert!(rec.sigma_h_kmsmpc.abs() < 1e-12, "sigma_h: {}", rec.sigma_h_kmsmpc);
+    }
+
+    #[test]
+    fn test_tetpm_direct_void_vs_halo_separation_and_hamiltonian() {
+        let n_grid = 8usize;
+        let box_size = 40.0_f64;
+        let a_init = 0.1_f64;
+        let h0_inv_gyr = 70.0 * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0_inv_gyr;
+
+        let (bmesh, dom_inputs) = make_single_cell_cube_partition(n_grid, box_size, -0.02, 0.02);
+        let mut tracker = DomainTracker::new(
+            "tetpm_sep".to_string(),
+            0,
+            bmesh,
+            &dom_inputs,
+            a_init,
+            h0_inv_gyr,
+            box_size,
+        );
+
+        let a_box = 0.4_f64;
+        let t_gyr = t_eds_from_a(a_box, t1_gyr);
+        let h_box = h0_inv_gyr / a_box.powf(1.5);
+        let dx = box_size / (n_grid as f64);
+
+        let mut pos = Vec::with_capacity(tracker.boundary_mesh.q_lagrangian.len());
+        let mut vel = Vec::with_capacity(tracker.boundary_mesh.q_lagrangian.len());
+        let a2 = a_box * a_box;
+
+        for &q in &tracker.boundary_mesh.q_lagrangian {
+            let ix = (q[0] / dx).round() as usize;
+            let iy = (q[1] / dx).round() as usize;
+            let iz = (q[2] / dx).round() as usize;
+            if (2..=6).contains(&ix) && (2..=6).contains(&iy) && (2..=6).contains(&iz) {
+                let p = [
+                    20.0 + 0.65 * (q[0] - 20.0),
+                    20.0 + 0.65 * (q[1] - 20.0),
+                    20.0 + 0.65 * (q[2] - 20.0),
+                ];
+                pos.push(p);
+                // Inward radial peculiar velocity in supercomoving u = a_box^2 dx/dt units
+                vel.push([
+                    -0.15 * a2 * (p[0] - 20.0),
+                    -0.15 * a2 * (p[1] - 20.0),
+                    -0.15 * a2 * (p[2] - 20.0),
+                ]);
+            } else {
+                pos.push(q);
+                vel.push([0.0, 0.0, 0.0]);
+            }
+        }
+
+        let states = tracker
+            .boundary_mesh
+            .evaluate_basins_tetpm(&pos, &vel, a_box);
+        assert!(!states[0].caustic_folded);
+        assert!(!states[1].caustic_folded);
+
+        advance_tracker_to_time(
+            &mut tracker,
+            Some(&states),
+            "Phase2_TetPM_APSD",
+            1,
+            t_gyr,
+            1.0 / a_box - 1.0,
+            a_box,
+            a_box,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            0.0,
+            0,
+            0,
+            0,
+        );
+
+        let rec = tracker.history.last().expect("expected record");
+        assert!(tracker.a_sub[0] < a_box, "Halo must compress below a_box");
+        assert!(tracker.a_sub[1] > a_box, "Outer void must expand above a_box");
+        assert!(
+            tracker.h_sub_kmsmpc[0] < tracker.h_sub_kmsmpc[1],
+            "Compressed inflowing halo must expand slower than void"
+        );
+        assert!(rec.sigma_h_kmsmpc > 0.0);
+        let hamiltonian_sum = rec.om_m_eff + rec.om_r_eff + rec.om_q_eff;
+        assert!(
+            (hamiltonian_sum - 1.0).abs() < 1e-11,
+            "Hamiltonian constraint sum mismatch: {}",
+            hamiltonian_sum
+        );
+    }
+
+    #[test]
+    fn test_tetpm_direct_caustic_fold_smooth_virial_relaxation() {
+        let n_grid = 8usize;
+        let box_size = 40.0_f64;
+        let a_init = 0.1_f64;
+        let h0_inv_gyr = 70.0 * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0_inv_gyr;
+
+        let (bmesh, dom_inputs) = make_single_cell_cube_partition(n_grid, box_size, -0.25, 0.02);
+        let mut tracker = DomainTracker::new(
+            "tetpm_fold".to_string(),
+            0,
+            bmesh,
+            &dom_inputs,
+            a_init,
+            h0_inv_gyr,
+            box_size,
+        );
+
+        let dx = box_size / (n_grid as f64);
+        let n_tot = tracker.boundary_mesh.q_lagrangian.len();
+
+        for step in 1..=5usize {
+            let a_box = 0.25 + 0.05 * (step as f64);
+            let t_gyr = t_eds_from_a(a_box, t1_gyr);
+            let h_box = h0_inv_gyr / a_box.powf(1.5);
+
+            let mut pos = Vec::with_capacity(n_tot);
+            let mut vel = Vec::with_capacity(n_tot);
+            for (id, &q) in tracker.boundary_mesh.q_lagrangian.iter().enumerate() {
+                let ix = (q[0] / dx).round() as usize;
+                let iy = (q[1] / dx).round() as usize;
+                let iz = (q[2] / dx).round() as usize;
+                if (2..=6).contains(&ix) && (2..=6).contains(&iy) && (2..=6).contains(&iz) {
+                    pos.push([20.0 - 0.5 * (q[0] - 20.0), q[1], q[2]]);
+                } else {
+                    pos.push(q);
+                }
+                let f = id as f64;
+                vel.push([
+                    25.0 * f.sin(),
+                    -20.0 * (0.7 * f).cos(),
+                    15.0 * (1.3 * f).sin(),
+                ]);
+            }
+
+            let states = tracker
+                .boundary_mesh
+                .evaluate_basins_tetpm(&pos, &vel, a_box);
+            assert!(states[0].caustic_folded);
+
+            advance_tracker_to_time(
+                &mut tracker,
+                Some(&states),
+                "Phase2_TetPM_APSD",
+                step,
+                t_gyr,
+                1.0 / a_box - 1.0,
+                a_box,
+                a_box,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                500.0,
+                0,
+                0,
+                step,
+            );
+        }
+
+        let rec = tracker.history.last().expect("expected final record");
+        assert!(tracker.is_virialised[0], "Folded halo must enter virial branch");
+        assert!(!tracker.is_virialised[1], "Outer expanding void must stay unfolded");
+        assert!(tracker.a_sub[0].is_finite() && tracker.a_sub[0] > 0.0);
+        assert!(tracker.q_sub_gyr2[0].is_finite() && tracker.q_sub_gyr2[0] > 0.0);
+        assert!(rec.a_eff.is_finite() && rec.q_eff.is_finite());
+        let hamiltonian_sum = rec.om_m_eff + rec.om_r_eff + rec.om_q_eff;
+        assert!(
+            (hamiltonian_sum - 1.0).abs() < 1e-11,
+            "Hamiltonian sum mismatch in virialized mode: {}",
+            hamiltonian_sum
+        );
+    }
+}
+
