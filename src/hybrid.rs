@@ -13,6 +13,7 @@ use crate::apsd::ApsdConfig;
 use crate::boundary::{BasinBoundaryState, LagrangianBoundaryMesh};
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
+use crate::hierarchy::{build_nested_watershed_partition, HierarchicalDomainTracker};
 use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::sheet::PhaseSpaceSheet;
 use crate::vqza_native::{
@@ -83,6 +84,10 @@ pub struct HybridSnapConfig {
     pub z_snap_interval: usize,
     /// Optional path to an existing `.h5` snapshot or checkpoint file to resume from.
     pub restart_from: Option<std::path::PathBuf>,
+    /// Optional explicit domain grid divisions N_D for 3-level BOB26 hierarchy tracking.
+    /// `None` = auto-select divisions N_D from `--domains` with (N_grid / N_D) >= 8 and N_D <= 16.
+    /// `Some(vec![])` = explicitly disabled (`--hier-domains none`).
+    pub hier_domains: Option<Vec<usize>>,
 }
 
 impl Default for HybridSnapConfig {
@@ -92,6 +97,7 @@ impl Default for HybridSnapConfig {
             z_snap_targets: Vec::new(),
             z_snap_interval: 20,
             restart_from: None,
+            hier_domains: None,
         }
     }
 }
@@ -380,7 +386,7 @@ fn export_history_csv(path: &Path, history: &[HybridStepRecord]) -> Result<(), S
 /// Advances all subdomains $\mathcal{F}_k$ in `tracker` from `tracker.prev_t_gyr` to `t_gyr`
 /// via the multi-scale Vlasov-Buchert / BOB26 Raychaudhuri equation coupled to the Gauss-Stokes
 /// boundary states `b_states` (when in Phase 2), and evaluates BOB26 Eqs. (46, 49a-c, 67).
-fn advance_tracker_to_time(
+pub(crate) fn advance_tracker_to_time(
     tracker: &mut DomainTracker,
     b_states: Option<&[BasinBoundaryState]>,
     phase: &'static str,
@@ -957,6 +963,59 @@ pub fn run_hybrid_simulation_with_snapshots(
         mean_halo_scale
     );
 
+    // Initialize independent 3-level BOB26 hierarchy trackers (Box -> Regional Domains D_j -> Nested Watershed Basins)
+    let mut hier_trackers: Vec<HierarchicalDomainTracker> = Vec::new();
+    if snap_cfg.restart_from.is_some() {
+        println!(
+            "  [HIERARCHY NOTICE] Restart mode enabled without hierarchical HDF5 state: skipping 3-level hierarchy trackers."
+        );
+    } else {
+        let mut hier_scales: Vec<usize> = match snap_cfg.hier_domains {
+            Some(ref explicit) => explicit.clone(),
+            None => partitions
+                .iter()
+                .copied()
+                .filter(|&d| d >= 1 && d <= 16 && n_grid % d == 0 && (n_grid / d) >= 8)
+                .collect(),
+        };
+        let mut seen = Vec::with_capacity(hier_scales.len());
+        hier_scales.retain(|&d| {
+            if seen.contains(&d) {
+                false
+            } else {
+                seen.push(d);
+                true
+            }
+        });
+
+        for d in hier_scales {
+            if n_grid % d != 0 {
+                return Err(format!(
+                    "Hierarchical domain scale {} does not divide grid resolution {}",
+                    d, n_grid
+                ));
+            }
+            let cpd = n_grid / d;
+            let reg_cells = cpd * cpd * cpd;
+            let min_sub_cells = (reg_cells / 64).clamp(4, 32);
+            let nested_part = build_nested_watershed_partition(
+                &sheet,
+                &cells_init,
+                &ws_part,
+                d,
+                min_sub_cells,
+            );
+            let n_reg = nested_part.n_regions;
+            let n_sub = nested_part.n_subbasins;
+            let ht = HierarchicalDomainTracker::new(nested_part, a_start, h0_inv_gyr, box_size);
+            println!(
+                "  Initialized tracker {:>9}: {:4} regions x nested ({:6} sub-basins, min_sub={}) | L_D = {:6.2} Mpc/h_eff",
+                ht.label, n_reg, n_sub, min_sub_cells, ht.l_dom_mpch
+            );
+            hier_trackers.push(ht);
+        }
+    }
+
     // Track which target redshifts in `--z-snap` have already been saved
     let mut z_snap_done = vec![false; snap_cfg.z_snap_targets.len()];
 
@@ -1036,6 +1095,21 @@ pub fn run_hybrid_simulation_with_snapshots(
                 0,
                 0,
             );
+            for ht in &mut hier_trackers {
+                ht.advance_to_time(
+                    None,
+                    "Phase1_AnalyticRZA",
+                    0,
+                    t_curr_gyr,
+                    z_curr,
+                    a_curr,
+                    a_curr,
+                    0.0,
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
 
         // Advance sheet coordinates and velocities analytically to exact a_switch
@@ -1215,6 +1289,21 @@ pub fn run_hybrid_simulation_with_snapshots(
             diag.apsd_sub_tets,
             diag.inverted_tets,
         );
+        for ht in &mut hier_trackers {
+            ht.advance_to_time(
+                Some((&sim.pos, &sim.vel)),
+                "Phase2_TetPM_APSD",
+                step,
+                diag.t_cosmic_gyr,
+                z_curr,
+                a_eds,
+                diag.a_d,
+                diag.max_velocity_kms,
+                diag.apsd_refined_tets,
+                diag.apsd_sub_tets,
+                diag.inverted_tets,
+            );
+        }
 
         let is_final = diag.a_d >= a_target - 1e-6 || step == max_steps;
         if step % 10 == 0 || step == start_step || is_final {
@@ -1301,6 +1390,15 @@ pub fn run_hybrid_simulation_with_snapshots(
             }
             let ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
             export_history_csv(&ws_path, &ws_tracker.history)?;
+            for ht in &hier_trackers {
+                let h_hist_path =
+                    out_dir.join(format!("{}_hier_dom{}_history.csv", tag, ht.d_size));
+                ht.write_history_csv(&h_hist_path)?;
+                let flat_match = trackers.iter().find(|t| t.d_size == ht.d_size);
+                let h_reg_path =
+                    out_dir.join(format!("{}_hier_dom{}_regions_latest.csv", tag, ht.d_size));
+                ht.write_regions_comparison_csv(&h_reg_path, flat_match)?;
+            }
 
             println!(
                 "  [HDF5 CHECKPOINT] Updated restart state at Step {:04} (z = {:.3}) -> {:?}",
@@ -1337,6 +1435,28 @@ pub fn run_hybrid_simulation_with_snapshots(
         ws_tracker.a_d_curr,
         ws_path
     );
+
+    for ht in &hier_trackers {
+        let h_hist_path = out_dir.join(format!("{}_hier_dom{}_history.csv", tag, ht.d_size));
+        ht.write_history_csv(&h_hist_path)?;
+        let flat_match = trackers.iter().find(|t| t.d_size == ht.d_size);
+        let h_reg_path = out_dir.join(format!("{}_hier_dom{}_regions_z0.csv", tag, ht.d_size));
+        ht.write_regions_comparison_csv(&h_reg_path, flat_match)?;
+        if let Some(last) = ht.history.last() {
+            println!(
+                " 3-Level Hierarchy (hier_dom{:>2}, L_D = {:5.1} Mpc/h_eff, {} regions -> {} basins): a_eff = {:.4} | Om_Q(intra/inter) = {:.3}/{:.3} | f_acc = {:.1}% | saved to: {:?}",
+                ht.d_size,
+                ht.l_dom_mpch,
+                last.n_regions,
+                last.n_subbasins_tot,
+                last.a_eff_hier,
+                last.om_q_intra,
+                last.om_q_inter,
+                100.0 * last.frac_regions_accelerating,
+                h_hist_path
+            );
+        }
+    }
 
     let primary = trackers
         .iter()

@@ -39,7 +39,7 @@ fn print_usage() {
     println!("                                              Full publication pipeline: Kuhn, DTFE check, watershed, VQZA & light-cone");
     println!("  --tetpm <ic_dir> <out_dir> <tag> [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]");
     println!("                                              Run dynamic phase-space sheet TetPM simulation with closed-loop Buchert cosmology");
-    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]");
+    println!("  --hybrid <ic_dir> <out_dir> <tag> [z_switch] [steps] [box_size] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--hier-domains N1,N2|none] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]");
     println!("                                              Run Hybrid pipeline: Phase 1 (analytic RZA to z_switch) + Phase 2 (TetPM APSD to z=0)");
     println!("  --bench-all <out_dir> [ic_dir] [ramses_log] Run full 4-benchmark suite and export publication CSVs");
     println!("  --bench-zeldovich <out_dir> [n_grid] [steps] Run Benchmark 1 (1D Zel'dovich Pancake collapse)");
@@ -1524,11 +1524,26 @@ fn parse_snap_config(args: &[String]) -> phase_scalav::hybrid::HybridSnapConfig 
     let restart_from =
         parse_flag_value::<String>(args, &["--restart"]).map(std::path::PathBuf::from);
 
+    let hier_domains: Option<Vec<usize>> =
+        parse_flag_value::<String>(args, &["--hier-domains"]).map(|s| {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.is_empty() {
+                Vec::new()
+            } else {
+                trimmed
+                    .split(',')
+                    .filter_map(|x| x.trim().parse::<usize>().ok())
+                    .filter(|&d| d >= 1)
+                    .collect()
+            }
+        });
+
     phase_scalav::hybrid::HybridSnapConfig {
         save_interval,
         z_snap_targets,
         z_snap_interval,
         restart_from,
+        hier_domains,
     }
 }
 
@@ -1661,7 +1676,7 @@ fn main() {
         "--hybrid" => {
             if args.len() < 5 {
                 eprintln!(
-                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]"
+                    "Usage: phase-scalav --hybrid <ic_dir> <out_dir> <tag> [z_switch] [n_steps] [box_size_mpc] [--enable-apsd [thresh] [depth] | --no-apsd] [--domains N] [--hier-domains N1,N2|none] [--save-interval N] [--z-snap z1,z2,...] [--z-snap-interval N] [--restart <file.h5>]"
                 );
                 return;
             }
