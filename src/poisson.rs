@@ -279,21 +279,13 @@ impl PoissonSolver3D {
         (phi_real, gx_real, gy_real, gz_real)
     }
 
-    /// Trilinearly interpolates grid vector force field `(gx, gy, gz)` to an arbitrary
-    /// periodic coordinate `pos = [x, y, z] \in [0, box_size)^3`.
+    /// Computes periodic 8-corner trilinear (CIC) grid indices and weights for `pos \in [0, box_size)^3`.
     #[inline]
-    pub fn interpolate_force_at(
-        &self,
-        gx: &[f64],
-        gy: &[f64],
-        gz: &[f64],
-        pos: [f64; 3],
-    ) -> [f64; 3] {
+    fn trilinear_stencil(&self, pos: [f64; 3]) -> ([usize; 8], [f64; 8]) {
         let n = self.n_grid;
         let l = self.box_size;
         let inv_dx = (n as f64) / l;
 
-        // Periodic wrapping into [0, box_size)
         let rx = pos[0].rem_euclid(l);
         let ry = pos[1].rem_euclid(l);
         let rz = pos[2].rem_euclid(l);
@@ -314,27 +306,64 @@ impl PoissonSolver3D {
         let ty = fy - fy.floor();
         let tz = fz - fz.floor();
 
-        let w000 = (1.0 - tx) * (1.0 - ty) * (1.0 - tz);
-        let w001 = (1.0 - tx) * (1.0 - ty) * tz;
-        let w010 = (1.0 - tx) * ty * (1.0 - tz);
-        let w011 = (1.0 - tx) * ty * tz;
-        let w100 = tx * (1.0 - ty) * (1.0 - tz);
-        let w101 = tx * (1.0 - ty) * tz;
-        let w110 = tx * ty * (1.0 - tz);
-        let w111 = tx * ty * tz;
+        let indices = [
+            idx3d(ix0, iy0, iz0, n),
+            idx3d(ix0, iy0, iz1, n),
+            idx3d(ix0, iy1, iz0, n),
+            idx3d(ix0, iy1, iz1, n),
+            idx3d(ix1, iy0, iz0, n),
+            idx3d(ix1, iy0, iz1, n),
+            idx3d(ix1, iy1, iz0, n),
+            idx3d(ix1, iy1, iz1, n),
+        ];
 
-        let interp = |f: &[f64]| -> f64 {
-            w000 * f[idx3d(ix0, iy0, iz0, n)]
-                + w001 * f[idx3d(ix0, iy0, iz1, n)]
-                + w010 * f[idx3d(ix0, iy1, iz0, n)]
-                + w011 * f[idx3d(ix0, iy1, iz1, n)]
-                + w100 * f[idx3d(ix1, iy0, iz0, n)]
-                + w101 * f[idx3d(ix1, iy0, iz1, n)]
-                + w110 * f[idx3d(ix1, iy1, iz0, n)]
-                + w111 * f[idx3d(ix1, iy1, iz1, n)]
-        };
+        let weights = [
+            (1.0 - tx) * (1.0 - ty) * (1.0 - tz),
+            (1.0 - tx) * (1.0 - ty) * tz,
+            (1.0 - tx) * ty * (1.0 - tz),
+            (1.0 - tx) * ty * tz,
+            tx * (1.0 - ty) * (1.0 - tz),
+            tx * (1.0 - ty) * tz,
+            tx * ty * (1.0 - tz),
+            tx * ty * tz,
+        ];
 
-        [interp(gx), interp(gy), interp(gz)]
+        (indices, weights)
+    }
+
+    #[inline]
+    fn sample_stencil(field: &[f64], indices: &[usize; 8], weights: &[f64; 8]) -> f64 {
+        indices
+            .iter()
+            .zip(weights.iter())
+            .map(|(&idx, &w)| w * field[idx])
+            .sum()
+    }
+
+    /// Trilinearly interpolates a periodic 3D scalar field (such as gravitational potential `phi_grid`)
+    /// to an arbitrary coordinate `pos = [x, y, z] \in [0, box_size)^3`.
+    #[inline]
+    pub fn interpolate_scalar_at(&self, field: &[f64], pos: [f64; 3]) -> f64 {
+        let (indices, weights) = self.trilinear_stencil(pos);
+        Self::sample_stencil(field, &indices, &weights)
+    }
+
+    /// Trilinearly interpolates grid vector force field `(gx, gy, gz)` to an arbitrary
+    /// periodic coordinate `pos = [x, y, z] \in [0, box_size)^3`.
+    #[inline]
+    pub fn interpolate_force_at(
+        &self,
+        gx: &[f64],
+        gy: &[f64],
+        gz: &[f64],
+        pos: [f64; 3],
+    ) -> [f64; 3] {
+        let (indices, weights) = self.trilinear_stencil(pos);
+        [
+            Self::sample_stencil(gx, &indices, &weights),
+            Self::sample_stencil(gy, &indices, &weights),
+            Self::sample_stencil(gz, &indices, &weights),
+        ]
     }
 }
 
@@ -396,5 +425,19 @@ mod tests {
                 expected_gx
             );
         }
+
+        // Verify scalar interpolation agrees identically with force potential slope at off-grid point
+        let dx = box_size / (n as f64);
+        let p_test = [3.4 * dx, 1.2 * dx, 5.7 * dx];
+        let phi_interp = solver.interpolate_scalar_at(&phi, p_test);
+        let expected_interp =
+            -(amp / (k_phys * k_phys)) * (k_phys * (p_test[0] + 0.5 * dx)).cos();
+        assert!(
+            (phi_interp - expected_interp).abs() < 5e-4,
+            "Interpolated potential {} != analytical {}",
+            phi_interp,
+            expected_interp
+        );
     }
 }
+

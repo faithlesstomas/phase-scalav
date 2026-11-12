@@ -4,8 +4,9 @@
 //! without Eulerian grid projection, without branch-cut ambiguity on T^3, and without
 //! multi-stream |det(DX)| interior volume overcounting.
 
-use rayon::prelude::*;
+use crate::poisson::PoissonSolver3D;
 use crate::watershed::WatershedPartition;
+use rayon::prelude::*;
 
 /// Oriented boundary triangle separating `basin_out` (outward normal +dA)
 /// and `basin_in` (outward normal -dA).
@@ -37,7 +38,7 @@ pub struct LagrangianBoundaryMesh {
     pub vertex_basin_id: Vec<usize>,
 }
 
-/// Evaluated kinematic and volumetric state of a single Lagrangian domain at time t.
+/// Evaluated kinematic, volumetric, and virial state of a single Lagrangian domain at time t.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BasinBoundaryState {
     /// Positive-clamped Eulerian comoving volume `V_D = max(v_raw_signed, 1e-6 * v_lag)`.
@@ -52,12 +53,28 @@ pub struct BasinBoundaryState {
     pub q_kin: f64,
     /// Internal velocity dispersion scalar Pi_D = (1/3) (<v^2>_D - |<v>_D|^2).
     pub pi_disp: f64,
+    /// Full 3D physical peculiar velocity dispersion tensor Pi_ij [(Mpc/Gyr)^2]
+    /// measured around the subdomain mean peculiar velocity: (<u_i u_j> - <u_i><u_j>) / a_box^2.
+    pub pi_tensor: [[f64; 3]; 3],
+    /// Dimensionless triaxial dispersion anisotropy beta_aniso in [0, 1] from traceless Pi_tilde_ij.
+    pub pi_aniso: f64,
+    /// Specific internal physical kinetic energy K_k / M_k [(Mpc/Gyr)^2] relative to subdomain CM
+    /// (combining Hubble flow H_box * dR + peculiar velocity dv_pec).
+    pub kinetic_energy_spec: f64,
+    /// Specific gravitational binding/Clausius potential energy W_k / M_k [(Mpc/Gyr)^2]
+    /// from live Poisson forces + smooth background density (gauge-invariant on T^3).
+    pub potential_energy_spec: f64,
+    /// Live local virial ratio 2K_k / |W_k| (`0.0` when `potential_energy_spec >= 0`).
+    pub virial_ratio_2k_w: f64,
+    /// Mean gravitational potential depth <Phi_phys>_k - <Phi_phys>_{boundary D_k} [(Mpc/Gyr)^2]
+    /// evaluated from `TetPmSimulation::last_phi_grid` (negative inside bound wells).
+    pub phi_well_depth: f64,
     /// Fraction of the domain's Lagrangian boundary area whose triangles have flipped outward
     /// orientation (`(dx_ab x dx_ac) . (dq_ab x dq_ac) < 0`).
     pub folded_area_frac: f64,
     /// True when the signed Eulerian volume dropped below `1e-6 * v_lag` (multi-stream fold);
     /// singular boundary-averaged invariants (`i_av`, `ii_av`, `iii_av`, `q_kin`) are zeroed
-    /// while `pi_disp` remains live for virial relaxation.
+    /// while `pi_disp` and virial observables remain live for virial relaxation.
     pub caustic_folded: bool,
 }
 
@@ -390,15 +407,22 @@ impl LagrangianBoundaryMesh {
                 },
             );
 
-        // Internal Lagrangian velocity dispersion Pi_k = (1/3)(<v^2>_k - |<v>_k|^2)
-        let mut v_stats = vec![[0.0_f64; 5]; nb];
+        // Internal Lagrangian velocity dispersion tensor Pi_ij = <v_i v_j>_k - <v_i>_k <v_j>_k
+        // Accumulate [cnt, ux, uy, uz, uxx, uxy, uxz, uyy, uyz, uzz] per basin.
+        let mut v_stats = vec![[0.0_f64; 10]; nb];
         for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
             let u = vel[v_idx];
-            v_stats[b_id][0] += 1.0;
-            v_stats[b_id][1] += u[0];
-            v_stats[b_id][2] += u[1];
-            v_stats[b_id][3] += u[2];
-            v_stats[b_id][4] += u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+            let s = &mut v_stats[b_id];
+            s[0] += 1.0;
+            s[1] += u[0];
+            s[2] += u[1];
+            s[3] += u[2];
+            s[4] += u[0] * u[0];
+            s[5] += u[0] * u[1];
+            s[6] += u[0] * u[2];
+            s[7] += u[1] * u[1];
+            s[8] += u[1] * u[2];
+            s[9] += u[2] * u[2];
         }
 
         let s1 = unit_scale;
@@ -422,7 +446,7 @@ impl LagrangianBoundaryMesh {
 
                 // Zero singular boundary flux derivatives once the domain volume collapses across
                 // a multi-stream caustic (preventing 1 / 1e-12 numerical spikes), while preserving
-                // live particle velocity dispersion Pi_k for smooth virial relaxation.
+                // live particle velocity dispersion Pi_ij for smooth virial relaxation.
                 let (i_av, ii_av, iii_av, q_kin) = if caustic_folded {
                     (0.0, 0.0, 0.0, 0.0)
                 } else {
@@ -434,12 +458,7 @@ impl LagrangianBoundaryMesh {
                     (i_av, ii_av, iii_av, q_kin)
                 };
 
-                let cnt = v_stats[k][0].max(1.0);
-                let vx_m = v_stats[k][1] / cnt;
-                let vy_m = v_stats[k][2] / cnt;
-                let vz_m = v_stats[k][3] / cnt;
-                let v2_m = v_stats[k][4] / cnt;
-                let pi_disp = ((v2_m - (vx_m * vx_m + vy_m * vy_m + vz_m * vz_m)).max(0.0)) / 3.0;
+                let (pi_tensor, pi_disp, pi_aniso) = compute_pi_tensor_and_aniso(&v_stats[k]);
 
                 BasinBoundaryState {
                     volume: vol,
@@ -449,6 +468,12 @@ impl LagrangianBoundaryMesh {
                     iii_av,
                     q_kin,
                     pi_disp,
+                    pi_tensor,
+                    pi_aniso,
+                    kinetic_energy_spec: 0.0,
+                    potential_energy_spec: 0.0,
+                    virial_ratio_2k_w: 0.0,
+                    phi_well_depth: 0.0,
                     folded_area_frac,
                     caustic_folded,
                 }
@@ -462,7 +487,7 @@ impl LagrangianBoundaryMesh {
     /// Converts `u` derivatives into cosmic-time peculiar gradients `d(dx_i/dt)/dx_j` via
     /// `unit_scale = 1.0 / a_box^2`, returning peculiar `<I>`, `<II>`, `<III>`, and the
     /// Hubble-invariant kinematical backreaction `Q_k = 2*<II> - (2/3)*<I>^2`.
-    /// Raw particle dispersion `pi_disp` remains in squared `vel` units (`u^2`).
+    /// Raw particle dispersion `pi_disp` and `pi_tensor` remain in squared `vel` units (`u^2`).
     pub fn evaluate_basins_tetpm(
         &self,
         pos: &[[f64; 3]],
@@ -472,6 +497,202 @@ impl LagrangianBoundaryMesh {
         let a_safe = a_box.abs().max(1e-8);
         self.evaluate_basins(pos, vel, 1.0 / (a_safe * a_safe))
     }
+
+    /// Evaluates boundary kinematics together with Stage 4 physical virial energetics (`K`, `W`,
+    /// `2K/|W|`), local Poisson potential well depth `phi_well_depth`, and the 3D dispersion
+    /// tensor `pi_tensor` + deviatoric triaxial anisotropy `pi_aniso`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_basins_tetpm_with_virial(
+        &self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: &[[f64; 3]],
+        phi_grid: &[f64],
+        poisson: &PoissonSolver3D,
+        a_box: f64,
+        h_box_inv_gyr: f64,
+        h0_inv_gyr: f64,
+        omega_m: f64,
+    ) -> Vec<BasinBoundaryState> {
+        let mut states = self.evaluate_basins_tetpm(pos, vel, a_box);
+        if pos.len() != vel.len() || forces.len() != pos.len() || phi_grid.is_empty() {
+            return states;
+        }
+
+        let nb = self.n_basins;
+        let l = self.box_size;
+        let inv_l = 1.0 / l;
+        let a_safe = a_box.abs().max(1e-8);
+        let a2 = a_safe * a_safe;
+        let h_a = h_box_inv_gyr * a_safe;
+        let h02_om_inv_a = (h0_inv_gyr * h0_inv_gyr) * omega_m / a_safe;
+
+        // Collect interior vertex lists per basin; fall back to boundary face vertices when a
+        // tiny (e.g. 1-cell) domain owns fewer than 4 vertices so tensor variance stays non-zero.
+        let mut basin_verts = vec![Vec::<usize>::new(); nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            basin_verts[b_id].push(v_idx);
+        }
+        let need_face_fallback: Vec<bool> = basin_verts.iter().map(|v| v.len() < 4).collect();
+        let mut bnd_face_sums = vec![[0.0_f64; 2]; nb]; // [weighted_phi_sum, weight_sum]
+
+        // Trilinear Poisson potential at every particle position once in parallel.
+        let phi_vert: Vec<f64> = pos
+            .par_iter()
+            .map(|&p| poisson.interpolate_scalar_at(phi_grid, p))
+            .collect();
+
+        for f in &self.faces {
+            let p0 = pos[f.v[0]];
+            let e1 = min_image_vec(p0, pos[f.v[1]], l, inv_l);
+            let e2 = min_image_vec(p0, pos[f.v[2]], l, inv_l);
+            let cr = cross(e1, e2);
+            let area = 0.5 * dot(cr, cr).sqrt().max(1e-18);
+            let phi_face = (phi_vert[f.v[0]] + phi_vert[f.v[1]] + phi_vert[f.v[2]]) / 3.0;
+            for b in [f.basin_out, f.basin_in] {
+                if b < nb {
+                    bnd_face_sums[b][0] += phi_face * area;
+                    bnd_face_sums[b][1] += area;
+                    if need_face_fallback[b] {
+                        basin_verts[b].extend_from_slice(&f.v);
+                    }
+                }
+            }
+        }
+        for (k, verts) in basin_verts.iter_mut().enumerate() {
+            if need_face_fallback[k] {
+                verts.sort_unstable();
+                verts.dedup();
+            }
+        }
+
+        states
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(k, st)| {
+                let verts = &basin_verts[k];
+                if verts.is_empty() {
+                    return;
+                }
+                let n = verts.len() as f64;
+                let anchor = pos[verts[0]];
+
+                let mut dp_sum = [0.0_f64; 3];
+                let mut u_sum = [0.0_f64; 3];
+                let mut g_sum = [0.0_f64; 3];
+                let mut phi_sum = 0.0_f64;
+                let mut v_stat = [0.0_f64; 10];
+
+                for &v in verts {
+                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
+                    let u = vel[v];
+                    let g = forces[v];
+                    for d in 0..3 {
+                        dp_sum[d] += dp[d];
+                        u_sum[d] += u[d];
+                        g_sum[d] += g[d];
+                    }
+                    phi_sum += phi_vert[v];
+                    v_stat[0] += 1.0;
+                    v_stat[1] += u[0];
+                    v_stat[2] += u[1];
+                    v_stat[3] += u[2];
+                    v_stat[4] += u[0] * u[0];
+                    v_stat[5] += u[0] * u[1];
+                    v_stat[6] += u[0] * u[2];
+                    v_stat[7] += u[1] * u[1];
+                    v_stat[8] += u[1] * u[2];
+                    v_stat[9] += u[2] * u[2];
+                }
+
+                let dp_cm = [dp_sum[0] / n, dp_sum[1] / n, dp_sum[2] / n];
+                let u_cm = [u_sum[0] / n, u_sum[1] / n, u_sum[2] / n];
+                let g_cm = [g_sum[0] / n, g_sum[1] / n, g_sum[2] / n];
+                let phi_in_mean = phi_sum / n;
+                let phi_bnd_mean = if bnd_face_sums[k][1] > 0.0 {
+                    bnd_face_sums[k][0] / bnd_face_sums[k][1]
+                } else {
+                    phi_in_mean
+                };
+
+                let (pi_tensor, pi_disp, pi_aniso) = compute_pi_tensor_and_aniso(&v_stat);
+                st.pi_tensor = pi_tensor;
+                st.pi_disp = pi_disp;
+                st.pi_aniso = pi_aniso;
+                st.phi_well_depth = (phi_in_mean - phi_bnd_mean) / a2;
+
+                let mut k_sum = 0.0_f64;
+                let mut x_dot_g_sum = 0.0_f64;
+                let mut x2_sum = 0.0_f64;
+
+                for &v in verts {
+                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
+                    let dx_cm = [dp[0] - dp_cm[0], dp[1] - dp_cm[1], dp[2] - dp_cm[2]];
+                    let u = vel[v];
+                    let g = forces[v];
+                    let dv_phys = [
+                        h_a * dx_cm[0] + (u[0] - u_cm[0]) / a_safe,
+                        h_a * dx_cm[1] + (u[1] - u_cm[1]) / a_safe,
+                        h_a * dx_cm[2] + (u[2] - u_cm[2]) / a_safe,
+                    ];
+                    let dg = [g[0] - g_cm[0], g[1] - g_cm[1], g[2] - g_cm[2]];
+
+                    k_sum += 0.5 * dot(dv_phys, dv_phys);
+                    x_dot_g_sum += dot(dx_cm, dg);
+                    x2_sum += dot(dx_cm, dx_cm);
+                }
+
+                let k_spec = k_sum / n;
+                let w_pec = (x_dot_g_sum / n) / a2;
+                let w_bg = -0.5 * h02_om_inv_a * (x2_sum / n);
+                let w_spec = w_pec + w_bg;
+
+                st.kinetic_energy_spec = k_spec;
+                st.potential_energy_spec = w_spec;
+                st.virial_ratio_2k_w = if w_spec < -1e-24 {
+                    (2.0 * k_spec / (-w_spec)).min(99.0)
+                } else {
+                    99.0
+                };
+            });
+
+        states
+    }
+}
+
+/// Computes symmetric velocity covariance matrix `Pi_ij = <u_i u_j> - <u_i><u_j>`,
+/// isotropic trace component `pi_disp = Tr(Pi)/3`, and normalised deviatoric
+/// triaxial anisotropy `beta_aniso = sqrt((3/2) * Tr(S^2) / Tr(Pi)^2)` in `[0, 1]`.
+fn compute_pi_tensor_and_aniso(stat: &[f64; 10]) -> ([[f64; 3]; 3], f64, f64) {
+    let cnt = stat[0];
+    if cnt < 1.5 {
+        return ([[0.0; 3]; 3], 0.0, 0.0);
+    }
+    let inv = 1.0 / cnt;
+    let mx = stat[1] * inv;
+    let my = stat[2] * inv;
+    let mz = stat[3] * inv;
+
+    let cxx = (stat[4] * inv - mx * mx).max(0.0);
+    let cxy = stat[5] * inv - mx * my;
+    let cxz = stat[6] * inv - mx * mz;
+    let cyy = (stat[7] * inv - my * my).max(0.0);
+    let cyz = stat[8] * inv - my * mz;
+    let czz = (stat[9] * inv - mz * mz).max(0.0);
+
+    let tensor = [[cxx, cxy, cxz], [cxy, cyy, cyz], [cxz, cyz, czz]];
+    let tr = cxx + cyy + czz;
+    let pi_disp = (tr / 3.0).max(0.0);
+
+    let pi_aniso = if tr > 1e-30 {
+        let tr_sq = cxx * cxx + cyy * cyy + czz * czz + 2.0 * (cxy * cxy + cxz * cxz + cyz * cyz);
+        let dev_sq = (tr_sq - (tr * tr) / 3.0).max(0.0);
+        (1.5 * dev_sq / (tr * tr)).sqrt().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    (tensor, pi_disp, pi_aniso)
 }
 
 #[cfg(test)]
@@ -654,4 +875,196 @@ mod tests {
         assert_eq!(halo.q_kin, 0.0);
         assert!(halo.pi_disp.is_finite() && halo.pi_disp > 0.0);
     }
+
+    #[test]
+    fn test_pi_tensor_and_anisotropy_regimes() {
+        // 1) Isotropic 3D dispersion -> pi_aniso == 0.0
+        let iso = [100.0, 0.0, 0.0, 0.0, 400.0, 0.0, 0.0, 400.0, 0.0, 400.0];
+        let (t_iso, pi_iso, a_iso) = compute_pi_tensor_and_aniso(&iso);
+        assert!((t_iso[0][0] - 4.0).abs() < 1e-12);
+        assert!((pi_iso - 4.0).abs() < 1e-12);
+        assert!(a_iso < 1e-12, "Expected isotropic anisotropy ~ 0, got {}", a_iso);
+
+        // 2) Axisymmetric 2D filament dispersion -> pi_aniso == 0.5
+        let fil = [100.0, 0.0, 0.0, 0.0, 600.0, 0.0, 0.0, 600.0, 0.0, 0.0];
+        let (_t_fil, pi_fil, a_fil) = compute_pi_tensor_and_aniso(&fil);
+        assert!((pi_fil - 4.0).abs() < 1e-12);
+        assert!((a_fil - 0.5).abs() < 1e-12, "Expected 2D filament anisotropy 0.5, got {}", a_fil);
+
+        // 3) 1D collapsed pancake dispersion -> pi_aniso == 1.0
+        let pan = [100.0, 0.0, 0.0, 0.0, 1200.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (_t_pan, pi_pan, a_pan) = compute_pi_tensor_and_aniso(&pan);
+        assert!((pi_pan - 4.0).abs() < 1e-12);
+        assert!((a_pan - 1.0).abs() < 1e-12, "Expected 1D pancake anisotropy 1.0, got {}", a_pan);
+    }
+
+    #[test]
+    fn test_virial_energy_balance_with_poisson_potential() {
+        use crate::poisson::{GravityUnits, PoissonSolver3D};
+
+        let n_grid = 12usize;
+        let box_size = 12.0_f64;
+        let n_tot = n_grid * n_grid * n_grid;
+        let dx = box_size / (n_grid as f64);
+
+        // Domain 0: inner 4x4x4 cube (64 cells); Domain 1: single 1x1x1 corner cell (tests tiny-basin fallback);
+        // Domain 2: ambient complement.
+        let mut cell_basin_id = vec![2usize; n_tot];
+        let mut counts = [0usize; 3];
+        for ci in 0..n_grid {
+            for cj in 0..n_grid {
+                for ck in 0..n_grid {
+                    let b = if (4..8).contains(&ci) && (4..8).contains(&cj) && (4..8).contains(&ck) {
+                        0
+                    } else if ci == 0 && cj == 0 && ck == 0 {
+                        1
+                    } else {
+                        2
+                    };
+                    cell_basin_id[idx3d(ci, cj, ck, n_grid)] = b;
+                    counts[b] += 1;
+                }
+            }
+        }
+        let w: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            3,
+            cell_basin_id,
+            w,
+            vec![false, false, true],
+        );
+
+        let a_box = 0.5_f64;
+        let h0 = 0.07_f64;
+        let omega_m = 1.0_f64;
+        let h_eds = h0 * a_box.powf(-1.5);
+        let poisson = PoissonSolver3D::new(
+            n_grid,
+            box_size,
+            GravityUnits::Cosmological {
+                h0_inv_gyr: h0,
+                omega_m,
+            },
+        );
+
+        let mut pos = vec![[0.0; 3]; n_tot];
+        let vel_zero = vec![[0.0; 3]; n_tot];
+        for ix in 0..n_grid {
+            for iy in 0..n_grid {
+                for iz in 0..n_grid {
+                    pos[idx3d(ix, iy, iz, n_grid)] = [(ix as f64) * dx, (iy as f64) * dx, (iz as f64) * dx];
+                }
+            }
+        }
+
+        // Case A: Homogeneous unperturbed EdS background -> 2K/|W| == 2.0 (E_spec == 0)
+        let rho_uni = vec![1.0_f64; n_tot];
+        let (phi_uni, gx_uni, gy_uni, gz_uni) = poisson.solve_poisson_and_forces(&rho_uni, a_box, false);
+        let forces_uni: Vec<[f64; 3]> = (0..n_tot).map(|i| [gx_uni[i], gy_uni[i], gz_uni[i]]).collect();
+        let st_uni = bmesh.evaluate_basins_tetpm_with_virial(
+            &pos,
+            &vel_zero,
+            &forces_uni,
+            &phi_uni,
+            &poisson,
+            a_box,
+            h_eds,
+            h0,
+            omega_m,
+        );
+        assert!(st_uni[0].potential_energy_spec < 0.0);
+        assert!(
+            (st_uni[0].virial_ratio_2k_w - 2.0).abs() < 1e-10,
+            "Unperturbed EdS domain must have 2K/|W| = 2.0, got {}",
+            st_uni[0].virial_ratio_2k_w
+        );
+
+        // Case B: Gaussian overdensity centered at (6,6,6) -> bound potential well (phi_well_depth < 0)
+        // and self-bound 2K/|W| ~ 1.0 when internal velocities balance virial |W| and cancel Hubble flow.
+        let mut rho_halo = vec![0.2_f64; n_tot];
+        let mut rho_sum = 0.0_f64;
+        for ix in 0..n_grid {
+            for iy in 0..n_grid {
+                for iz in 0..n_grid {
+                    let cx = (ix as f64 + 0.5) * dx - 6.0;
+                    let cy = (iy as f64 + 0.5) * dx - 6.0;
+                    let cz = (iz as f64 + 0.5) * dx - 6.0;
+                    let r2 = cx * cx + cy * cy + cz * cz;
+                    let val = 0.2 + 80.0 * (-r2 / 3.0).exp();
+                    rho_halo[idx3d(ix, iy, iz, n_grid)] = val;
+                    rho_sum += val;
+                }
+            }
+        }
+        let mean_rho = rho_sum / (n_tot as f64);
+        for v in &mut rho_halo {
+            *v /= mean_rho;
+        }
+        let (phi_halo, gx_h, gy_h, gz_h) = poisson.solve_poisson_and_forces(&rho_halo, a_box, false);
+        let forces_halo: Vec<[f64; 3]> = pos
+            .iter()
+            .map(|&p| poisson.interpolate_force_at(&gx_h, &gy_h, &gz_h, p))
+            .collect();
+
+        // First probe W with zero peculiar velocities, then set isotropic virial velocity magnitude matching |W|.
+        let st_probe = bmesh.evaluate_basins_tetpm_with_virial(
+            &pos,
+            &vel_zero,
+            &forces_halo,
+            &phi_halo,
+            &poisson,
+            a_box,
+            h_eds,
+            h0,
+            omega_m,
+        );
+        let w0_abs = (-st_probe[0].potential_energy_spec).max(1e-12);
+        assert!(st_probe[0].phi_well_depth < 0.0, "Expected negative potential well depth, got {}", st_probe[0].phi_well_depth);
+        assert!(st_probe[0].potential_energy_spec < st_uni[0].potential_energy_spec);
+
+        let v_vir_phys = w0_abs.sqrt(); // so K = 0.5 * v_vir_phys^2 = 0.5 * |W| => 2K/|W| = 1.0
+        let mut vel_vir = vec![[0.0; 3]; n_tot];
+        let h_a2 = h_eds * a_box * a_box;
+        for (i, &p) in pos.iter().enumerate() {
+            // Random-like deterministic orthogonal signs on vertex id for tiny-basin & halo dispersion
+            let sgn0 = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let sgn1 = if (i / 2) % 2 == 0 { 1.0 } else { -1.0 };
+            let sgn2 = if (i / 4) % 2 == 0 { 1.0 } else { -1.0 };
+            let v_pec_x = sgn0 * v_vir_phys / 3.0_f64.sqrt() * a_box;
+            let v_pec_y = sgn1 * v_vir_phys / 3.0_f64.sqrt() * a_box;
+            let v_pec_z = sgn2 * v_vir_phys / 3.0_f64.sqrt() * a_box;
+            // Cancel Hubble flow inside basin 0 relative to (6,6,6)
+            vel_vir[i] = [
+                -h_a2 * (p[0] - 6.0) + v_pec_x,
+                -h_a2 * (p[1] - 6.0) + v_pec_y,
+                -h_a2 * (p[2] - 6.0) + v_pec_z,
+            ];
+        }
+
+        let st_vir = bmesh.evaluate_basins_tetpm_with_virial(
+            &pos,
+            &vel_vir,
+            &forces_halo,
+            &phi_halo,
+            &poisson,
+            a_box,
+            h_eds,
+            h0,
+            omega_m,
+        );
+        assert!(
+            (st_vir[0].virial_ratio_2k_w - 1.0).abs() < 0.25,
+            "Expected virialized halo 2K/|W| near 1.0, got {}",
+            st_vir[0].virial_ratio_2k_w
+        );
+        assert!(
+            st_vir[1].pi_disp > 0.0 && st_vir[1].virial_ratio_2k_w.is_finite(),
+            "Tiny 1-cell basin fallback failed: pi_disp={}, 2K/|W|={}",
+            st_vir[1].pi_disp,
+            st_vir[1].virial_ratio_2k_w
+        );
+    }
 }
+

@@ -66,10 +66,10 @@ In the original hybrid pipeline, after switching from Phase 1 (RZA) to Phase 2 (
 
 ## Stage 4 (P3): Physical Virialisation from 3D Velocity Dispersion Tensor $\Pi_{ij}$ and Potential $\phi$
 
-Current virial support in `hybrid.rs` and `vqza_native.rs` relies on heuristic approximations (clamped `boost` in `[1.0, 1.15]`, hard-coded `DELTA_VIRIAL_EDS` gating, and parameterized `p_disp_term`).
+Heuristic virial boosts (clamped `boost` in `[1.0, 1.15]` and rigid `DELTA_VIRIAL_EDS` gating) have been replaced during Phase 2 `TetpmDirect` runs by live scalar virial energy balance and 3D velocity-dispersion tensor anisotropy measured directly from the evolving `TetPM` N-body state.
 
-- [ ] **4.1 Scalar virial energy balance $2K/|W|$ from `TetPM`**: use gravitational potential `TetPmSimulation::last_phi_grid` and live domain particle velocities to measure the true local virial ratio $2K_k / |W_k|$ instead of clamped heuristic boosts.
-- [ ] **4.2 Full 3D velocity-dispersion tensor $\Pi_{ij}$**: incorporate the measured anisotropic internal dispersion tensor $\Pi_{ij}$ into the local Raychaudhuri momentum balance and kinematic backreaction $Q_k$.
+- [x] **4.1 Scalar virial energy balance $2K/|W|$ from `TetPM`**: added `PoissonSolver3D::interpolate_scalar_at` (`poisson.rs`), `evaluate_basins_tetpm_with_virial` (`boundary.rs`), and Clausius energy balance ($K_k$, $W_k$, $2K_k/|W_k|$, `phi_well_depth`) per domain using `sim.last_phi_grid` and `sim.forces`, replacing clamped heuristic boosts and `DELTA_VIRIAL_EDS` gating with physical gravitational binding & live virial equilibrium scaling (`test_virial_energy_balance_with_poisson_potential`, `src_virial_domains` / `src_mean_virial_2k_w` audit columns).
+- [x] **4.2 Full 3D velocity-dispersion tensor $\Pi_{ij}$**: accumulated the symmetric 3D peculiar velocity covariance tensor `pi_tensor` and normalised deviatoric triaxial anisotropy `pi_aniso` ($\beta_{\mathrm{aniso}} \in [0, 1]$, with tiny-basin face-vertex fallback for 1-cell TWD basins) and coupled $f_{\mathrm{iso}} = 1 - \beta_{\mathrm{aniso}}^2/3$ into post-collapse equilibrium radius $a_{\mathrm{vir}}$ and $Q_k^{\mathrm{eff}}$ (`test_pi_tensor_and_anisotropy_regimes`, `test_stage4_live_virial_and_anisotropic_pi_tensor`).
 
 ---
 

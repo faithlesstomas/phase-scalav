@@ -279,6 +279,11 @@ pub struct SubdomainRaychaudhuri {
     pub omega_vir: f64,
     pub t_gate: f64,
     pub gate_w: f64,
+    pub pi_trace_pec: f64,
+    pub pi_aniso: f64,
+    pub virial_ratio_2k_w: f64,
+    pub phi_well_depth: f64,
+    pub has_live_virial: bool,
 }
 
 /// Tracks boundary volume and BOB26 scalar averaging history for a given domain partition.
@@ -414,6 +419,11 @@ impl DomainTracker {
                     omega_vir,
                     t_gate,
                     gate_w,
+                    pi_trace_pec: 0.0,
+                    pi_aniso: 0.0,
+                    virial_ratio_2k_w: 2.0,
+                    phi_well_depth: 0.0,
+                    has_live_virial: false,
                 };
                 (sub, a_init, adot_0, addot_0, kin_q_i, curv_r_i)
             })
@@ -663,6 +673,45 @@ struct BoxBuchertAuditRecord {
     src_h_eff_kmsmpc: f64,
     src_q_eff: f64,
     src_om_r_eff: f64,
+    src_virial_domains: usize,
+    src_mean_virial_2k_w: f64,
+    src_mean_pi_aniso: f64,
+}
+
+fn summarize_tracker_virial_state(tracker: &DomainTracker) -> (usize, f64, f64) {
+    let mut vir_cnt = 0usize;
+    let mut w_vir_sum = 0.0_f64;
+    let mut q2kw_vir_sum = 0.0_f64;
+    let mut w_over_sum = 0.0_f64;
+    let mut q2kw_over_sum = 0.0_f64;
+    let mut aniso_sum = 0.0_f64;
+    let mut w_tot = 0.0_f64;
+
+    for (k, sub) in tracker.subdomains.iter().enumerate() {
+        let w = sub.w_lag;
+        w_tot += w;
+        aniso_sum += w * sub.pi_aniso;
+        if tracker.is_virialised[k] {
+            vir_cnt += 1;
+            if sub.has_live_virial {
+                w_vir_sum += w;
+                q2kw_vir_sum += w * sub.virial_ratio_2k_w;
+            }
+        } else if sub.has_live_virial && sub.inv_i <= 0.0 {
+            w_over_sum += w;
+            q2kw_over_sum += w * sub.virial_ratio_2k_w;
+        }
+    }
+
+    let mean_2k_w = if w_vir_sum > 0.0 {
+        q2kw_vir_sum / w_vir_sum
+    } else if w_over_sum > 0.0 {
+        q2kw_over_sum / w_over_sum
+    } else {
+        f64::NAN
+    };
+    let mean_aniso = if w_tot > 0.0 { aniso_sum / w_tot } else { 0.0 };
+    (vir_cnt, mean_2k_w, mean_aniso)
 }
 
 fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> Result<(), String> {
@@ -672,13 +721,13 @@ fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> 
     let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
     writeln!(
         w,
-        "step,t_gyr,z,a_eds,a_box,h_box_kmsmpc,vol_signed_rel_err,vol_abs_ratio,q_signed_gyr2,q_abs_gyr2,q_a2_integral,om_m_box,om_r_box,om_q_box,inverted_tets,twd_a_eff,twd_h_eff_kmsmpc,twd_q_eff,twd_om_r_eff,q_feedback_gyr2,src_a_eff,src_h_eff_kmsmpc,src_q_eff,src_om_r_eff"
+        "step,t_gyr,z,a_eds,a_box,h_box_kmsmpc,vol_signed_rel_err,vol_abs_ratio,q_signed_gyr2,q_abs_gyr2,q_a2_integral,om_m_box,om_r_box,om_q_box,inverted_tets,twd_a_eff,twd_h_eff_kmsmpc,twd_q_eff,twd_om_r_eff,q_feedback_gyr2,src_a_eff,src_h_eff_kmsmpc,src_q_eff,src_om_r_eff,src_virial_domains,src_mean_virial_2k_w,src_mean_pi_aniso"
     )
     .map_err(|e| e.to_string())?;
     for r in rows {
         writeln!(
             w,
-            "{},{:.6e},{:.4},{:.6e},{:.6e},{:.4},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{},{:.6e},{:.4},{:.4},{:.4},{:.6e},{:.6e},{:.4},{:.4},{:.4}",
+            "{},{:.6e},{:.4},{:.6e},{:.6e},{:.4},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{},{:.6e},{:.4},{:.4},{:.4},{:.6e},{:.6e},{:.4},{:.4},{:.4},{},{:.4},{:.4}",
             r.step,
             r.t_gyr,
             r.z,
@@ -702,7 +751,10 @@ fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> 
             r.src_a_eff,
             r.src_h_eff_kmsmpc,
             r.src_q_eff,
-            r.src_om_r_eff
+            r.src_om_r_eff,
+            r.src_virial_domains,
+            r.src_mean_virial_2k_w,
+            r.src_mean_pi_aniso
         )
         .map_err(|e| e.to_string())?;
     }
@@ -849,7 +901,8 @@ pub(crate) fn advance_tracker_to_time(
     let box_vol = tracker.boundary_mesh.box_size.powi(3);
     let nb = tracker.subdomains.len();
 
-    // Update virialization triggers and live N-body velocity dispersion support from TetPM boundary states
+    // Update virialization triggers, live Poisson energetics (2K/|W|), and 3D dispersion tensor
+    // support (Pi_ij anisotropy) from TetPM boundary states.
     let mut use_virial_direct = vec![false; nb];
     if let Some(states) = b_states {
         let inv_a_box = 1.0 / a_box.max(1e-8);
@@ -859,14 +912,27 @@ pub(crate) fn advance_tracker_to_time(
             let sub = &mut tracker.subdomains[k];
             let sigma_v_live = (3.0 * st.pi_disp.max(0.0)).sqrt() * KMS_PER_MPCGYR * inv_a_box;
 
+            sub.pi_trace_pec = (3.0 * st.pi_disp.max(0.0)) * inv_a_box * inv_a_box;
+            sub.pi_aniso = st.pi_aniso;
+            if st.potential_energy_spec.abs() > 0.0 || st.kinetic_energy_spec > 0.0 {
+                sub.virial_ratio_2k_w = st.virial_ratio_2k_w;
+                sub.phi_well_depth = st.phi_well_depth;
+                sub.has_live_virial = true;
+            }
+
             let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
                 let is_compressed = st.v_raw_signed < 0.5 * v_lag;
-                let rho_ratio_live =
-                    (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30));
+                let bound_and_collapsing = if sub.has_live_virial {
+                    st.phi_well_depth < 0.0
+                        && st.potential_energy_spec < 0.0
+                        && st.virial_ratio_2k_w <= 1.35
+                } else {
+                    let rho_ratio_live =
+                        (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30));
+                    rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
+                };
                 st.caustic_folded
-                    || (is_compressed
-                        && (rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
-                            || st.folded_area_frac >= 0.35))
+                    || (is_compressed && (bound_and_collapsing || st.folded_area_frac >= 0.35))
             } else {
                 false
             };
@@ -877,13 +943,11 @@ pub(crate) fn advance_tracker_to_time(
                 && !was_vir
                 && !sub.will_collapse
             {
-                // Latch live collapse scale when 3D tidal infall collapses a subdomain not
-                // flagged by isolated 1D RZA at z_start.
-                sub.a_vir_base = (a_box / DELTA_VIRIAL_EDS.cbrt())
-                    .min(tracker.a_sub[k])
-                    .max(0.5 * a_init);
-                sub.a_turn =
-                    (tracker.a_sub[k] * DELTA_VIRIAL_EDS.cbrt()).max(sub.a_vir_base * 1.2);
+                // Latch live collapse scale from current subdomain contraction when 3D tidal
+                // infall collapses a subdomain not flagged by isolated 1D RZA at z_start.
+                let a_k_curr = tracker.a_sub[k].max(0.5 * a_init);
+                sub.a_turn = a_k_curr.max(0.6 * a_init);
+                sub.a_vir_base = (0.5 * sub.a_turn).max(0.5 * a_init);
                 sub.will_collapse = true;
             }
 
@@ -898,16 +962,30 @@ pub(crate) fn advance_tracker_to_time(
             };
 
             if update_virial {
-                let h_local = match evolution_mode {
-                    DomainEvolutionMode::Rza2 => KMS_PER_MPCGYR / (1.5 * t_gyr.max(0.05)),
-                    DomainEvolutionMode::TetpmDirect => h_box_inv_gyr * KMS_PER_MPCGYR,
-                };
-                let v_hubble = h_local * a_box * sub.l_eff_mpc;
-                let boost =
-                    (1.0 + 0.04 * (sigma_v_live / v_hubble.max(5.0)).powi(2)).clamp(1.0, 1.15);
-                let a_vir = sub.a_vir_base * boost;
-                sub.a_vir_safe = a_vir.min(0.85 * sub.a_turn.max(a_vir * 1.2)).max(0.5 * a_init);
-                sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
+                if sub.has_live_virial && evolution_mode == DomainEvolutionMode::TetpmDirect {
+                    // Stage 4 physical virial equilibrium:
+                    // Combine live Clausius virial ratio (2K/|W|) with triaxial dispersion isotropy
+                    // f_iso = 1 - beta_aniso^2 / 3 (in [2/3, 1]) without arbitrary [1.0, 1.15] clamps.
+                    let q_vir = st.virial_ratio_2k_w.clamp(0.1, 2.0);
+                    let f_iso = (1.0 - (st.pi_aniso * st.pi_aniso) / 3.0).clamp(2.0 / 3.0, 1.0);
+                    let vir_scale = (0.5 + 0.5 * q_vir) * f_iso;
+                    let a_vir = sub.a_vir_base * vir_scale;
+                    sub.a_vir_safe = a_vir
+                        .clamp(0.35 * a_init, 1.25 * sub.a_turn.max(sub.a_vir_base * 1.5));
+                    sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
+                } else {
+                    let h_local = match evolution_mode {
+                        DomainEvolutionMode::Rza2 => KMS_PER_MPCGYR / (1.5 * t_gyr.max(0.05)),
+                        DomainEvolutionMode::TetpmDirect => h_box_inv_gyr * KMS_PER_MPCGYR,
+                    };
+                    let v_hubble = h_local * a_box * sub.l_eff_mpc;
+                    let boost =
+                        (1.0 + 0.04 * (sigma_v_live / v_hubble.max(5.0)).powi(2)).clamp(1.0, 1.15);
+                    let a_vir = sub.a_vir_base * boost;
+                    sub.a_vir_safe =
+                        a_vir.min(0.85 * sub.a_turn.max(a_vir * 1.2)).max(0.5 * a_init);
+                    sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
+                }
             }
         }
     }
@@ -1804,11 +1882,19 @@ pub fn run_hybrid_simulation_with_snapshots(
             first_sc = Some((step, diag.t_cosmic_gyr, z_curr));
         }
 
-        // Update all cubic partition (CLD) trackers via Gauss-Stokes boundary integration or RZA2 ODE
+        // Update all cubic partition (CLD) trackers via Gauss-Stokes + Stage 4 Poisson virial balance
         for tracker in &mut trackers {
-            let b_states = tracker
-                .boundary_mesh
-                .evaluate_basins_tetpm(&sim.pos, &sim.vel, diag.a_d);
+            let b_states = tracker.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                &sim.pos,
+                &sim.vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                diag.a_d,
+                h_box_inv_gyr,
+                sim.h0_inv_gyr,
+                sim.omega_m,
+            );
             advance_tracker_to_time(
                 tracker,
                 Some(&b_states),
@@ -1829,9 +1915,17 @@ pub fn run_hybrid_simulation_with_snapshots(
 
         // Update pure Lagrangian watershed boundary tracker (TWD) when enabled
         if let Some(ref mut ws) = ws_tracker {
-            let ws_b_states = ws
-                .boundary_mesh
-                .evaluate_basins_tetpm(&sim.pos, &sim.vel, diag.a_d);
+            let ws_b_states = ws.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                &sim.pos,
+                &sim.vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                diag.a_d,
+                h_box_inv_gyr,
+                sim.h0_inv_gyr,
+                sim.omega_m,
+            );
             advance_tracker_to_time(
                 ws,
                 Some(&ws_b_states),
@@ -1884,13 +1978,17 @@ pub fn run_hybrid_simulation_with_snapshots(
 
         let v_box = box_size * box_size * box_size;
         let twd_rec_opt = ws_tracker.as_ref().and_then(|w| w.history.last());
-        let src_rec_opt = select_source_tracker(
+        let src_tracker_opt = select_source_tracker(
             &trackers,
             ws_tracker.as_ref(),
             snap_cfg.cosmology_mode,
             snap_cfg.backreaction_source,
-        )
-        .and_then(|t| t.history.last());
+        );
+        let src_rec_opt = src_tracker_opt.and_then(|t| t.history.last());
+        let (src_virial_domains, src_mean_virial_2k_w, src_mean_pi_aniso) = src_tracker_opt
+            .or(ws_tracker.as_ref())
+            .or_else(|| trackers.first())
+            .map_or((0, f64::NAN, 0.0), summarize_tracker_virial_state);
 
         box_audit_rows.push(BoxBuchertAuditRecord {
             step,
@@ -1917,6 +2015,9 @@ pub fn run_hybrid_simulation_with_snapshots(
             src_h_eff_kmsmpc: src_rec_opt.map_or(f64::NAN, |r| r.h_eff_kmsmpc),
             src_q_eff: src_rec_opt.map_or(f64::NAN, |r| r.q_eff),
             src_om_r_eff: src_rec_opt.map_or(f64::NAN, |r| r.om_r_eff),
+            src_virial_domains,
+            src_mean_virial_2k_w,
+            src_mean_pi_aniso,
         });
 
         let is_final = diag.a_d >= a_target - 1e-6 || step == max_steps;
@@ -2474,5 +2575,189 @@ mod tests {
             (vec![8, 16], false)
         );
     }
+
+    #[test]
+    fn test_stage4_live_virial_and_anisotropic_pi_tensor() {
+        use crate::poisson::{GravityUnits, PoissonSolver3D};
+
+        let n_grid = 8usize;
+        let box_size = 40.0_f64;
+        let a_init = 0.1_f64;
+        let h0_inv_gyr = 70.0 * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0_inv_gyr;
+
+        let (bmesh_iso, dom_iso) = make_single_cell_cube_partition(n_grid, box_size, -0.25, 0.02);
+        let (bmesh_aniso, dom_aniso) = make_single_cell_cube_partition(n_grid, box_size, -0.25, 0.02);
+        let mut t_iso = DomainTracker::new(
+            "iso".to_string(),
+            0,
+            bmesh_iso,
+            &dom_iso,
+            a_init,
+            h0_inv_gyr,
+            box_size,
+        );
+        let mut t_aniso = DomainTracker::new(
+            "aniso".to_string(),
+            0,
+            bmesh_aniso,
+            &dom_aniso,
+            a_init,
+            h0_inv_gyr,
+            box_size,
+        );
+
+        let poisson = PoissonSolver3D::new(
+            n_grid,
+            box_size,
+            GravityUnits::Cosmological {
+                h0_inv_gyr,
+                omega_m: 1.0,
+            },
+        );
+        let dx = box_size / (n_grid as f64);
+        let n_tot = n_grid * n_grid * n_grid;
+
+        // Bound Gaussian halo centered at (20, 20, 20)
+        let mut rho = vec![0.3_f64; n_tot];
+        let mut rho_sum = 0.0_f64;
+        for ix in 0..n_grid {
+            for iy in 0..n_grid {
+                for iz in 0..n_grid {
+                    let cx = (ix as f64 + 0.5) * dx - 20.0;
+                    let cy = (iy as f64 + 0.5) * dx - 20.0;
+                    let cz = (iz as f64 + 0.5) * dx - 20.0;
+                    let val = 0.3 + 40.0 * (-(cx * cx + cy * cy + cz * cz) / 36.0).exp();
+                    let id = (ix * n_grid + iy) * n_grid + iz;
+                    rho[id] = val;
+                    rho_sum += val;
+                }
+            }
+        }
+        let mean_rho = rho_sum / (n_tot as f64);
+        for v in &mut rho {
+            *v /= mean_rho;
+        }
+
+        let a_box = 0.25_f64;
+        let h_box = h0_inv_gyr / a_box.powf(1.5);
+        let (phi_grid, gx, gy, gz) = poisson.solve_poisson_and_forces(&rho, a_box, false);
+
+        let mut pos = Vec::with_capacity(n_tot);
+        for &q in &t_iso.boundary_mesh.q_lagrangian {
+            let ix = (q[0] / dx).round() as usize;
+            let iy = (q[1] / dx).round() as usize;
+            let iz = (q[2] / dx).round() as usize;
+            if (2..=6).contains(&ix) && (2..=6).contains(&iy) && (2..=6).contains(&iz) {
+                pos.push([20.0 - 0.5 * (q[0] - 20.0), q[1], q[2]]);
+            } else {
+                pos.push(q);
+            }
+        }
+        let forces: Vec<[f64; 3]> = pos
+            .iter()
+            .map(|&p| poisson.interpolate_force_at(&gx, &gy, &gz, p))
+            .collect();
+
+        // Measure zero-velocity |W| first, then construct equal-K hot states with 2K/|W| >= 1.7:
+        // one isotropic 3D dispersion and one 1D pancake dispersion along x only.
+        let vel_zero = vec![[0.0; 3]; n_tot];
+        let probe = t_iso.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &pos,
+            &vel_zero,
+            &forces,
+            &phi_grid,
+            &poisson,
+            a_box,
+            h_box,
+            h0_inv_gyr,
+            1.0,
+        );
+        let target_v_sq = 1.7 * (-probe[0].potential_energy_spec).max(1e-6);
+        let v_iso_comp = (target_v_sq / 3.0).sqrt() * a_box;
+        let v_pan_comp = target_v_sq.sqrt() * a_box;
+
+        let mut vel_iso = Vec::with_capacity(n_tot);
+        let mut vel_aniso = Vec::with_capacity(n_tot);
+        for &q in &t_iso.boundary_mesh.q_lagrangian {
+            let ix = (q[0] / dx).round() as usize;
+            let iy = (q[1] / dx).round() as usize;
+            let iz = (q[2] / dx).round() as usize;
+            let s0 = if ix % 2 == 0 { 1.0 } else { -1.0 };
+            let s1 = if iy % 2 == 0 { 1.0 } else { -1.0 };
+            let s2 = if iz % 2 == 0 { 1.0 } else { -1.0 };
+            vel_iso.push([s0 * v_iso_comp, s1 * v_iso_comp, s2 * v_iso_comp]);
+            vel_aniso.push([s0 * v_pan_comp, 0.0, 0.0]);
+        }
+
+        for (tracker, vel) in [(&mut t_iso, &vel_iso), (&mut t_aniso, &vel_aniso)] {
+            for step in 1..=2usize {
+                let a_s = a_box + 0.02 * (step as f64 - 1.0);
+                let t_s = t_eds_from_a(a_s, t1_gyr);
+                let h_s = h0_inv_gyr / a_s.powf(1.5);
+                let states = tracker.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                    &pos,
+                    vel,
+                    &forces,
+                    &phi_grid,
+                    &poisson,
+                    a_s,
+                    h_s,
+                    h0_inv_gyr,
+                    1.0,
+                );
+                advance_tracker_to_time(
+                    tracker,
+                    Some(&states),
+                    "Phase2_TetPM_APSD",
+                    step,
+                    t_s,
+                    1.0 / a_s - 1.0,
+                    a_s,
+                    a_s,
+                    h_s,
+                    DomainEvolutionMode::TetpmDirect,
+                    500.0,
+                    0,
+                    0,
+                    step,
+                );
+            }
+        }
+
+        let sub_iso = &t_iso.subdomains[0];
+        let sub_aniso = &t_aniso.subdomains[0];
+        assert!(t_iso.is_virialised[0] && t_aniso.is_virialised[0]);
+        assert!(sub_iso.has_live_virial && sub_aniso.has_live_virial);
+        assert!(
+            sub_iso.pi_aniso < 0.25,
+            "Expected low isotropic pi_aniso, got {}",
+            sub_iso.pi_aniso
+        );
+        assert!(
+            sub_aniso.pi_aniso > 0.85,
+            "Expected high 1D pancake pi_aniso, got {}",
+            sub_aniso.pi_aniso
+        );
+        assert!(
+            sub_iso.a_vir_safe > 1.2 * sub_iso.a_vir_base,
+            "Live 2K/|W| (~1.7) must push a_vir_safe above legacy 1.15 clamp: a_vir_safe={}, base={}",
+            sub_iso.a_vir_safe,
+            sub_iso.a_vir_base
+        );
+        assert!(
+            sub_aniso.a_vir_safe < 0.8 * sub_iso.a_vir_safe,
+            "1D anisotropic Pi_ij (f_iso~2/3) must contract a_vir_safe below isotropic case: aniso={}, iso={}",
+            sub_aniso.a_vir_safe,
+            sub_iso.a_vir_safe
+        );
+        assert!(
+            t_aniso.q_sub_gyr2[0] > t_iso.q_sub_gyr2[0],
+            "Stronger contraction under anisotropic dispersion must raise post-collapse Q_k: aniso={}, iso={}",
+            t_aniso.q_sub_gyr2[0],
+            t_iso.q_sub_gyr2[0]
+        );
+    }
 }
+
 
