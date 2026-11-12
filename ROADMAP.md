@@ -51,9 +51,10 @@ In the original hybrid pipeline, after switching from Phase 1 (RZA) to Phase 2 (
 `run_hybrid_simulation_with_snapshots` previously hardcoded `CosmologyMode::EdS`; `--cosmology` now exposes `ClosedLoopBuchert` so the global simulation expansion rate can respond dynamically to nonlinear backreaction pending the Stage 3.2 post-shell-crossing audit.
 
 - [x] **3.1 Configurable background cosmology mode in `hybrid`**: removed hardcoded `CosmologyMode::EdS`, added `cosmology_mode: CosmologyMode` to `HybridSnapConfig` (also wired into `tetpm` and `box_hubble_inv_gyr`), and exposed `--cosmology eds|closed-loop-buchert` (keeping `eds` default until Stage 3.2 audits `vol.abs()` handling; optional direct feedback from global $Q_{\mathcal{D}}^{\mathrm{TWD}}$ can build on top of Stage 3.2).
-- [ ] **3.2 Audit `q_a2_integral` and Poisson consistency after shell-crossing**:
-  - verify exact $Q_{T^3} \equiv 0$ Stokes cancellation on $T^3$ before shell-crossing and characterize the role of `vol.abs()` after multi-stream tetrahedron inversion in `integrator.rs`,
-  - verify Hamiltonian/energy consistency between the global $(a_{\mathcal{D}}, H_{\mathcal{D}})$ update and Poisson `source_scale` (`poisson.rs`) in unit tests.
+- [x] **3.2 Audit `q_a2_integral` and Poisson consistency after shell-crossing**:
+  - added division-free polynomial cofactor fluxes `eval_tetrahedron_fluxes` (and refactored `eval_tetrahedron`) in `kuhn.rs` to eliminate $O(1/\det^2)$ and $O(1/\det^3)$ catastrophic cancellation near caustic folds (`test_cofactor_invariants_match_linear_velocity_gradient`, `test_caustic_fluxes_remain_accurate_near_and_at_zero_det`),
+  - added `TorusStokesAudit` / `audit_torus_stokes` in `integrator.rs`, confirming that signed fluxes obey exact $Q_{T^3}^{\mathrm{signed}} \equiv 0$ and $\sum V_T = L^3$ both before and after shell crossing, whereas `vol.abs()` inflates folded volume and creates an artificial multi-stream residual once `inverted_tets > 0` (`test_torus_stokes_exact_before_and_signed_after_shell_crossing`),
+  - synchronized `TetPmSimulation::step` using 2nd-order midpoint $(a_{\mathcal{D}}, t_{\mathrm{cosmic}})$ stepping, wired `omega_m` into `hubble_at`/`hubble_inv_gyr` and `om_m`, fed signed `q_signed_gyr2` after the second half-kick, delegated `box_hubble_inv_gyr` to `hubble_inv_gyr`, and verified synchronized Hamiltonian identities and linear EdS plane-wave growth coupling with `poisson.rs` `source_scale` (`test_hamiltonian_and_poisson_source_scale_consistency`).
 
 ---
 

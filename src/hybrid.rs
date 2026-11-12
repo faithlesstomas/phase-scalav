@@ -506,21 +506,75 @@ fn write_hybrid_csv_outputs(
     Ok(())
 }
 
+/// Per-step global torus (T^3) Buchert and multi-stream volume audit record for Phase 2 TetPM runs.
+#[derive(Clone, Copy, Debug)]
+struct BoxBuchertAuditRecord {
+    step: usize,
+    t_gyr: f64,
+    z: f64,
+    a_eds: f64,
+    a_box: f64,
+    h_box_kmsmpc: f64,
+    vol_signed_rel_err: f64,
+    vol_abs_ratio: f64,
+    q_signed_gyr2: f64,
+    q_abs_gyr2: f64,
+    q_a2_integral: f64,
+    om_m_box: f64,
+    om_r_box: f64,
+    om_q_box: f64,
+    inverted_tets: usize,
+    twd_a_eff: f64,
+    twd_h_eff_kmsmpc: f64,
+    twd_q_eff: f64,
+    twd_om_r_eff: f64,
+}
+
+fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    writeln!(
+        w,
+        "step,t_gyr,z,a_eds,a_box,h_box_kmsmpc,vol_signed_rel_err,vol_abs_ratio,q_signed_gyr2,q_abs_gyr2,q_a2_integral,om_m_box,om_r_box,om_q_box,inverted_tets,twd_a_eff,twd_h_eff_kmsmpc,twd_q_eff,twd_om_r_eff"
+    )
+    .map_err(|e| e.to_string())?;
+    for r in rows {
+        writeln!(
+            w,
+            "{},{:.6e},{:.4},{:.6e},{:.6e},{:.4},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{},{:.6e},{:.4},{:.4},{:.4}",
+            r.step,
+            r.t_gyr,
+            r.z,
+            r.a_eds,
+            r.a_box,
+            r.h_box_kmsmpc,
+            r.vol_signed_rel_err,
+            r.vol_abs_ratio,
+            r.q_signed_gyr2,
+            r.q_abs_gyr2,
+            r.q_a2_integral,
+            r.om_m_box,
+            r.om_r_box,
+            r.om_q_box,
+            r.inverted_tets,
+            r.twd_a_eff,
+            r.twd_h_eff_kmsmpc,
+            r.twd_q_eff,
+            r.twd_om_r_eff
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Advances all subdomains $\mathcal{F}_k$ in `tracker` from `tracker.prev_t_gyr` to `t_gyr`
 /// via the multi-scale Vlasov-Buchert / BOB26 Raychaudhuri equation coupled to the Gauss-Stokes
 /// boundary states `b_states` (when in Phase 2), and evaluates BOB26 Eqs. (46, 49a-c, 67).
 #[inline]
 pub(crate) fn box_hubble_inv_gyr(sim: &TetPmSimulation) -> f64 {
-    match sim.cosmology_mode {
-        CosmologyMode::Static => 1.0,
-        CosmologyMode::EdS => (sim.h0_inv_gyr / sim.a_d.powf(1.5)).max(1e-6),
-        CosmologyMode::ClosedLoopBuchert => {
-            let h_eds_sq = (sim.h0_inv_gyr * sim.h0_inv_gyr) / sim.a_d.powi(3);
-            let curv_backreaction_term =
-                sim.q_a2_integral / (3.0 * sim.a_d * sim.a_d).max(1e-16);
-            (h_eds_sq + curv_backreaction_term).max(1e-12).sqrt()
-        }
-    }
+    sim.hubble_inv_gyr()
 }
 
 #[derive(Clone, Copy)]
@@ -1426,6 +1480,8 @@ pub fn run_hybrid_simulation_with_snapshots(
         );
     }
 
+    let mut box_audit_rows: Vec<BoxBuchertAuditRecord> = Vec::new();
+
     for step in start_step..=max_steps {
         if sim.a_d >= 1.0 - 1e-6 {
             println!(
@@ -1507,6 +1563,30 @@ pub fn run_hybrid_simulation_with_snapshots(
             diag.inverted_tets,
         );
 
+        let v_box = box_size * box_size * box_size;
+        let ws_rec_curr = ws_tracker.history.last().unwrap();
+        box_audit_rows.push(BoxBuchertAuditRecord {
+            step,
+            t_gyr: diag.t_cosmic_gyr,
+            z: z_curr,
+            a_eds,
+            a_box: diag.a_d,
+            h_box_kmsmpc: diag.h_d_kmsmpc,
+            vol_signed_rel_err: (diag.total_volume - v_box) / v_box,
+            vol_abs_ratio: diag.vol_abs / v_box,
+            q_signed_gyr2: diag.q_backreaction_gyr2,
+            q_abs_gyr2: diag.q_abs_gyr2,
+            q_a2_integral: diag.q_a2_integral,
+            om_m_box: diag.om_m,
+            om_r_box: diag.om_r,
+            om_q_box: diag.om_q,
+            inverted_tets: diag.inverted_tets,
+            twd_a_eff: ws_rec_curr.a_eff,
+            twd_h_eff_kmsmpc: ws_rec_curr.h_eff_kmsmpc,
+            twd_q_eff: ws_rec_curr.q_eff,
+            twd_om_r_eff: ws_rec_curr.om_r_eff,
+        });
+
         let is_final = diag.a_d >= a_target - 1e-6 || step == max_steps;
         if step % 10 == 0 || step == start_step || is_final {
             let primary = trackers
@@ -1585,8 +1665,10 @@ pub fn run_hybrid_simulation_with_snapshots(
                 Some(&ws_tracker),
             )?;
 
-            // Also flush intermediate TWD + CLD CSV histories & comparison table on every checkpoint
+            // Also flush intermediate TWD + CLD CSV histories, box audit, & comparison table on every checkpoint
             write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, &ws_tracker)?;
+            let audit_path = out_dir.join(format!("{}_box_buchert_audit.csv", tag));
+            export_box_buchert_audit_csv(&audit_path, &box_audit_rows)?;
 
             println!(
                 "  [HDF5 CHECKPOINT] Updated restart state at Step {:04} (z = {:.3}) -> {:?}",
@@ -1604,6 +1686,8 @@ pub fn run_hybrid_simulation_with_snapshots(
     }
 
     write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, &ws_tracker)?;
+    let audit_path = out_dir.join(format!("{}_box_buchert_audit.csv", tag));
+    export_box_buchert_audit_csv(&audit_path, &box_audit_rows)?;
 
     println!("\n---------------- TWD vs CLD Direct Comparison (Final Epoch) ----------------");
     if let Some(twd_last) = ws_tracker.history.last() {

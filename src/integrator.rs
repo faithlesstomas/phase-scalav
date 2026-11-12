@@ -13,8 +13,24 @@ use rayon::prelude::*;
 use std::f64;
 
 use crate::deposit::{compute_tet_volume, unwrap_periodic_tetrahedron, SimplexTet, TetDeposition};
-use crate::kuhn::eval_tetrahedron;
+use crate::kuhn::eval_tetrahedron_fluxes;
 use crate::poisson::{GravityUnits, PoissonSolver3D};
+
+/// Diagnostics comparing exact signed Gauss-Stokes torus closure against
+/// folded `vol.abs()` volume weighting across all tetrahedra on periodic T^3.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TorusStokesAudit {
+    /// Algebraic oriented total volume sum \sum_T V_T (equals box_size^3 on T^3).
+    pub vol_signed: f64,
+    /// Exact signed Buchert backreaction Q_{T^3} (vanishes on T^3 up to rounding noise).
+    pub q_signed_gyr2: f64,
+    /// Multi-stream unsigned volume sum \sum_T |V_T| (exceeds box_size^3 after caustic inversion).
+    pub vol_abs: f64,
+    /// Multi-stream `vol.abs()` backreaction residual caused by sign-flipping negative Jacobians.
+    pub q_abs_gyr2: f64,
+    /// Number of tetrahedra with non-positive Jacobian determinant (`vol_signed <= 0`).
+    pub inverted_tets: usize,
+}
 
 /// Diagnostics returned at each integration step.
 #[derive(Clone, Copy, Debug, Default)]
@@ -27,12 +43,15 @@ pub struct StepDiagnostics {
     pub a_d: f64,
     pub h_d_kmsmpc: f64,
     pub q_backreaction_gyr2: f64,
+    pub q_a2_integral: f64,
     pub om_m: f64,
     pub om_r: f64,
     pub om_q: f64,
     pub max_velocity_kms: f64,
     pub max_accel: f64,
     pub total_volume: f64,
+    pub vol_abs: f64,
+    pub q_abs_gyr2: f64,
     pub apsd_refined_tets: usize,
     pub apsd_sub_tets: usize,
     pub apsd_max_depth: usize,
@@ -68,6 +87,7 @@ pub struct TetPmSimulation {
     pub tau_supercomoving: f64,
     pub step_count: usize,
     pub h0_inv_gyr: f64,
+    pub omega_m: f64,
     pub cosmology_mode: CosmologyMode,
     pub apsd: crate::apsd::ApsdConfig,
     pub last_apsd_stats: crate::apsd::ApsdStats,
@@ -152,6 +172,7 @@ impl TetPmSimulation {
             tau_supercomoving: 0.0,
             step_count: 0,
             h0_inv_gyr,
+            omega_m,
             cosmology_mode,
             apsd,
             last_apsd_stats: Default::default(),
@@ -163,6 +184,40 @@ impl TetPmSimulation {
 
         sim.recompute_forces();
         sim
+    }
+
+    /// Evaluates the instantaneous Hubble expansion rate H_D(a) in Gyr^-1.
+    ///
+    /// Uses `H_bg^2 = H_0^2 * (omega_m / a^3 + (1 - omega_m) / a^2)` (identical to pure
+    /// Einstein-de Sitter `H_0 / a^{3/2}` when `omega_m == 1.0`), plus the integrated
+    /// Buchert backreaction history `(1 / 3 a^2) \int Q_D d(a_D^2)` in `ClosedLoopBuchert`
+    /// mode (BOB26 Eq. 38).
+    #[inline]
+    pub fn hubble_at(&self, a: f64) -> f64 {
+        match self.cosmology_mode {
+            CosmologyMode::Static => 1.0,
+            CosmologyMode::EdS => {
+                let a = a.max(1e-12);
+                let h_bg_sq = self.h0_inv_gyr
+                    * self.h0_inv_gyr
+                    * (self.omega_m / a.powi(3) + (1.0 - self.omega_m) / a.powi(2));
+                h_bg_sq.max(1e-12).sqrt()
+            }
+            CosmologyMode::ClosedLoopBuchert => {
+                let a = a.max(1e-12);
+                let h_bg_sq = self.h0_inv_gyr
+                    * self.h0_inv_gyr
+                    * (self.omega_m / a.powi(3) + (1.0 - self.omega_m) / a.powi(2));
+                let curv_backreaction_term = self.q_a2_integral / (3.0 * a * a);
+                (h_bg_sq + curv_backreaction_term).max(1e-12).sqrt()
+            }
+        }
+    }
+
+    /// Evaluates the current global Hubble expansion rate H_D(a_D) in Gyr^-1.
+    #[inline]
+    pub fn hubble_inv_gyr(&self) -> f64 {
+        self.hubble_at(self.a_d)
     }
 
     /// Evaluates the total volume of the domain by summing all tetrahedra.
@@ -181,6 +236,97 @@ impl TetPmSimulation {
                 v_sum
             })
             .sum()
+    }
+
+    /// Audits global Kuhn simplicial Stokes invariants over periodic T^3 at the current
+    /// synchronized state `(self.pos, self.vel, self.a_d)`.
+    ///
+    /// Computes both:
+    /// - Exact signed algebraic fluxes (`eval_tetrahedron_fluxes`), which satisfy exact
+    ///   discrete Gauss-Stokes cancellation (`vol_signed == box_size^3`, `q_signed_gyr2 == 0`)
+    ///   even after multi-stream shell crossing; and
+    /// - Multi-stream unsigned `vol.abs()` weighting (`vol_abs`, `q_abs_gyr2`), quantifying
+    ///   how sign-flipping negative-Jacobian tetrahedra (`vol_signed <= 0`) inflates folded
+    ///   volume and induces a nonzero `vol.abs()` residual once `inverted_tets > 0`.
+    pub fn audit_torus_stokes(&self) -> TorusStokesAudit {
+        let inv_box = 1.0 / self.box_size;
+        let (vol_signed, i_signed, ii_signed, vol_abs, i_abs, ii_abs, inverted_tets) = self
+            .tets
+            .par_chunks(4096)
+            .map(|chunk| {
+                let mut vs = 0.0_f64;
+                let mut is = 0.0_f64;
+                let mut iis = 0.0_f64;
+                let mut va = 0.0_f64;
+                let mut ia = 0.0_f64;
+                let mut iia = 0.0_f64;
+                let mut local_inv = 0usize;
+
+                for tet in chunk {
+                    let mut p_arr = [[0.0; 3]; 4];
+                    let mut v_arr = [[0.0; 3]; 4];
+                    for (k, &v_idx) in tet.v.iter().enumerate() {
+                        p_arr[k] = self.pos[v_idx];
+                        v_arr[k] = self.vel[v_idx];
+                    }
+                    let (vol_s, f_i, f_ii, _) =
+                        eval_tetrahedron_fluxes(&p_arr, &v_arr, self.box_size, inv_box);
+
+                    vs += vol_s;
+                    is += f_i;
+                    iis += f_ii;
+
+                    if vol_s <= 0.0 {
+                        local_inv += 1;
+                    }
+                    let sign = if vol_s > 0.0 {
+                        1.0
+                    } else if vol_s < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    };
+                    va += vol_s.abs();
+                    ia += sign * f_i;
+                    iia += sign * f_ii;
+                }
+                (vs, is, iis, va, ia, iia, local_inv)
+            })
+            .reduce(
+                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0usize),
+                |a, b| {
+                    (
+                        a.0 + b.0,
+                        a.1 + b.1,
+                        a.2 + b.2,
+                        a.3 + b.3,
+                        a.4 + b.4,
+                        a.5 + b.5,
+                        a.6 + b.6,
+                    )
+                },
+            );
+
+        let inv_a4 = 1.0 / (self.a_d.powi(4).max(1e-16));
+        let q_signed_gyr2 = if vol_signed.abs() > 1e-10 {
+            (2.0 * (ii_signed / vol_signed) - (2.0 / 3.0) * (i_signed / vol_signed).powi(2))
+                * inv_a4
+        } else {
+            0.0
+        };
+        let q_abs_gyr2 = if vol_abs > 1e-10 {
+            (2.0 * (ii_abs / vol_abs) - (2.0 / 3.0) * (i_abs / vol_abs).powi(2)) * inv_a4
+        } else {
+            0.0
+        };
+
+        TorusStokesAudit {
+            vol_signed,
+            q_signed_gyr2,
+            vol_abs,
+            q_abs_gyr2,
+            inverted_tets,
+        }
     }
 
     /// Recomputes the density grid via TetPM deposition and solves the Poisson equation.
@@ -243,12 +389,7 @@ impl TetPmSimulation {
         };
 
         let dtau_cosmo = if self.h0_inv_gyr > 1e-12 {
-            let h_eff = match self.cosmology_mode {
-                CosmologyMode::Static => 1.0,
-                CosmologyMode::EdS | CosmologyMode::ClosedLoopBuchert => {
-                    (self.h0_inv_gyr / self.a_d.powf(1.5)).max(1e-6)
-                }
-            };
+            let h_eff = self.hubble_inv_gyr().max(1e-6);
             0.03 / (self.a_d * self.a_d * h_eff)
         } else {
             2.0
@@ -257,13 +398,13 @@ impl TetPmSimulation {
         dtau_accel.min(dtau_cfl).min(dtau_cosmo).clamp(1e-5, 5.0)
     }
 
-    /// Advances the simulation by one full symplectic Kick-Drift-Kick step with closed-loop Buchert feedback.
+    /// Advances the simulation by one full symplectic Kick-Drift-Kick step with synchronized Buchert diagnostics.
     pub fn step(&mut self, custom_dtau: Option<f64>) -> StepDiagnostics {
         let dtau = custom_dtau.unwrap_or_else(|| self.compute_adaptive_dtau(0.35, 0.8));
         let half_dtau = 0.5 * dtau;
         let l = self.box_size;
 
-        // 1. KICK (first half): u_i += 0.5 * dtau * g_i
+        // 1. KICK (first half): u_i^{n+1/2} = u_i^n + 0.5 * dtau * g_i^n
         self.vel
             .par_iter_mut()
             .zip(&self.forces)
@@ -273,7 +414,7 @@ impl TetPmSimulation {
                 u[2] += half_dtau * g[2];
             });
 
-        // 2. DRIFT: x_i += dtau * u_i (with periodic boundary wrapping on T^3)
+        // 2. DRIFT: x_i^{n+1} = (x_i^n + dtau * u_i^{n+1/2}) mod L
         self.pos
             .par_iter_mut()
             .zip(&self.vel)
@@ -283,100 +424,34 @@ impl TetPmSimulation {
                 p[2] = (p[2] + dtau * u[2]).rem_euclid(l);
             });
 
-        // 3. CLOSED-LOOP BUCHERT COSMOLOGY UPDATE
-        let inv_box = 1.0 / self.box_size;
-        let (vol_curr, mean_i, mean_ii, inv_count_total) = self
-            .tets
-            .par_chunks(4096)
-            .map(|chunk| {
-                let mut v_sum = 0.0_f64;
-                let mut i_sum = 0.0_f64;
-                let mut ii_sum = 0.0_f64;
-                let mut local_inv = 0usize;
-                for tet in chunk {
-                    let mut p_arr = [[0.0; 3]; 4];
-                    let mut v_arr = [[0.0; 3]; 4];
-                    for (k, &v_idx) in tet.v.iter().enumerate() {
-                        p_arr[k] = self.pos[v_idx];
-                        v_arr[k] = self.vel[v_idx];
-                    }
-                    let (vol, inv_i, inv_ii, _) = eval_tetrahedron(&p_arr, &v_arr, self.box_size, inv_box);
-                    if vol <= 0.0 {
-                        local_inv += 1;
-                    }
-                    let v_abs = vol.abs();
-                    v_sum += v_abs;
-                    i_sum += v_abs * inv_i;
-                    ii_sum += v_abs * inv_ii;
-                }
-                (v_sum, i_sum, ii_sum, local_inv)
-            })
-            .reduce(
-                || (0.0, 0.0, 0.0, 0usize),
-                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
-            );
-
-        let inv_a4 = 1.0 / (self.a_d.powi(4).max(1e-16));
-        let q_backreaction = if vol_curr > 1e-10 {
-            (2.0 * (mean_ii / vol_curr) - (2.0 / 3.0) * (mean_i / vol_curr).powi(2)) * inv_a4
-        } else {
-            0.0
-        };
-
-        // Expansion rate according to cosmology mode:
-        // In EdS mode on T^3, boundary flux vanishes so background is exact Einstein-de Sitter.
-        // In ClosedLoopBuchert mode, integrated curvature backreaction is fed back into H_D (BOB26 Eq. 38 & Eq. 11).
-        let h_d_inv_gyr = match self.cosmology_mode {
-            CosmologyMode::Static => 1.0,
-            CosmologyMode::EdS => (self.h0_inv_gyr / self.a_d.powf(1.5)).max(1e-6),
-            CosmologyMode::ClosedLoopBuchert => {
-                let h_eds_sq = (self.h0_inv_gyr * self.h0_inv_gyr) / self.a_d.powi(3);
-                let curv_backreaction_term = self.q_a2_integral / (3.0 * self.a_d * self.a_d).max(1e-16);
-                (h_eds_sq + curv_backreaction_term).max(1e-12).sqrt()
-            }
-        };
-        let h_d_kmsmpc = h_d_inv_gyr * crate::vqza_native::KMS_PER_MPCGYR;
-
-        // Scale factor & cosmic time update according to cosmology mode
+        // 3. BACKGROUND SCALE FACTOR & COSMIC TIME UPDATE (a_n -> a_{n+1}, t_n -> t_{n+1})
+        // Uses 2nd-order midpoint integration of d(ln a)/dtau = a^2 * H_D(a) and dt = a^2 * dtau.
+        self.a_d_prev = self.a_d;
         let dt_gyr = match self.cosmology_mode {
             CosmologyMode::Static => {
                 self.a_d = 1.0;
-                self.a_d_prev = 1.0;
                 self.t_cosmic_gyr += dtau;
                 self.tau_supercomoving += dtau;
                 dtau
             }
-            CosmologyMode::EdS => {
-                let h_eds = (self.h0_inv_gyr / self.a_d.powf(1.5)).max(1e-6);
-                let d_ln_a = (self.a_d * self.a_d * h_eds * dtau).min(0.2);
-                self.a_d_prev = self.a_d;
-                self.a_d *= d_ln_a.exp();
-                let da2 = self.a_d * self.a_d - self.a_d_prev * self.a_d_prev;
-                self.q_a2_integral += 0.5 * (self.q_prev + q_backreaction) * da2;
-                self.q_prev = q_backreaction;
-                let dt = self.a_d * self.a_d * dtau;
-                self.t_cosmic_gyr += dt;
-                self.tau_supercomoving += dtau;
-                dt
-            }
-            CosmologyMode::ClosedLoopBuchert => {
-                let d_ln_a = (self.a_d * self.a_d * h_d_inv_gyr * dtau).min(0.2);
-                self.a_d_prev = self.a_d;
-                self.a_d *= d_ln_a.exp();
-                let da2 = self.a_d * self.a_d - self.a_d_prev * self.a_d_prev;
-                self.q_a2_integral += 0.5 * (self.q_prev + q_backreaction) * da2;
-                self.q_prev = q_backreaction;
-                let dt = self.a_d * self.a_d * dtau;
+            CosmologyMode::EdS | CosmologyMode::ClosedLoopBuchert => {
+                let h_start = self.hubble_at(self.a_d_prev);
+                let d_ln_a_half = (0.5 * self.a_d_prev * self.a_d_prev * h_start * dtau).min(0.1);
+                let a_mid = self.a_d_prev * d_ln_a_half.exp();
+                let h_mid = self.hubble_at(a_mid);
+                let d_ln_a = (a_mid * a_mid * h_mid * dtau).min(0.2);
+                self.a_d = self.a_d_prev * d_ln_a.exp();
+                let dt = a_mid * a_mid * dtau;
                 self.t_cosmic_gyr += dt;
                 self.tau_supercomoving += dtau;
                 dt
             }
         };
 
-        // 4. TETPM DENSITY DEPOSITION & POISSON FORCES AT NEW POSITIONS
+        // 4. TETPM DENSITY DEPOSITION & POISSON FORCES AT SYNCHRONIZED (x^{n+1}, a_{n+1})
         self.recompute_forces();
 
-        // 5. KICK (second half): u_i += 0.5 * dtau * g_i
+        // 5. KICK (second half): u_i^{n+1} = u_i^{n+1/2} + 0.5 * dtau * g_i^{n+1}
         self.vel
             .par_iter_mut()
             .zip(&self.forces)
@@ -387,6 +462,20 @@ impl TetPmSimulation {
             });
 
         self.step_count += 1;
+
+        // 6. SYNCHRONIZED KUHN TORUS STOKES & BUCHERT CLOSURE AT (x^{n+1}, u^{n+1}, a_{n+1})
+        // Uses exact signed fluxes (`q_signed_gyr2`) so discrete Stokes cancellation Q_{T^3} == 0
+        // holds identically before and after multi-stream shell crossing (BOB26 Eq. 38).
+        let stokes = self.audit_torus_stokes();
+        let q_backreaction = stokes.q_signed_gyr2;
+        if !matches!(self.cosmology_mode, CosmologyMode::Static) {
+            let da2 = self.a_d * self.a_d - self.a_d_prev * self.a_d_prev;
+            self.q_a2_integral += 0.5 * (self.q_prev + q_backreaction) * da2;
+            self.q_prev = q_backreaction;
+        }
+
+        let h_d_inv_gyr = self.hubble_inv_gyr();
+        let h_d_kmsmpc = h_d_inv_gyr * crate::vqza_native::KMS_PER_MPCGYR;
 
         let max_vel = self
             .vel
@@ -400,9 +489,13 @@ impl TetPmSimulation {
             .map(|f| (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt())
             .reduce(|| 0.0, f64::max);
 
-        // Buchert Omega parameters from Eq. (11)-(13) in manuscript & BOB26 Eq. (38)-(39):
+        // Buchert Omega parameters synchronized at (a_{n+1}, H_D(a_{n+1})):
         let h_sq = h_d_inv_gyr * h_d_inv_gyr;
-        let om_m = (self.h0_inv_gyr * self.h0_inv_gyr) / (self.a_d_prev.powi(3) * h_sq);
+        let om_m = if matches!(self.cosmology_mode, CosmologyMode::Static) {
+            1.0
+        } else {
+            (self.h0_inv_gyr * self.h0_inv_gyr * self.omega_m) / (self.a_d.powi(3) * h_sq)
+        };
         let om_q = -q_backreaction / (6.0 * h_sq);
         // Emerging spatial Ricci curvature <R>_D(t) = -Q_D(t) - (2 / a_D^2) * \int Q_D d(a_D^2)
         // => Om_R^D = -<R>_D / (6 H_D^2) = 1 - Om_m^D - Om_Q^D
@@ -417,16 +510,19 @@ impl TetPmSimulation {
             a_d: self.a_d,
             h_d_kmsmpc,
             q_backreaction_gyr2: q_backreaction,
+            q_a2_integral: self.q_a2_integral,
             om_m,
             om_r,
             om_q,
             max_velocity_kms: (max_vel / self.a_d.max(1e-4)) * crate::vqza_native::KMS_PER_MPCGYR,
             max_accel,
-            total_volume: vol_curr,
+            total_volume: stokes.vol_signed,
+            vol_abs: stokes.vol_abs,
+            q_abs_gyr2: stokes.q_abs_gyr2,
             apsd_refined_tets: self.last_apsd_stats.refined_tets,
             apsd_sub_tets: self.last_apsd_stats.sub_tets_generated,
             apsd_max_depth: self.last_apsd_stats.max_depth_reached,
-            inverted_tets: inv_count_total,
+            inverted_tets: stokes.inverted_tets,
         }
     }
 }
@@ -435,6 +531,7 @@ impl TetPmSimulation {
 mod tests {
     use super::*;
     use crate::deposit::generate_kuhn_mesh;
+    use std::f64::consts::PI;
 
     #[test]
     fn test_symplectic_integrator_closed_loop_execution() {
@@ -471,5 +568,227 @@ mod tests {
         }
         assert_eq!(sim.step_count, 5);
         assert!(sim.t_cosmic_gyr > 0.0);
+    }
+
+    #[test]
+    fn test_torus_stokes_exact_before_and_signed_after_shell_crossing() {
+        let n_grid = 8usize;
+        let box_size = 10.0_f64;
+        let box_vol = box_size.powi(3);
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+        let k = 2.0 * PI / box_size;
+
+        let make_sim = |disp_amp: f64| {
+            let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+            for p in &mut pos {
+                p[0] *= box_size;
+                p[1] *= box_size;
+                p[2] *= box_size;
+            }
+            let n_total = pos.len();
+            let mut vel = vec![[0.0; 3]; n_total];
+            for i in 0..n_total {
+                let x0 = pos[i][0];
+                let y0 = pos[i][1];
+                let z0 = pos[i][2];
+                // 3D periodic velocity and displacement field
+                vel[i] = [
+                    0.5 * (k * (x0 + y0)).sin(),
+                    -0.4 * (k * (y0 - z0)).cos(),
+                    0.6 * (k * z0).sin() + 0.3 * (k * x0).cos(),
+                ];
+                pos[i][0] = (x0 + disp_amp * (k * x0).sin() + 0.1 * (k * y0).cos()).rem_euclid(box_size);
+                pos[i][1] = (y0 + 0.2 * disp_amp * (k * y0).sin()).rem_euclid(box_size);
+                pos[i][2] = (z0 + 0.15 * disp_amp * (k * z0).cos()).rem_euclid(box_size);
+            }
+            TetPmSimulation::new_with_params(
+                n_grid,
+                box_size,
+                1.0e12,
+                pos,
+                vel,
+                tets,
+                h0,
+                1.0,
+                1.0,
+                10.0,
+                CosmologyMode::ClosedLoopBuchert,
+                crate::apsd::ApsdConfig::disabled(),
+            )
+        };
+
+        // 1. Pre-shell-crossing: single-stream regime where vol > 0 for every tetrahedron.
+        let pre = make_sim(0.15);
+        let audit_pre = pre.audit_torus_stokes();
+        assert_eq!(audit_pre.inverted_tets, 0);
+        assert!((audit_pre.vol_signed - box_vol).abs() < 1e-10);
+        assert!((audit_pre.vol_abs - box_vol).abs() < 1e-10);
+        assert!(audit_pre.q_signed_gyr2.abs() < 1e-12);
+        assert!(audit_pre.q_abs_gyr2.abs() < 1e-12);
+
+        // 2. Post-shell-crossing: multi-stream regime with inverted tetrahedra (k * disp_amp > 1).
+        let post = make_sim(2.5);
+        let audit_post = post.audit_torus_stokes();
+        assert!(
+            audit_post.inverted_tets > 0,
+            "Test fixture must cross caustics and invert tetrahedra"
+        );
+        // Exact discrete topological degree on T^3 guarantees signed Stokes closure even post-caustic:
+        assert!(
+            (audit_post.vol_signed - box_vol).abs() < 1e-9,
+            "Signed volume lost conservation: {} vs {}",
+            audit_post.vol_signed,
+            box_vol
+        );
+        assert!(
+            audit_post.q_signed_gyr2.abs() < 1e-11,
+            "Signed Q_{{T^3}} failed Stokes cancellation: {:.3e}",
+            audit_post.q_signed_gyr2
+        );
+        // By contrast, vol.abs() sign-flips negative Jacobians, inflating folded volume and breaking Q == 0:
+        assert!(
+            audit_post.vol_abs > box_vol + 1.0,
+            "Expected multi-stream folded vol_abs > box_vol, got {}",
+            audit_post.vol_abs
+        );
+        assert!(
+            audit_post.q_abs_gyr2.abs() > 1e-4,
+            "Expected nonzero multi-stream vol.abs() backreaction residual, got {:.3e}",
+            audit_post.q_abs_gyr2
+        );
+    }
+
+    #[test]
+    fn test_hamiltonian_and_poisson_source_scale_consistency() {
+        let n_grid = 16usize;
+        let box_size = 64.0_f64;
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+        let k = 2.0 * PI / box_size;
+
+        // Part A: Open/curved omega_m = 0.31 consistency in ClosedLoopBuchert mode
+        {
+            let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+            for p in &mut pos {
+                p[0] *= box_size;
+                p[1] *= box_size;
+                p[2] *= box_size;
+            }
+            let n_total = pos.len();
+            let mut vel = vec![[0.0; 3]; n_total];
+            for i in 0..n_total {
+                vel[i] = [0.02 * (k * pos[i][0]).sin(), -0.015 * (k * pos[i][1]).cos(), 0.0];
+            }
+            let a_init = 0.5;
+            let mut sim = TetPmSimulation::new_with_params(
+                n_grid,
+                box_size,
+                1.0e13,
+                pos,
+                vel,
+                tets,
+                h0,
+                0.31,
+                a_init,
+                5.0,
+                CosmologyMode::ClosedLoopBuchert,
+                crate::apsd::ApsdConfig::disabled(),
+            );
+            assert!((sim.omega_m - 0.31).abs() < 1e-15);
+
+            for _ in 0..10 {
+                let diag = sim.step(None);
+                assert!((diag.a_d - sim.a_d).abs() < 1e-15);
+                assert!((diag.t_cosmic_gyr - sim.t_cosmic_gyr).abs() < 1e-15);
+                let h_sync = sim.hubble_inv_gyr();
+                assert!(
+                    (diag.h_d_kmsmpc - h_sync * crate::vqza_native::KMS_PER_MPCGYR).abs() < 1e-11
+                );
+                let expected_om_m = (h0 * h0 * 0.31) / (sim.a_d.powi(3) * h_sync * h_sync);
+                assert!((diag.om_m - expected_om_m).abs() < 1e-12);
+                assert!((diag.om_m + diag.om_q + diag.om_r - 1.0).abs() < 1e-14);
+                assert!(diag.om_r > 0.0, "Open dust omega_m=0.31 requires positive curvature Om_R");
+                assert!(sim.q_a2_integral.abs() < 1e-11);
+            }
+        }
+
+        // Part B: Linear EdS growing-mode coupling between (a_d, t_cosmic_gyr) and Poisson source_scale.
+        // For linear plane wave psi_x = (delta_0 / k) sin(k q_x) with u_x = H_0 a^{3/2} psi_x,
+        // exact Poisson source (3/2) H_0^2 a delta yields D_+ \propto a(t) in EdS (omega_m = 1.0).
+        {
+            let (q_grid, tets) = generate_kuhn_mesh(n_grid);
+            let n_total = q_grid.len();
+            let a_start = 0.05_f64;
+            let t_start = (2.0 / (3.0 * h0)) * a_start.powf(1.5);
+            let psi_amp = 0.002 / a_start; // delta(a_start) = a_start * psi_amp * k << 1 (strictly linear)
+            let dx_amp = (a_start * psi_amp) / k;
+            let u_amp = (h0 * a_start.powf(1.5) * psi_amp) / k;
+
+            let mut pos = Vec::with_capacity(n_total);
+            let mut vel = Vec::with_capacity(n_total);
+            let mut q_x = Vec::with_capacity(n_total);
+            for qp in &q_grid {
+                let xq = qp[0] * box_size;
+                let yq = qp[1] * box_size;
+                let zq = qp[2] * box_size;
+                let s = (k * xq).sin();
+                q_x.push(xq);
+                pos.push([(xq + dx_amp * s).rem_euclid(box_size), yq, zq]);
+                vel.push([u_amp * s, 0.0, 0.0]);
+            }
+
+            let rms_disp = |positions: &[[f64; 3]]| -> f64 {
+                let inv_box = 1.0 / box_size;
+                let sum_sq: f64 = positions
+                    .iter()
+                    .zip(&q_x)
+                    .map(|(p, &xq)| {
+                        let mut d = p[0] - xq;
+                        d -= box_size * (d * inv_box).round();
+                        d * d
+                    })
+                    .sum();
+                (sum_sq / (positions.len() as f64)).sqrt()
+            };
+
+            let rms_init = rms_disp(&pos);
+            let mut sim = TetPmSimulation::new_with_params(
+                n_grid,
+                box_size,
+                1.0e14,
+                pos,
+                vel,
+                tets,
+                h0,
+                1.0,
+                a_start,
+                t_start,
+                CosmologyMode::ClosedLoopBuchert,
+                crate::apsd::ApsdConfig::disabled(),
+            );
+
+            while sim.a_d < 0.25 {
+                let diag = sim.step(None);
+                assert!(diag.q_backreaction_gyr2.abs() < 1e-11);
+            }
+
+            let a_eds_exact = (sim.t_cosmic_gyr * 1.5 * h0).powf(2.0 / 3.0);
+            assert!(
+                (sim.a_d - a_eds_exact).abs() / a_eds_exact < 5e-4,
+                "Scale factor a_d ({:.6}) drifted from exact EdS t(a) ({:.6})",
+                sim.a_d,
+                a_eds_exact
+            );
+
+            let growth_measured = rms_disp(&sim.pos) / rms_init;
+            let growth_expected = sim.a_d / a_start;
+            let rel_err = (growth_measured - growth_expected).abs() / growth_expected;
+            assert!(
+                rel_err < 0.03,
+                "Linear growth mismatch: measured {:.4} vs expected {:.4} (rel_err={:.4})",
+                growth_measured,
+                growth_expected,
+                rel_err
+            );
+        }
     }
 }
