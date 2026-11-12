@@ -56,6 +56,8 @@ pub struct StepDiagnostics {
     pub apsd_sub_tets: usize,
     pub apsd_max_depth: usize,
     pub inverted_tets: usize,
+    /// Raw periodic T^3 Gauss-Stokes backreaction residual (always ~0 when topological closure holds).
+    pub q_torus_signed_gyr2: f64,
 }
 
 /// Cosmological background integration mode.
@@ -65,8 +67,10 @@ pub enum CosmologyMode {
     Static,
     /// Standard Einstein-de Sitter background: a(t) = (t/t_0)^(2/3)
     EdS,
-    /// Full closed-loop Buchert cosmology with dynamic backreaction Q_D and curvature R_D
+    /// Periodic T^3 Buchert closure using global Gauss-Stokes Q_{T^3} (vanishes identically on T^3)
     ClosedLoopBuchert,
+    /// Effective scalar-backreaction-coupled cosmology driven by a chosen domain partition (TWD or CLD)
+    Backreaction,
 }
 
 /// Full TetPM phase-space sheet cosmological simulation engine.
@@ -94,6 +98,8 @@ pub struct TetPmSimulation {
     /// Cumulative history integral \int_{t_i}^t Q_D(t') d(a_D^2(t')) (BOB26 Eq. 38).
     pub q_a2_integral: f64,
     pub q_prev: f64,
+    /// External subdomain backreaction Q_D [Gyr^-2] injected when `cosmology_mode == CosmologyMode::Backreaction`.
+    pub q_feedback_gyr2: f64,
     pub last_rho_grid: Vec<f64>,
     pub last_phi_grid: Vec<f64>,
 }
@@ -178,6 +184,7 @@ impl TetPmSimulation {
             last_apsd_stats: Default::default(),
             q_a2_integral: 0.0,
             q_prev: 0.0,
+            q_feedback_gyr2: 0.0,
             last_rho_grid: Vec::new(),
             last_phi_grid: Vec::new(),
         };
@@ -186,32 +193,59 @@ impl TetPmSimulation {
         sim
     }
 
+    #[inline]
+    fn h_bg_sq(&self, a: f64) -> f64 {
+        let a = a.max(1e-12);
+        self.h0_inv_gyr
+            * self.h0_inv_gyr
+            * (self.omega_m / a.powi(3) + (1.0 - self.omega_m) / a.powi(2))
+    }
+
     /// Evaluates the instantaneous Hubble expansion rate H_D(a) in Gyr^-1.
     ///
     /// Uses `H_bg^2 = H_0^2 * (omega_m / a^3 + (1 - omega_m) / a^2)` (identical to pure
     /// Einstein-de Sitter `H_0 / a^{3/2}` when `omega_m == 1.0`), plus the integrated
     /// Buchert backreaction history `(1 / 3 a^2) \int Q_D d(a_D^2)` in `ClosedLoopBuchert`
-    /// mode (BOB26 Eq. 38).
+    /// and `Backreaction` modes (BOB26 Eq. 38).
     #[inline]
     pub fn hubble_at(&self, a: f64) -> f64 {
         match self.cosmology_mode {
             CosmologyMode::Static => 1.0,
-            CosmologyMode::EdS => {
+            CosmologyMode::EdS => self.h_bg_sq(a).max(1e-12).sqrt(),
+            CosmologyMode::ClosedLoopBuchert | CosmologyMode::Backreaction => {
                 let a = a.max(1e-12);
-                let h_bg_sq = self.h0_inv_gyr
-                    * self.h0_inv_gyr
-                    * (self.omega_m / a.powi(3) + (1.0 - self.omega_m) / a.powi(2));
-                h_bg_sq.max(1e-12).sqrt()
-            }
-            CosmologyMode::ClosedLoopBuchert => {
-                let a = a.max(1e-12);
-                let h_bg_sq = self.h0_inv_gyr
-                    * self.h0_inv_gyr
-                    * (self.omega_m / a.powi(3) + (1.0 - self.omega_m) / a.powi(2));
                 let curv_backreaction_term = self.q_a2_integral / (3.0 * a * a);
-                (h_bg_sq + curv_backreaction_term).max(1e-12).sqrt()
+                (self.h_bg_sq(a) + curv_backreaction_term).max(1e-12).sqrt()
             }
         }
+    }
+
+    /// Evaluates synchronized global `(om_m, om_r, om_q)` from `(a_d, h_d_inv_gyr, q_backreaction)`.
+    #[inline]
+    pub fn box_omega_params(&self, h_d_inv_gyr: f64, q_backreaction: f64) -> (f64, f64, f64) {
+        let h_sq = (h_d_inv_gyr * h_d_inv_gyr).max(1e-30);
+        let om_m = if matches!(self.cosmology_mode, CosmologyMode::Static) {
+            1.0
+        } else {
+            (self.h0_inv_gyr * self.h0_inv_gyr * self.omega_m) / (self.a_d.powi(3) * h_sq)
+        };
+        let om_q = -q_backreaction / (6.0 * h_sq);
+        let om_r = 1.0 - om_m - om_q;
+        (om_m, om_r, om_q)
+    }
+
+    /// Refines the last trapezoidal `\int Q_D d(a_D^2)` segment once `q_new_gyr2` at `a_d`
+    /// has been measured from the coupled domain partition, returning `(h_d_inv_gyr, q_a2_integral, om_m, om_r, om_q)`.
+    pub fn refine_backreaction_step(&mut self, q_new_gyr2: f64) -> (f64, f64, f64, f64, f64) {
+        if matches!(self.cosmology_mode, CosmologyMode::Backreaction) {
+            let da2 = self.a_d * self.a_d - self.a_d_prev * self.a_d_prev;
+            self.q_a2_integral += 0.5 * (q_new_gyr2 - self.q_feedback_gyr2) * da2;
+            self.q_feedback_gyr2 = q_new_gyr2;
+            self.q_prev = q_new_gyr2;
+        }
+        let h_d_inv_gyr = self.hubble_inv_gyr();
+        let (om_m, om_r, om_q) = self.box_omega_params(h_d_inv_gyr, q_new_gyr2);
+        (h_d_inv_gyr, self.q_a2_integral, om_m, om_r, om_q)
     }
 
     /// Evaluates the current global Hubble expansion rate H_D(a_D) in Gyr^-1.
@@ -434,7 +468,7 @@ impl TetPmSimulation {
                 self.tau_supercomoving += dtau;
                 dtau
             }
-            CosmologyMode::EdS | CosmologyMode::ClosedLoopBuchert => {
+            CosmologyMode::EdS | CosmologyMode::ClosedLoopBuchert | CosmologyMode::Backreaction => {
                 let h_start = self.hubble_at(self.a_d_prev);
                 let d_ln_a_half = (0.5 * self.a_d_prev * self.a_d_prev * h_start * dtau).min(0.1);
                 let a_mid = self.a_d_prev * d_ln_a_half.exp();
@@ -464,10 +498,13 @@ impl TetPmSimulation {
         self.step_count += 1;
 
         // 6. SYNCHRONIZED KUHN TORUS STOKES & BUCHERT CLOSURE AT (x^{n+1}, u^{n+1}, a_{n+1})
-        // Uses exact signed fluxes (`q_signed_gyr2`) so discrete Stokes cancellation Q_{T^3} == 0
-        // holds identically before and after multi-stream shell crossing (BOB26 Eq. 38).
+        // Always audit exact signed torus Stokes cancellation Q_{T^3} == 0 (BOB26 Eq. 38);
+        // in `Backreaction` mode, `q_feedback_gyr2` from the selected domain partition drives `q_a2_integral`.
         let stokes = self.audit_torus_stokes();
-        let q_backreaction = stokes.q_signed_gyr2;
+        let q_backreaction = match self.cosmology_mode {
+            CosmologyMode::Backreaction => self.q_feedback_gyr2,
+            _ => stokes.q_signed_gyr2,
+        };
         if !matches!(self.cosmology_mode, CosmologyMode::Static) {
             let da2 = self.a_d * self.a_d - self.a_d_prev * self.a_d_prev;
             self.q_a2_integral += 0.5 * (self.q_prev + q_backreaction) * da2;
@@ -489,17 +526,7 @@ impl TetPmSimulation {
             .map(|f| (f[0] * f[0] + f[1] * f[1] + f[2] * f[2]).sqrt())
             .reduce(|| 0.0, f64::max);
 
-        // Buchert Omega parameters synchronized at (a_{n+1}, H_D(a_{n+1})):
-        let h_sq = h_d_inv_gyr * h_d_inv_gyr;
-        let om_m = if matches!(self.cosmology_mode, CosmologyMode::Static) {
-            1.0
-        } else {
-            (self.h0_inv_gyr * self.h0_inv_gyr * self.omega_m) / (self.a_d.powi(3) * h_sq)
-        };
-        let om_q = -q_backreaction / (6.0 * h_sq);
-        // Emerging spatial Ricci curvature <R>_D(t) = -Q_D(t) - (2 / a_D^2) * \int Q_D d(a_D^2)
-        // => Om_R^D = -<R>_D / (6 H_D^2) = 1 - Om_m^D - Om_Q^D
-        let om_r = 1.0 - om_m - om_q;
+        let (om_m, om_r, om_q) = self.box_omega_params(h_d_inv_gyr, q_backreaction);
 
         StepDiagnostics {
             step: self.step_count,
@@ -523,6 +550,7 @@ impl TetPmSimulation {
             apsd_sub_tets: self.last_apsd_stats.sub_tets_generated,
             apsd_max_depth: self.last_apsd_stats.max_depth_reached,
             inverted_tets: stokes.inverted_tets,
+            q_torus_signed_gyr2: stokes.q_signed_gyr2,
         }
     }
 }
@@ -790,5 +818,62 @@ mod tests {
                 rel_err
             );
         }
+    }
+
+    #[test]
+    fn test_backreaction_feedback_drives_expansion_above_eds_while_torus_cancels() {
+        let n_grid = 8usize;
+        let box_size = 32.0;
+        let (pos, tets) = crate::deposit::generate_kuhn_mesh(n_grid);
+        let vel = vec![[0.0, 0.0, 0.0]; pos.len()];
+        let h0 = 0.0691;
+        let a_start = 0.5_f64;
+        let t_start = (2.0 / (3.0 * h0)) * a_start.powf(1.5);
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e12,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_start,
+            t_start,
+            CosmologyMode::Backreaction,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+
+        let mut exact_integral = 0.0_f64;
+        let mut q_prev = 0.0_f64;
+        sim.q_feedback_gyr2 = q_prev;
+        sim.q_prev = q_prev;
+
+        for step in 1..=15 {
+            let diag = sim.step(Some(0.4));
+            assert!(
+                diag.q_torus_signed_gyr2.abs() < 1e-12,
+                "Torus Stokes must remain zero even under external backreaction: {:.3e}",
+                diag.q_torus_signed_gyr2
+            );
+            let q_new = 0.002 * (step as f64);
+            let da2 = sim.a_d * sim.a_d - sim.a_d_prev * sim.a_d_prev;
+            exact_integral += 0.5 * (q_prev + q_new) * da2;
+            q_prev = q_new;
+
+            let (h_ref, iq_ref, om_m, om_r, om_q) = sim.refine_backreaction_step(q_new);
+            assert!((iq_ref - exact_integral).abs() < 1e-14);
+            assert!(h_ref > h0 / sim.a_d.powf(1.5));
+            assert!((om_m + om_r + om_q - 1.0).abs() < 1e-12);
+        }
+
+        let a_eds_same_t = (sim.t_cosmic_gyr * 1.5 * h0).powf(2.0 / 3.0);
+        assert!(
+            sim.a_d > a_eds_same_t + 1e-4,
+            "Positive Q_D feedback must drive faster expansion: a_box={:.6} vs a_eds(t)={:.6}",
+            sim.a_d,
+            a_eds_same_t
+        );
     }
 }

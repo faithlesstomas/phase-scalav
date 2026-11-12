@@ -983,6 +983,7 @@ pub fn restore_tracker_from_group(
         let sigma_om_r_sub = read_dataset_f64(grp.id, "history_sigma_om_r_sub").unwrap_or_else(|_| vec![0.0; steps.len()]);
 
         for i in 0..steps.len() {
+            let h_inv_gyr = h_eff[i] / crate::vqza_native::KMS_PER_MPCGYR;
             tracker.history.push(HybridStepRecord {
                 phase: if phase_u8[i] == 1 {
                     "Phase1_AnalyticRZA"
@@ -997,6 +998,7 @@ pub fn restore_tracker_from_group(
                 a_eff: a_eff[i],
                 h_eff_kmsmpc: h_eff[i],
                 q_eff: q_eff[i],
+                q_total_gyr2: -6.0 * h_inv_gyr * h_inv_gyr * om_q[i],
                 om_m_eff: om_m[i],
                 om_r_eff: om_r[i],
                 om_q_eff: om_q[i],
@@ -1137,6 +1139,7 @@ fn write_hdf5_internal(
             CosmologyMode::Static => 0,
             CosmologyMode::EdS => 1,
             CosmologyMode::ClosedLoopBuchert => 2,
+            CosmologyMode::Backreaction => 3,
         };
         write_attr_u64(hdr.id, "cosmology_mode", mode_code)?;
         write_attr_u64(hdr.id, "apsd_enabled", if sim.apsd.enabled { 1 } else { 0 })?;
@@ -1144,6 +1147,7 @@ fn write_hdf5_internal(
         write_attr_u64(hdr.id, "apsd_max_depth", sim.apsd.max_depth as u64)?;
         write_attr_f64(hdr.id, "q_a2_integral", sim.q_a2_integral)?;
         write_attr_f64(hdr.id, "q_prev", sim.q_prev)?;
+        write_attr_f64(hdr.id, "q_feedback_gyr2", sim.q_feedback_gyr2)?;
         write_attr_f64(hdr.id, "z_switch", z_switch)?;
 
         if let Some((sc_step, sc_t, sc_z)) = first_sc {
@@ -1277,6 +1281,7 @@ pub fn load_hdf5_snapshot(
     let apsd_depth = read_attr_u64(hdr.id, "apsd_max_depth")? as usize;
     let q_a2_integral = read_attr_f64(hdr.id, "q_a2_integral")?;
     let q_prev = read_attr_f64(hdr.id, "q_prev")?;
+    let q_feedback_gyr2 = read_attr_f64(hdr.id, "q_feedback_gyr2").unwrap_or(q_prev);
     let z_switch = read_attr_f64(hdr.id, "z_switch")?;
 
     let first_sc_step = read_attr_i64(hdr.id, "first_sc_step")?;
@@ -1291,6 +1296,8 @@ pub fn load_hdf5_snapshot(
     let cosmology_mode = match mode_code {
         0 => CosmologyMode::Static,
         1 => CosmologyMode::EdS,
+        2 => CosmologyMode::ClosedLoopBuchert,
+        3 => CosmologyMode::Backreaction,
         _ => CosmologyMode::ClosedLoopBuchert,
     };
     let apsd = if apsd_en {
@@ -1342,6 +1349,7 @@ pub fn load_hdf5_snapshot(
     sim.step_count = step;
     sim.q_a2_integral = q_a2_integral;
     sim.q_prev = q_prev;
+    sim.q_feedback_gyr2 = q_feedback_gyr2;
 
     if h5.link_exists("CosmologyTrackers") {
         let ct = h5.open_group("CosmologyTrackers")?;

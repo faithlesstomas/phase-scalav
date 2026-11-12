@@ -37,6 +37,7 @@ pub struct HybridStepRecord {
     pub a_eff: f64,
     pub h_eff_kmsmpc: f64,
     pub q_eff: f64,
+    pub q_total_gyr2: f64,
     pub om_m_eff: f64,
     pub om_r_eff: f64,
     pub om_q_eff: f64,
@@ -88,6 +89,77 @@ impl Default for DomainEvolutionMode {
     }
 }
 
+/// Partition source feeding scalar backreaction `Q_D` when `cosmology_mode == CosmologyMode::Backreaction`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackreactionSource {
+    /// Topological Watershed Domains (TWD) at natural basin scale L_TB.
+    Twd,
+    /// Cubic Lagrangian Domains (CLD) of 1D grid division `D` (scale L_D = L_box / D).
+    Cld(usize),
+}
+
+impl Default for BackreactionSource {
+    fn default() -> Self {
+        Self::Twd
+    }
+}
+
+impl std::fmt::Display for BackreactionSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackreactionSource::Twd => write!(f, "twd"),
+            BackreactionSource::Cld(d) => write!(f, "cld:{}", d),
+        }
+    }
+}
+
+impl std::str::FromStr for BackreactionSource {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let norm = s.trim().to_ascii_lowercase();
+        if norm == "twd" || norm == "watershed" {
+            return Ok(Self::Twd);
+        }
+        let rest = norm
+            .strip_prefix("cld:")
+            .or_else(|| norm.strip_prefix("cld="))
+            .or_else(|| norm.strip_prefix("cld"))
+            .or_else(|| norm.strip_prefix("dom"));
+        if let Some(num_str) = rest {
+            let d = num_str.parse::<usize>().map_err(|_| {
+                format!(
+                    "Invalid CLD division '{}' in backreaction source '{}'; expected 'twd' or 'cld:<D>' (e.g. 'cld:16')",
+                    num_str, s
+                )
+            })?;
+            if d == 0 {
+                return Err("CLD division D must be >= 1".to_string());
+            }
+            return Ok(Self::Cld(d));
+        }
+        Err(format!(
+            "Invalid backreaction source '{}'; expected 'twd' or 'cld:<D>' (e.g. 'cld:16')",
+            s
+        ))
+    }
+}
+
+/// Estimator variant for `Q_D` fed back into the global expansion law in `Backreaction` mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackreactionEstimator {
+    /// Full BOB26 Eq. (46) multiscale backreaction: sum_k lambda_k Q_k^eff + 6 sum_k lambda_k (H_k - H_D)^2.
+    Total,
+    /// Two-scale void/halo morphological decomposition Q_biscale (BOB26 Eq. 55).
+    Biscale,
+}
+
+impl Default for BackreactionEstimator {
+    fn default() -> Self {
+        Self::Total
+    }
+}
+
 /// Configuration for HDF5 phase-space snapshot dumps, checkpoint/restart, TWD scale, and physics modes.
 #[derive(Clone, Debug)]
 pub struct HybridSnapConfig {
@@ -109,10 +181,14 @@ pub struct HybridSnapConfig {
     /// Optional explicit grid cell count override for TWD minimum basin size (if `Some`, overrides `twd_min_scale_mpc`).
     pub twd_min_cells_override: Option<usize>,
     /// Background cosmology mode for Phase 2 `TetPM` integration.
-    /// Default: `CosmologyMode::EdS` (until Stage 3.2 audits `ClosedLoopBuchert` volume handling).
+    /// Default: `CosmologyMode::EdS`.
     pub cosmology_mode: CosmologyMode,
     /// Subdomain evolution backend during Phase 2 (`TetpmDirect` default vs `Rza2` reference).
     pub evolution_mode: DomainEvolutionMode,
+    /// Domain partition providing `Q_D` feedback when `cosmology_mode == CosmologyMode::Backreaction`.
+    pub backreaction_source: BackreactionSource,
+    /// Backreaction estimator (`Total` Eq. 46 vs `Biscale` Eq. 55) used in `Backreaction` mode.
+    pub backreaction_estimator: BackreactionEstimator,
 }
 
 impl Default for HybridSnapConfig {
@@ -126,6 +202,8 @@ impl Default for HybridSnapConfig {
             twd_min_cells_override: None,
             cosmology_mode: CosmologyMode::EdS,
             evolution_mode: DomainEvolutionMode::TetpmDirect,
+            backreaction_source: BackreactionSource::Twd,
+            backreaction_estimator: BackreactionEstimator::Total,
         }
     }
 }
@@ -478,13 +556,13 @@ fn export_twd_vs_cld_comparison_csv(
 }
 
 /// Exports simultaneous TWD & CLD CSV histories (canonical + legacy plot-compatible names)
-/// and the combined TWD-vs-CLD comparison CSV.
+/// and, when both TWD and CLD are present, the combined TWD-vs-CLD comparison CSV.
 fn write_hybrid_csv_outputs(
     out_dir: &Path,
     tag: &str,
     box_size_mpc: f64,
     cld_trackers: &[DomainTracker],
-    twd_tracker: &DomainTracker,
+    twd_tracker: Option<&DomainTracker>,
 ) -> Result<(), String> {
     for tracker in cld_trackers {
         let cld_path = out_dir.join(format!("{}_cld_d{}_hybrid_history.csv", tag, tracker.d_size));
@@ -494,19 +572,23 @@ fn write_hybrid_csv_outputs(
         export_history_csv(&legacy_path, &tracker.history)?;
     }
 
-    let twd_path = out_dir.join(format!("{}_twd_hybrid_history.csv", tag));
-    export_history_csv(&twd_path, &twd_tracker.history)?;
-    // Compatibility filename expected by existing plotting scripts
-    let legacy_ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
-    export_history_csv(&legacy_ws_path, &twd_tracker.history)?;
+    if let Some(twd) = twd_tracker {
+        let twd_path = out_dir.join(format!("{}_twd_hybrid_history.csv", tag));
+        export_history_csv(&twd_path, &twd.history)?;
+        // Compatibility filename expected by existing plotting scripts
+        let legacy_ws_path = out_dir.join(format!("{}_watershed_hybrid_history.csv", tag));
+        export_history_csv(&legacy_ws_path, &twd.history)?;
 
-    let cmp_path = out_dir.join(format!("{}_twd_vs_cld_comparison.csv", tag));
-    export_twd_vs_cld_comparison_csv(&cmp_path, box_size_mpc, twd_tracker, cld_trackers)?;
+        if !cld_trackers.is_empty() {
+            let cmp_path = out_dir.join(format!("{}_twd_vs_cld_comparison.csv", tag));
+            export_twd_vs_cld_comparison_csv(&cmp_path, box_size_mpc, twd, cld_trackers)?;
+        }
+    }
 
     Ok(())
 }
 
-/// Per-step global torus (T^3) Buchert and multi-stream volume audit record for Phase 2 TetPM runs.
+/// Per-step global torus (T^3) Buchert, backreaction feedback, and multi-stream volume audit record.
 #[derive(Clone, Copy, Debug)]
 struct BoxBuchertAuditRecord {
     step: usize,
@@ -528,6 +610,11 @@ struct BoxBuchertAuditRecord {
     twd_h_eff_kmsmpc: f64,
     twd_q_eff: f64,
     twd_om_r_eff: f64,
+    q_feedback_gyr2: f64,
+    src_a_eff: f64,
+    src_h_eff_kmsmpc: f64,
+    src_q_eff: f64,
+    src_om_r_eff: f64,
 }
 
 fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> Result<(), String> {
@@ -537,13 +624,13 @@ fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> 
     let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
     writeln!(
         w,
-        "step,t_gyr,z,a_eds,a_box,h_box_kmsmpc,vol_signed_rel_err,vol_abs_ratio,q_signed_gyr2,q_abs_gyr2,q_a2_integral,om_m_box,om_r_box,om_q_box,inverted_tets,twd_a_eff,twd_h_eff_kmsmpc,twd_q_eff,twd_om_r_eff"
+        "step,t_gyr,z,a_eds,a_box,h_box_kmsmpc,vol_signed_rel_err,vol_abs_ratio,q_signed_gyr2,q_abs_gyr2,q_a2_integral,om_m_box,om_r_box,om_q_box,inverted_tets,twd_a_eff,twd_h_eff_kmsmpc,twd_q_eff,twd_om_r_eff,q_feedback_gyr2,src_a_eff,src_h_eff_kmsmpc,src_q_eff,src_om_r_eff"
     )
     .map_err(|e| e.to_string())?;
     for r in rows {
         writeln!(
             w,
-            "{},{:.6e},{:.4},{:.6e},{:.6e},{:.4},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{},{:.6e},{:.4},{:.4},{:.4}",
+            "{},{:.6e},{:.4},{:.6e},{:.6e},{:.4},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{},{:.6e},{:.4},{:.4},{:.4},{:.6e},{:.6e},{:.4},{:.4},{:.4}",
             r.step,
             r.t_gyr,
             r.z,
@@ -562,7 +649,12 @@ fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> 
             r.twd_a_eff,
             r.twd_h_eff_kmsmpc,
             r.twd_q_eff,
-            r.twd_om_r_eff
+            r.twd_om_r_eff,
+            r.q_feedback_gyr2,
+            r.src_a_eff,
+            r.src_h_eff_kmsmpc,
+            r.src_q_eff,
+            r.src_om_r_eff
         )
         .map_err(|e| e.to_string())?;
     }
@@ -1021,6 +1113,7 @@ pub(crate) fn advance_tracker_to_time(
         a_eff,
         h_eff_kmsmpc: h_eff_kms,
         q_eff,
+        q_total_gyr2: q_total_box,
         om_m_eff,
         om_r_eff,
         om_q_eff,
@@ -1042,6 +1135,63 @@ pub(crate) fn advance_tracker_to_time(
         sigma_q_sub_gyr2,
         sigma_om_r_sub,
     });
+}
+
+#[inline]
+fn extract_backreaction_q(rec: &HybridStepRecord, estimator: BackreactionEstimator) -> f64 {
+    match estimator {
+        BackreactionEstimator::Total => rec.q_total_gyr2,
+        BackreactionEstimator::Biscale => rec.q_biscale_gyr2,
+    }
+}
+
+/// Resolves active CLD divisions and whether TWD watershed tracking is enabled.
+///
+/// In `Backreaction` mode, defaults to running ONLY the selected `--backreaction-source`
+/// partition (`Twd` -> no CLDs, `Cld(d)` -> `[d]` without TWD) unless explicit CLD divisions
+/// are provided via `--domains`.
+pub fn resolve_active_partitions(
+    requested_domains: &[usize],
+    cosmology_mode: CosmologyMode,
+    backreaction_source: BackreactionSource,
+) -> (Vec<usize>, bool) {
+    if cosmology_mode != CosmologyMode::Backreaction {
+        let partitions = if requested_domains.is_empty() {
+            vec![8]
+        } else {
+            requested_domains.to_vec()
+        };
+        return (partitions, true);
+    }
+
+    match backreaction_source {
+        BackreactionSource::Twd => (requested_domains.to_vec(), true),
+        BackreactionSource::Cld(d_src) => {
+            let mut partitions = requested_domains.to_vec();
+            if !partitions.contains(&d_src) {
+                partitions.push(d_src);
+            }
+            (partitions, false)
+        }
+    }
+}
+
+fn select_source_tracker<'a>(
+    trackers: &'a [DomainTracker],
+    ws_tracker: Option<&'a DomainTracker>,
+    cosmology_mode: CosmologyMode,
+    backreaction_source: BackreactionSource,
+) -> Option<&'a DomainTracker> {
+    if cosmology_mode == CosmologyMode::Backreaction {
+        match backreaction_source {
+            BackreactionSource::Twd => ws_tracker,
+            BackreactionSource::Cld(d) => trackers.iter().find(|t| t.d_size == d),
+        }
+    } else {
+        ws_tracker
+            .or_else(|| trackers.iter().find(|t| t.d_size == 8))
+            .or_else(|| trackers.first())
+    }
 }
 
 /// Executes the full Hybrid VQZA -> TetPM simulation pipeline with Gauss-Stokes boundary averaging.
@@ -1082,12 +1232,11 @@ pub fn run_hybrid_simulation_with_snapshots(
 ) -> Result<Vec<HybridStepRecord>, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("Failed to create output directory: {}", e))?;
 
-    let partitions = if domain_partitions.is_empty() {
-        vec![8]
-    } else {
-        domain_partitions.to_vec()
-    };
-    let d_max = *partitions.iter().max().unwrap_or(&8);
+    let (partitions, enable_twd) = resolve_active_partitions(
+        domain_partitions,
+        snap_cfg.cosmology_mode,
+        snap_cfg.backreaction_source,
+    );
 
     let t_start_total = Instant::now();
     println!("==================================================================");
@@ -1100,13 +1249,21 @@ pub fn run_hybrid_simulation_with_snapshots(
         1.0 / (1.0 + z_switch)
     );
     println!(
-        " N-body Steps: {} | Multi-scale Domain sweep: {:?}",
-        n_steps_nbody, partitions
+        " N-body Steps: {} | CLD Partitions: {:?} | TWD: {}",
+        n_steps_nbody,
+        partitions,
+        if enable_twd { "ENABLED" } else { "DISABLED" }
     );
     println!(
         " Background Cosmology: {:?} | Phase-2 Domain Evolution: {:?}",
         snap_cfg.cosmology_mode, snap_cfg.evolution_mode
     );
+    if snap_cfg.cosmology_mode == CosmologyMode::Backreaction {
+        println!(
+            " Backreaction Coupling: source = {} | estimator = {:?}",
+            snap_cfg.backreaction_source, snap_cfg.backreaction_estimator
+        );
+    }
     if apsd.enabled {
         println!(
             " APSD Refinement: ENABLED (thresh = {:.2}, max_depth = {})",
@@ -1171,14 +1328,16 @@ pub fn run_hybrid_simulation_with_snapshots(
             a_switch, a_start, z_start
         ));
     }
-    if n_grid % d_max != 0 {
-        return Err(format!(
-            "Grid resolution {} is not divisible by finest domain scale {}",
-            n_grid, d_max
-        ));
+    for &d in &partitions {
+        if d == 0 || n_grid % d != 0 {
+            return Err(format!(
+                "Grid resolution {} is not divisible by domain scale {}",
+                n_grid, d
+            ));
+        }
     }
 
-    // Build initial deformations & Lagrangian boundary meshes for cubic partitions + 3D watershed
+    // Build initial deformations & Lagrangian boundary meshes for cubic partitions + optional 3D watershed
     let unit_scale_init = hdr.astart.sqrt() / hdr.h0;
     let initial_domain_deformations: Vec<(usize, Vec<crate::sheet::DomainScalars>)> = partitions
         .iter()
@@ -1224,74 +1383,82 @@ pub fn run_hybrid_simulation_with_snapshots(
         })
         .collect();
 
-    // Also build the 3D Topological Watershed Domain (TWD) boundary tracker (zero Eulerian grid projection!)
-    let cells_init = compute_cell_quantities(&sheet, unit_scale_init);
-    let min_cells = snap_cfg.twd_min_cells_override.unwrap_or_else(|| {
-        twd_min_cells_from_physical_scale(box_size, n_grid, snap_cfg.twd_min_scale_mpc)
-    });
-    let ws_part = compute_watershed_partition_full(&sheet, &cells_init, min_cells);
-    let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_part);
-    let ws_inputs: Vec<DomainInput> = ws_part
-        .basins
-        .iter()
-        .map(|b| DomainInput {
-            w_lagrangian: b.w_lagrangian,
-            i_av: b.i_av,
-            ii_av: b.ii_av,
-            iii_av: b.iii_av,
-            sigma_v_kms: b.sigma_v,
-            l_eff_mpc: b.volume.powf(1.0 / 3.0),
-        })
-        .collect();
-    let mut ws_tracker = DomainTracker::new(
-        "watershed".to_string(),
-        0,
-        ws_bmesh,
-        &ws_inputs,
-        a_start,
-        h0_inv_gyr,
-        box_size,
-    );
-    let (void_w_sum, void_l_sum, halo_w_sum, halo_l_sum) = ws_part.basins.iter().fold(
-        (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
-        |(vw, vl, hw, hl), b| {
-            if b.is_void {
-                (
-                    vw + b.w_lagrangian,
-                    vl + b.w_lagrangian * b.l_eff_mpch,
-                    hw,
-                    hl,
-                )
-            } else {
-                (
-                    vw,
-                    vl,
-                    hw + b.w_lagrangian,
-                    hl + b.w_lagrangian * b.l_eff_mpch,
-                )
-            }
-        },
-    );
-    let mean_void_scale = if void_w_sum > 0.0 {
-        void_l_sum / void_w_sum
+    let (ws_part, mut ws_tracker) = if enable_twd {
+        let cells_init = compute_cell_quantities(&sheet, unit_scale_init);
+        let min_cells = snap_cfg.twd_min_cells_override.unwrap_or_else(|| {
+            twd_min_cells_from_physical_scale(box_size, n_grid, snap_cfg.twd_min_scale_mpc)
+        });
+        let ws_p = compute_watershed_partition_full(&sheet, &cells_init, min_cells);
+        let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+        let ws_inputs: Vec<DomainInput> = ws_p
+            .basins
+            .iter()
+            .map(|b| DomainInput {
+                w_lagrangian: b.w_lagrangian,
+                i_av: b.i_av,
+                ii_av: b.ii_av,
+                iii_av: b.iii_av,
+                sigma_v_kms: b.sigma_v,
+                l_eff_mpc: b.volume.powf(1.0 / 3.0),
+            })
+            .collect();
+        let ws_tr = DomainTracker::new(
+            "watershed".to_string(),
+            0,
+            ws_bmesh,
+            &ws_inputs,
+            a_start,
+            h0_inv_gyr,
+            box_size,
+        );
+        let (void_w_sum, void_l_sum, halo_w_sum, halo_l_sum) = ws_p.basins.iter().fold(
+            (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
+            |(vw, vl, hw, hl), b| {
+                if b.is_void {
+                    (
+                        vw + b.w_lagrangian,
+                        vl + b.w_lagrangian * b.l_eff_mpch,
+                        hw,
+                        hl,
+                    )
+                } else {
+                    (
+                        vw,
+                        vl,
+                        hw + b.w_lagrangian,
+                        hl + b.w_lagrangian * b.l_eff_mpch,
+                    )
+                }
+            },
+        );
+        let mean_void_scale = if void_w_sum > 0.0 {
+            void_l_sum / void_w_sum
+        } else {
+            0.0
+        };
+        let mean_halo_scale = if halo_w_sum > 0.0 {
+            halo_l_sum / halo_w_sum
+        } else {
+            0.0
+        };
+        println!(
+            "  Initialized TWD tracker {:>9}: {:6} basins  | L_TB = {:6.2} Mpc/h_eff (void: {:.2}, halo: {:.2} Mpc/h_eff, min_L={:.2} Mpc -> min_cells={})",
+            ws_tr.label,
+            ws_p.basins.len(),
+            ws_tr.l_eff_weighted_mpch,
+            mean_void_scale,
+            mean_halo_scale,
+            snap_cfg.twd_min_scale_mpc,
+            min_cells
+        );
+        (Some(ws_p), Some(ws_tr))
     } else {
-        0.0
+        println!(
+            "  Skipped TWD tracker (Backreaction source: {})",
+            snap_cfg.backreaction_source
+        );
+        (None, None)
     };
-    let mean_halo_scale = if halo_w_sum > 0.0 {
-        halo_l_sum / halo_w_sum
-    } else {
-        0.0
-    };
-    println!(
-        "  Initialized TWD tracker {:>9}: {:6} basins  | L_TB = {:6.2} Mpc/h_eff (void: {:.2}, halo: {:.2} Mpc/h_eff, min_L={:.2} Mpc -> min_cells={})",
-        ws_tracker.label,
-        ws_part.basins.len(),
-        ws_tracker.l_eff_weighted_mpch,
-        mean_void_scale,
-        mean_halo_scale,
-        snap_cfg.twd_min_scale_mpc,
-        min_cells
-    );
 
     // Track which target redshifts in `--z-snap` have already been saved
     let mut z_snap_done = vec![false; snap_cfg.z_snap_targets.len()];
@@ -1304,7 +1471,7 @@ pub fn run_hybrid_simulation_with_snapshots(
         let mut loaded = crate::snapshot::load_hdf5_snapshot(
             ckpt_path,
             Some(&mut trackers),
-            Some(&mut ws_tracker),
+            ws_tracker.as_mut(),
         )?;
         if apsd.enabled {
             println!(
@@ -1367,22 +1534,24 @@ pub fn run_hybrid_simulation_with_snapshots(
                     0,
                 );
             }
-            advance_tracker_to_time(
-                &mut ws_tracker,
-                None,
-                "Phase1_AnalyticRZA",
-                0,
-                t_curr_gyr,
-                z_curr,
-                a_curr,
-                a_curr,
-                h_curr_inv_gyr,
-                snap_cfg.evolution_mode,
-                0.0,
-                0,
-                0,
-                0,
-            );
+            if let Some(ref mut ws) = ws_tracker {
+                advance_tracker_to_time(
+                    ws,
+                    None,
+                    "Phase1_AnalyticRZA",
+                    0,
+                    t_curr_gyr,
+                    z_curr,
+                    a_curr,
+                    a_curr,
+                    h_curr_inv_gyr,
+                    snap_cfg.evolution_mode,
+                    0.0,
+                    0,
+                    0,
+                    0,
+                );
+            }
         }
 
         // Advance sheet coordinates and velocities analytically to exact a_switch
@@ -1412,7 +1581,7 @@ pub fn run_hybrid_simulation_with_snapshots(
         }
 
         let total_mass = 1.0e12_f64;
-        let sim_init = TetPmSimulation::new_with_params(
+        let mut sim_init = TetPmSimulation::new_with_params(
             n_grid,
             box_size,
             total_mass,
@@ -1426,6 +1595,33 @@ pub fn run_hybrid_simulation_with_snapshots(
             snap_cfg.cosmology_mode,
             apsd,
         );
+
+        if snap_cfg.cosmology_mode == CosmologyMode::Backreaction {
+            if let Some(src_tracker) = select_source_tracker(
+                &trackers,
+                ws_tracker.as_ref(),
+                snap_cfg.cosmology_mode,
+                snap_cfg.backreaction_source,
+            ) {
+                let mut q_a2_phase1 = 0.0_f64;
+                for w in src_tracker.history.windows(2) {
+                    let q0 = extract_backreaction_q(&w[0], snap_cfg.backreaction_estimator);
+                    let q1 = extract_backreaction_q(&w[1], snap_cfg.backreaction_estimator);
+                    let da2 = w[1].a_box * w[1].a_box - w[0].a_box * w[0].a_box;
+                    q_a2_phase1 += 0.5 * (q0 + q1) * da2;
+                }
+                if let Some(last) = src_tracker.history.last() {
+                    let q_last = extract_backreaction_q(last, snap_cfg.backreaction_estimator);
+                    sim_init.q_a2_integral = q_a2_phase1;
+                    sim_init.q_prev = q_last;
+                    sim_init.q_feedback_gyr2 = q_last;
+                    println!(
+                        "  [BACKREACTION HANDOVER] Seeded from {} ({:?}): I_Q(z_switch) = {:+.3e}, Q_fb = {:+.3e} Gyr^-2",
+                        src_tracker.label, snap_cfg.backreaction_estimator, q_a2_phase1, q_last
+                    );
+                }
+            }
+        }
 
         // Check if initial handover state (step 0, z = z_switch) triggers a full analysis snapshot
         let mut trigger_snap0 = snap_cfg.z_snap_interval > 0;
@@ -1444,8 +1640,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                 z_switch,
                 None,
                 &trackers,
-                Some(&ws_tracker),
-                Some(&ws_part.cell_basin_id),
+                ws_tracker.as_ref(),
+                ws_part.as_ref().map(|p| p.cell_basin_id.as_slice()),
                 true,
             )?;
             println!(
@@ -1462,7 +1658,7 @@ pub fn run_hybrid_simulation_with_snapshots(
                 z_switch,
                 None,
                 &trackers,
-                Some(&ws_tracker),
+                ws_tracker.as_ref(),
             )?;
         }
 
@@ -1519,7 +1715,7 @@ pub fn run_hybrid_simulation_with_snapshots(
             first_sc = Some((step, diag.t_cosmic_gyr, z_curr));
         }
 
-        // Update all cubic partition trackers via Gauss-Stokes boundary integration or RZA2 ODE
+        // Update all cubic partition (CLD) trackers via Gauss-Stokes boundary integration or RZA2 ODE
         for tracker in &mut trackers {
             let b_states = tracker
                 .boundary_mesh
@@ -1542,73 +1738,153 @@ pub fn run_hybrid_simulation_with_snapshots(
             );
         }
 
-        // Update pure Lagrangian watershed boundary tracker (TWD)
-        let ws_b_states = ws_tracker
-            .boundary_mesh
-            .evaluate_basins_tetpm(&sim.pos, &sim.vel, diag.a_d);
-        advance_tracker_to_time(
-            &mut ws_tracker,
-            Some(&ws_b_states),
-            "Phase2_TetPM_APSD",
-            step,
-            diag.t_cosmic_gyr,
-            z_curr,
-            a_eds,
-            diag.a_d,
-            h_box_inv_gyr,
-            snap_cfg.evolution_mode,
-            diag.max_velocity_kms,
-            diag.apsd_refined_tets,
-            diag.apsd_sub_tets,
-            diag.inverted_tets,
-        );
+        // Update pure Lagrangian watershed boundary tracker (TWD) when enabled
+        if let Some(ref mut ws) = ws_tracker {
+            let ws_b_states = ws
+                .boundary_mesh
+                .evaluate_basins_tetpm(&sim.pos, &sim.vel, diag.a_d);
+            advance_tracker_to_time(
+                ws,
+                Some(&ws_b_states),
+                "Phase2_TetPM_APSD",
+                step,
+                diag.t_cosmic_gyr,
+                z_curr,
+                a_eds,
+                diag.a_d,
+                h_box_inv_gyr,
+                snap_cfg.evolution_mode,
+                diag.max_velocity_kms,
+                diag.apsd_refined_tets,
+                diag.apsd_sub_tets,
+                diag.inverted_tets,
+            );
+        }
+
+        // In Backreaction mode, refine the trapezoidal \int Q_D d(a^2) closure using the newly
+        // measured source partition Q_D(t_{n+1}) and feed it forward into the next N-body step.
+        let (h_box_eff_inv_gyr, q_a2_eff, om_m_eff_box, om_r_eff_box, om_q_eff_box, q_feedback_curr) =
+            if snap_cfg.cosmology_mode == CosmologyMode::Backreaction {
+                let src_tracker = select_source_tracker(
+                    &trackers,
+                    ws_tracker.as_ref(),
+                    snap_cfg.cosmology_mode,
+                    snap_cfg.backreaction_source,
+                )
+                .ok_or_else(|| {
+                    format!(
+                        "Active backreaction source {} tracker was not initialized",
+                        snap_cfg.backreaction_source
+                    )
+                })?;
+                let src_rec = src_tracker.history.last().unwrap();
+                let q_new = extract_backreaction_q(src_rec, snap_cfg.backreaction_estimator);
+                let (h_ref, iq_ref, om_m_ref, om_r_ref, om_q_ref) =
+                    sim.refine_backreaction_step(q_new);
+                (h_ref, iq_ref, om_m_ref, om_r_ref, om_q_ref, q_new)
+            } else {
+                (
+                    h_box_inv_gyr,
+                    diag.q_a2_integral,
+                    diag.om_m,
+                    diag.om_r,
+                    diag.om_q,
+                    0.0,
+                )
+            };
 
         let v_box = box_size * box_size * box_size;
-        let ws_rec_curr = ws_tracker.history.last().unwrap();
+        let twd_rec_opt = ws_tracker.as_ref().and_then(|w| w.history.last());
+        let src_rec_opt = select_source_tracker(
+            &trackers,
+            ws_tracker.as_ref(),
+            snap_cfg.cosmology_mode,
+            snap_cfg.backreaction_source,
+        )
+        .and_then(|t| t.history.last());
+
         box_audit_rows.push(BoxBuchertAuditRecord {
             step,
             t_gyr: diag.t_cosmic_gyr,
             z: z_curr,
             a_eds,
             a_box: diag.a_d,
-            h_box_kmsmpc: diag.h_d_kmsmpc,
+            h_box_kmsmpc: h_box_eff_inv_gyr * crate::vqza_native::KMS_PER_MPCGYR,
             vol_signed_rel_err: (diag.total_volume - v_box) / v_box,
             vol_abs_ratio: diag.vol_abs / v_box,
-            q_signed_gyr2: diag.q_backreaction_gyr2,
+            q_signed_gyr2: diag.q_torus_signed_gyr2,
             q_abs_gyr2: diag.q_abs_gyr2,
-            q_a2_integral: diag.q_a2_integral,
-            om_m_box: diag.om_m,
-            om_r_box: diag.om_r,
-            om_q_box: diag.om_q,
+            q_a2_integral: q_a2_eff,
+            om_m_box: om_m_eff_box,
+            om_r_box: om_r_eff_box,
+            om_q_box: om_q_eff_box,
             inverted_tets: diag.inverted_tets,
-            twd_a_eff: ws_rec_curr.a_eff,
-            twd_h_eff_kmsmpc: ws_rec_curr.h_eff_kmsmpc,
-            twd_q_eff: ws_rec_curr.q_eff,
-            twd_om_r_eff: ws_rec_curr.om_r_eff,
+            twd_a_eff: twd_rec_opt.map_or(f64::NAN, |r| r.a_eff),
+            twd_h_eff_kmsmpc: twd_rec_opt.map_or(f64::NAN, |r| r.h_eff_kmsmpc),
+            twd_q_eff: twd_rec_opt.map_or(f64::NAN, |r| r.q_eff),
+            twd_om_r_eff: twd_rec_opt.map_or(f64::NAN, |r| r.om_r_eff),
+            q_feedback_gyr2: q_feedback_curr,
+            src_a_eff: src_rec_opt.map_or(f64::NAN, |r| r.a_eff),
+            src_h_eff_kmsmpc: src_rec_opt.map_or(f64::NAN, |r| r.h_eff_kmsmpc),
+            src_q_eff: src_rec_opt.map_or(f64::NAN, |r| r.q_eff),
+            src_om_r_eff: src_rec_opt.map_or(f64::NAN, |r| r.om_r_eff),
         });
 
         let is_final = diag.a_d >= a_target - 1e-6 || step == max_steps;
         if step % 10 == 0 || step == start_step || is_final {
-            let primary = trackers
-                .iter()
-                .find(|t| t.d_size == 8)
-                .unwrap_or(&trackers[0]);
-            let rec = primary.history.last().unwrap();
-            let ws_rec = ws_tracker.history.last().unwrap();
-            println!(
-                "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff CLD(d{}) = {:6.4} [TWD: {:6.4}] | H_eff = {:6.2} | Om_R = {:+6.3} [TWD: {:+6.3}] | q_eff = {:+6.3} | f_v = {:5.1}%",
-                step,
-                diag.t_cosmic_gyr,
-                diag.a_d,
-                primary.d_size,
-                rec.a_eff,
-                ws_rec.a_eff,
-                rec.h_eff_kmsmpc,
-                rec.om_r_eff,
-                ws_rec.om_r_eff,
-                rec.q_eff,
-                rec.f_void * 100.0
-            );
+            let primary_cld = trackers.iter().find(|t| t.d_size == 8).or_else(|| trackers.first());
+            match (primary_cld, ws_tracker.as_ref()) {
+                (Some(primary), Some(ws)) => {
+                    let rec = primary.history.last().unwrap();
+                    let ws_rec = ws.history.last().unwrap();
+                    println!(
+                        "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff CLD(d{}) = {:6.4} [TWD: {:6.4}] | H_eff = {:6.2} | Om_R = {:+6.3} [TWD: {:+6.3}] | q_eff = {:+6.3} | f_v = {:5.1}%",
+                        step,
+                        diag.t_cosmic_gyr,
+                        diag.a_d,
+                        primary.d_size,
+                        rec.a_eff,
+                        ws_rec.a_eff,
+                        rec.h_eff_kmsmpc,
+                        rec.om_r_eff,
+                        ws_rec.om_r_eff,
+                        rec.q_eff,
+                        rec.f_void * 100.0
+                    );
+                }
+                (None, Some(ws)) => {
+                    let ws_rec = ws.history.last().unwrap();
+                    println!(
+                        "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff TWD = {:6.4} | H_eff = {:6.2} | Om_R = {:+6.3} | q_eff = {:+6.3} | Q_fb = {:+.3e} | f_v = {:5.1}%",
+                        step,
+                        diag.t_cosmic_gyr,
+                        diag.a_d,
+                        ws_rec.a_eff,
+                        ws_rec.h_eff_kmsmpc,
+                        ws_rec.om_r_eff,
+                        ws_rec.q_eff,
+                        q_feedback_curr,
+                        ws_rec.f_void * 100.0
+                    );
+                }
+                (Some(primary), None) => {
+                    let rec = primary.history.last().unwrap();
+                    println!(
+                        "Step {:4} | t = {:6.3} Gyr | a_box = {:6.4} | a_eff CLD(d{}) = {:6.4} | H_eff = {:6.2} | Om_R = {:+6.3} | q_eff = {:+6.3} | Q_fb = {:+.3e} | f_v = {:5.1}%",
+                        step,
+                        diag.t_cosmic_gyr,
+                        diag.a_d,
+                        primary.d_size,
+                        rec.a_eff,
+                        rec.h_eff_kmsmpc,
+                        rec.om_r_eff,
+                        rec.q_eff,
+                        q_feedback_curr,
+                        rec.f_void * 100.0
+                    );
+                }
+                (None, None) => {}
+            }
         }
 
         // 1. Check if a full analysis snapshot (`--z-snap` or `--z-snap-interval`) should be written
@@ -1635,8 +1911,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                 z_switch,
                 first_sc,
                 &trackers,
-                Some(&ws_tracker),
-                Some(&ws_part.cell_basin_id),
+                ws_tracker.as_ref(),
+                ws_part.as_ref().map(|p| p.cell_basin_id.as_slice()),
                 true,
             )?;
             if let Some(zt) = matched_z_target {
@@ -1662,11 +1938,11 @@ pub fn run_hybrid_simulation_with_snapshots(
                 z_switch,
                 first_sc,
                 &trackers,
-                Some(&ws_tracker),
+                ws_tracker.as_ref(),
             )?;
 
-            // Also flush intermediate TWD + CLD CSV histories, box audit, & comparison table on every checkpoint
-            write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, &ws_tracker)?;
+            // Also flush intermediate TWD/CLD CSV histories and box audit on every checkpoint
+            write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, ws_tracker.as_ref())?;
             let audit_path = out_dir.join(format!("{}_box_buchert_audit.csv", tag));
             export_box_buchert_audit_csv(&audit_path, &box_audit_rows)?;
 
@@ -1685,53 +1961,65 @@ pub fn run_hybrid_simulation_with_snapshots(
         }
     }
 
-    write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, &ws_tracker)?;
+    write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, ws_tracker.as_ref())?;
     let audit_path = out_dir.join(format!("{}_box_buchert_audit.csv", tag));
     export_box_buchert_audit_csv(&audit_path, &box_audit_rows)?;
 
-    println!("\n---------------- TWD vs CLD Direct Comparison (Final Epoch) ----------------");
-    if let Some(twd_last) = ws_tracker.history.last() {
-        println!(
-            " Method | Scale (L_D / L_TB) |   a_eff  | H_eff [km/s/Mpc] |  q_eff  |  Om_R  |  f_v   | d_a(TWD-CLD)"
-        );
+    println!("\n---------------- TWD vs CLD Summary (Final Epoch) ----------------");
+    println!(
+        " Method | Scale (L_D / L_TB) |   a_eff  | H_eff [km/s/Mpc] |  q_eff  |  Om_R  |  f_v   | d_a(TWD-CLD)"
+    );
+    let twd_last_opt = ws_tracker.as_ref().and_then(|ws| ws.history.last());
+    if let (Some(ws), Some(twd_last)) = (ws_tracker.as_ref(), twd_last_opt) {
         println!(
             " TWD    | L_TB = {:6.2} Mpc/h | {:8.5} | {:16.2} | {:+7.4} | {:+6.3} | {:5.1}% |     (ref)",
-            ws_tracker.l_eff_weighted_mpch,
+            ws.l_eff_weighted_mpch,
             twd_last.a_eff,
             twd_last.h_eff_kmsmpc,
             twd_last.q_eff,
             twd_last.om_r_eff,
             twd_last.f_void * 100.0
         );
-        for tracker in &trackers {
-            if let Some(cl) = tracker.history.last() {
-                let da = twd_last.a_eff - cl.a_eff;
-                println!(
-                    " CLD-{:<2} | L_D  = {:6.2} Mpc/h | {:8.5} | {:16.2} | {:+7.4} | {:+6.3} | {:5.1}% | {:+11.5}",
-                    tracker.d_size,
-                    tracker.l_eff_weighted_mpch,
-                    cl.a_eff,
-                    cl.h_eff_kmsmpc,
-                    cl.q_eff,
-                    cl.om_r_eff,
-                    cl.f_void * 100.0,
-                    da
-                );
-            }
+    }
+    for tracker in &trackers {
+        if let Some(cl) = tracker.history.last() {
+            let da_col = twd_last_opt
+                .map(|tw| format!("{:+11.5}", tw.a_eff - cl.a_eff))
+                .unwrap_or_else(|| "        n/a".to_string());
+            println!(
+                " CLD-{:<2} | L_D  = {:6.2} Mpc/h | {:8.5} | {:16.2} | {:+7.4} | {:+6.3} | {:5.1}% | {}",
+                tracker.d_size,
+                tracker.l_eff_weighted_mpch,
+                cl.a_eff,
+                cl.h_eff_kmsmpc,
+                cl.q_eff,
+                cl.om_r_eff,
+                cl.f_void * 100.0,
+                da_col
+            );
         }
     }
-    println!(
-        " TWD + CLD histories & comparison written to: {:?}/{{ {}_twd_*, {}_cld_d*_*, {}_twd_vs_cld_comparison.csv }}",
-        out_dir, tag, tag, tag
-    );
+    println!(" Hybrid CSV outputs & box audit saved in {:?}", out_dir);
 
-    let primary = trackers
-        .iter()
-        .find(|t| t.d_size == 8)
-        .unwrap_or(&trackers[0]);
+    let primary = if snap_cfg.cosmology_mode == CosmologyMode::Backreaction {
+        select_source_tracker(
+            &trackers,
+            ws_tracker.as_ref(),
+            snap_cfg.cosmology_mode,
+            snap_cfg.backreaction_source,
+        )
+        .ok_or_else(|| "Missing active backreaction tracker at final export".to_string())?
+    } else {
+        trackers
+            .iter()
+            .find(|t| t.d_size == 8)
+            .or_else(|| trackers.first())
+            .or(ws_tracker.as_ref())
+            .ok_or_else(|| "No active domain tracker available for primary export".to_string())?
+    };
     let primary_path = out_dir.join(format!("{}_hybrid_history.csv", tag));
     export_history_csv(&primary_path, &primary.history)?;
-    println!(" Primary (canonical CLD) history saved to: {:?}", primary_path);
+    println!(" Primary ({}) history saved to: {:?}", primary.label, primary_path);
 
     let elapsed = t_start_total.elapsed().as_secs_f64();
     println!("==================================================================");
@@ -2045,6 +2333,56 @@ mod tests {
             (hamiltonian_sum - 1.0).abs() < 1e-11,
             "Hamiltonian sum mismatch in virialized mode: {}",
             hamiltonian_sum
+        );
+    }
+
+    #[test]
+    fn test_backreaction_source_parsing_and_partition_resolution() {
+        assert_eq!("twd".parse::<BackreactionSource>().unwrap(), BackreactionSource::Twd);
+        assert_eq!(
+            "watershed".parse::<BackreactionSource>().unwrap(),
+            BackreactionSource::Twd
+        );
+        assert_eq!(
+            "cld:16".parse::<BackreactionSource>().unwrap(),
+            BackreactionSource::Cld(16)
+        );
+        assert_eq!(
+            "cld8".parse::<BackreactionSource>().unwrap(),
+            BackreactionSource::Cld(8)
+        );
+        assert!("cld:0".parse::<BackreactionSource>().is_err());
+        assert!("invalid".parse::<BackreactionSource>().is_err());
+
+        // Non-backreaction modes keep TWD + default CLD-[8]
+        assert_eq!(
+            resolve_active_partitions(&[], CosmologyMode::EdS, BackreactionSource::Twd),
+            (vec![8], true)
+        );
+        assert_eq!(
+            resolve_active_partitions(&[4, 8], CosmologyMode::ClosedLoopBuchert, BackreactionSource::Twd),
+            (vec![4, 8], true)
+        );
+
+        // Backreaction + TWD runs ONLY TWD when --domains is omitted
+        assert_eq!(
+            resolve_active_partitions(&[], CosmologyMode::Backreaction, BackreactionSource::Twd),
+            (vec![], true)
+        );
+        // Backreaction + TWD respects explicit passive --domains
+        assert_eq!(
+            resolve_active_partitions(&[8], CosmologyMode::Backreaction, BackreactionSource::Twd),
+            (vec![8], true)
+        );
+        // Backreaction + CLD(16) runs ONLY CLD-16 without TWD when --domains is omitted
+        assert_eq!(
+            resolve_active_partitions(&[], CosmologyMode::Backreaction, BackreactionSource::Cld(16)),
+            (vec![16], false)
+        );
+        // Backreaction + CLD(16) appends 16 if omitted from explicit --domains
+        assert_eq!(
+            resolve_active_partitions(&[8], CosmologyMode::Backreaction, BackreactionSource::Cld(16)),
+            (vec![8, 16], false)
         );
     }
 }

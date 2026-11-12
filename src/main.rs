@@ -3,7 +3,9 @@ use phase_scalav::benchmarks::{
     run_benchmark_zeldovich,
 };
 use phase_scalav::deposit::generate_kuhn_mesh;
-use phase_scalav::hybrid::{DomainEvolutionMode, HybridSnapConfig};
+use phase_scalav::hybrid::{
+    BackreactionEstimator, BackreactionSource, DomainEvolutionMode, HybridSnapConfig,
+};
 use phase_scalav::inhomog::run_vqza;
 use phase_scalav::integrator::{CosmologyMode, TetPmSimulation};
 use phase_scalav::observables::{
@@ -1459,6 +1461,8 @@ enum CliCosmologyMode {
     Eds,
     #[value(name = "closed-loop-buchert")]
     ClosedLoopBuchert,
+    #[value(name = "backreaction")]
+    Backreaction,
 }
 
 impl From<CliCosmologyMode> for CosmologyMode {
@@ -1466,6 +1470,24 @@ impl From<CliCosmologyMode> for CosmologyMode {
         match val {
             CliCosmologyMode::Eds => CosmologyMode::EdS,
             CliCosmologyMode::ClosedLoopBuchert => CosmologyMode::ClosedLoopBuchert,
+            CliCosmologyMode::Backreaction => CosmologyMode::Backreaction,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliBackreactionEstimator {
+    #[value(name = "total")]
+    Total,
+    #[value(name = "biscale")]
+    Biscale,
+}
+
+impl From<CliBackreactionEstimator> for BackreactionEstimator {
+    fn from(val: CliBackreactionEstimator) -> Self {
+        match val {
+            CliBackreactionEstimator::Total => BackreactionEstimator::Total,
+            CliBackreactionEstimator::Biscale => BackreactionEstimator::Biscale,
         }
     }
 }
@@ -1521,6 +1543,14 @@ struct SnapCliArgs {
     #[arg(long = "cosmology", value_enum, default_value_t = CliCosmologyMode::Eds)]
     cosmology: CliCosmologyMode,
 
+    /// Domain partition feeding Q_D when --cosmology backreaction is active ('twd' or 'cld:<D>')
+    #[arg(long = "backreaction-source", default_value = "twd", value_name = "SOURCE")]
+    backreaction_source: BackreactionSource,
+
+    /// Backreaction estimator fed back into global H_box when --cosmology backreaction is active
+    #[arg(long = "backreaction-estimator", value_enum, default_value_t = CliBackreactionEstimator::Total)]
+    backreaction_estimator: CliBackreactionEstimator,
+
     /// Phase-2 subdomain evolution backend ('direct' = Gauss-Stokes boundary integrals, 'rza2' = analytic RZA2 ODE)
     #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
     evolution: CliEvolutionMode,
@@ -1548,6 +1578,8 @@ impl SnapCliArgs {
             twd_min_cells_override: self.twd_min_cells,
             cosmology_mode: self.cosmology.into(),
             evolution_mode: self.evolution.into(),
+            backreaction_source: self.backreaction_source,
+            backreaction_estimator: self.backreaction_estimator.into(),
         }
     }
 }
@@ -1938,6 +1970,11 @@ fn main() {
         } => {
             let n_steps = steps_opt.or(steps_pos).unwrap_or(20);
             let custom_box_size = box_size_opt.or(box_size_pos);
+            let snap_cfg = snap.to_config();
+            if snap_cfg.cosmology_mode == CosmologyMode::Backreaction {
+                eprintln!("[ERROR] --cosmology backreaction requires domain trackers; use the 'hybrid' subcommand instead of 'tetpm'.");
+                std::process::exit(1);
+            }
             run_tetpm_simulation(
                 &ic_dir,
                 &out_dir,
@@ -1945,7 +1982,7 @@ fn main() {
                 n_steps,
                 custom_box_size,
                 apsd.to_config(),
-                snap.to_config(),
+                snap_cfg,
             );
         }
         Commands::Hybrid {
@@ -1965,9 +2002,7 @@ fn main() {
             let z_switch = z_switch_opt.or(z_switch_pos).unwrap_or(10.0);
             let n_steps = steps_opt.or(steps_pos).unwrap_or(0);
             let custom_box_size = box_size_opt.or(box_size_pos);
-            let domain_partitions = domains
-                .filter(|d| !d.is_empty())
-                .unwrap_or_else(|| vec![8]);
+            let domain_partitions = domains.unwrap_or_default();
 
             if let Err(e) = phase_scalav::hybrid::run_hybrid_simulation_with_snapshots(
                 &ic_dir,
@@ -2177,10 +2212,13 @@ mod cli_tests {
         let defaults = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
             .expect("Expected default hybrid invocation to parse");
         match defaults.command {
-            Commands::Hybrid { snap, .. } => {
+            Commands::Hybrid { domains, snap, .. } => {
                 let cfg = snap.to_config();
+                assert_eq!(domains, None);
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::EdS);
                 assert_eq!(cfg.evolution_mode, DomainEvolutionMode::TetpmDirect);
+                assert_eq!(cfg.backreaction_source, BackreactionSource::Twd);
+                assert_eq!(cfg.backreaction_estimator, BackreactionEstimator::Total);
             }
             other => panic!("Expected Hybrid command, got {:?}", other),
         }
@@ -2202,6 +2240,30 @@ mod cli_tests {
                 let cfg = snap.to_config();
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::ClosedLoopBuchert);
                 assert_eq!(cfg.evolution_mode, DomainEvolutionMode::Rza2);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+
+        let backreaction = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run2",
+            "--cosmology",
+            "backreaction",
+            "--backreaction-source",
+            "cld:16",
+            "--backreaction-estimator",
+            "biscale",
+        ])
+        .expect("Expected backreaction flags to parse");
+        match backreaction.command {
+            Commands::Hybrid { snap, .. } => {
+                let cfg = snap.to_config();
+                assert_eq!(cfg.cosmology_mode, CosmologyMode::Backreaction);
+                assert_eq!(cfg.backreaction_source, BackreactionSource::Cld(16));
+                assert_eq!(cfg.backreaction_estimator, BackreactionEstimator::Biscale);
             }
             other => panic!("Expected Hybrid command, got {:?}", other),
         }
@@ -2230,5 +2292,18 @@ mod cli_tests {
             "foo",
         ]);
         assert!(bad_evol.is_err());
+
+        let bad_source = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--cosmology",
+            "backreaction",
+            "--backreaction-source",
+            "cld:0",
+        ]);
+        assert!(bad_source.is_err());
     }
 }
