@@ -160,6 +160,54 @@ impl Default for BackreactionEstimator {
     }
 }
 
+/// Phase-1 -> Phase-2 handover redshift specification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZSwitchSpec {
+    /// Detect earliest Lagrangian Zel'dovich caustic across Kuhn tetrahedra and hand over just prior to shell crossing.
+    Auto,
+    /// Fixed user-specified handover redshift `z_switch`.
+    Manual(f64),
+}
+
+impl Default for ZSwitchSpec {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl std::fmt::Display for ZSwitchSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => write!(f, "auto"),
+            Self::Manual(z) => write!(f, "{:.4}", z),
+        }
+    }
+}
+
+impl std::str::FromStr for ZSwitchSpec {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let z: f64 = trimmed.parse().map_err(|_| {
+            format!(
+                "Invalid z-switch '{}': expected 'auto' or a non-negative redshift number (e.g. 10.0)",
+                trimmed
+            )
+        })?;
+        if !z.is_finite() || z < 0.0 {
+            return Err(format!(
+                "Invalid z-switch '{}': redshift must be finite and >= 0",
+                trimmed
+            ));
+        }
+        Ok(Self::Manual(z))
+    }
+}
+
 /// Configuration for HDF5 phase-space snapshot dumps, checkpoint/restart, TWD scale, and physics modes.
 #[derive(Clone, Debug)]
 pub struct HybridSnapConfig {
@@ -1209,7 +1257,7 @@ pub fn run_hybrid_simulation(
         ic_dir,
         out_dir,
         tag,
-        z_switch,
+        ZSwitchSpec::Manual(z_switch),
         n_steps_nbody,
         custom_box_size,
         apsd,
@@ -1223,7 +1271,7 @@ pub fn run_hybrid_simulation_with_snapshots(
     ic_dir: &Path,
     out_dir: &Path,
     tag: &str,
-    z_switch: f64,
+    z_switch_spec: ZSwitchSpec,
     n_steps_nbody: usize,
     custom_box_size: Option<f64>,
     apsd: ApsdConfig,
@@ -1243,11 +1291,18 @@ pub fn run_hybrid_simulation_with_snapshots(
     println!(" Hybrid VQZA / BOB26 -> TetPM N-body Simulation Pipeline          ");
     println!(" Coupling: Analytic RZA + TetPM APSD + Gauss-Stokes Boundary Mesh ");
     println!(" IC Dir: {:?} | Tag: {}", ic_dir, tag);
-    println!(
-        " Handover Redshift z_switch: {:.2} (a_switch = {:.4})",
-        z_switch,
-        1.0 / (1.0 + z_switch)
-    );
+    match z_switch_spec {
+        ZSwitchSpec::Auto => {
+            println!(" Handover Redshift z_switch: AUTO (pre-caustic Zel'dovich detection)");
+        }
+        ZSwitchSpec::Manual(z) => {
+            println!(
+                " Handover Redshift z_switch: {:.2} (a_switch = {:.4}, manual)",
+                z,
+                1.0 / (1.0 + z)
+            );
+        }
+    }
     println!(
         " N-body Steps: {} | CLD Partitions: {:?} | TWD: {}",
         n_steps_nbody,
@@ -1320,14 +1375,48 @@ pub fn run_hybrid_simulation_with_snapshots(
     let h0_inv_gyr = hdr.h0 * COSM_H_0_INV_GYR;
     let z_start = (1.0 / hdr.astart) - 1.0;
     let a_start = hdr.astart;
-    let a_switch = 1.0 / (1.0 + z_switch);
 
-    if a_switch <= a_start {
-        return Err(format!(
-            "Invalid z_switch: a_switch ({:.4}) must be > a_start ({:.4}, z_start = {:.1})",
-            a_switch, a_start, z_start
-        ));
-    }
+    let (z_switch, a_switch) = match z_switch_spec {
+        ZSwitchSpec::Manual(z) => {
+            let a_sw = 1.0 / (1.0 + z);
+            if a_sw <= a_start {
+                return Err(format!(
+                    "Invalid z_switch: a_switch ({:.4}) must be > a_start ({:.4}, z_start = {:.1})",
+                    a_sw, a_start, z_start
+                ));
+            }
+            (z, a_sw)
+        }
+        ZSwitchSpec::Auto => {
+            let est = sheet.predict_analytic_shell_crossing(a_start);
+            let total_tets = n_grid * n_grid * n_grid * 6;
+            match (est.first_caustic_a, est.first_caustic_z) {
+                (Some(ac), Some(zc)) => {
+                    println!(
+                        "  [AUTO HANDOVER] Scanned {} Kuhn tets: min J(z_start={:.1}) = {:.4} (inv_start = {}), first caustic at z = {:.2} (a = {:.4}), z=0 crossed = {:.2}%",
+                        total_tets,
+                        z_start,
+                        est.min_jacobian_at_start,
+                        est.inverted_at_start,
+                        zc,
+                        ac,
+                        100.0 * est.shell_crossed_frac_z0
+                    );
+                }
+                _ => {
+                    println!(
+                        "  [AUTO HANDOVER] Scanned {} Kuhn tets: min J(z_start={:.1}) = {:.4}, no analytic Zel'dovich caustic before z = 0",
+                        total_tets, z_start, est.min_jacobian_at_start
+                    );
+                }
+            }
+            println!(
+                "  [AUTO HANDOVER] Selected pre-caustic handover z_switch = {:.2} (a_switch = {:.4})",
+                est.recommended_z_switch, est.recommended_a_switch
+            );
+            (est.recommended_z_switch, est.recommended_a_switch)
+        }
+    };
     for &d in &partitions {
         if d == 0 || n_grid % d != 0 {
             return Err(format!(

@@ -4,7 +4,7 @@ use phase_scalav::benchmarks::{
 };
 use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::hybrid::{
-    BackreactionEstimator, BackreactionSource, DomainEvolutionMode, HybridSnapConfig,
+    BackreactionEstimator, BackreactionSource, DomainEvolutionMode, HybridSnapConfig, ZSwitchSpec,
 };
 use phase_scalav::inhomog::run_vqza;
 use phase_scalav::integrator::{CosmologyMode, TetPmSimulation};
@@ -1710,15 +1710,15 @@ enum Commands {
         out_dir: PathBuf,
         /// Simulation run tag
         tag: String,
-        /// Positional transition redshift (legacy compatible)
-        z_switch_pos: Option<f64>,
+        /// Positional transition redshift or 'auto' (legacy compatible)
+        z_switch_pos: Option<ZSwitchSpec>,
         /// Positional maximum N-body steps (0 = auto to z=0, legacy compatible)
         steps_pos: Option<usize>,
         /// Positional custom box size [Mpc] (legacy compatible)
         box_size_pos: Option<f64>,
-        /// Transition redshift from Phase 1 RZA to Phase 2 TetPM (default: 10.0)
-        #[arg(long = "z-switch")]
-        z_switch_opt: Option<f64>,
+        /// Transition redshift from Phase 1 RZA to Phase 2 TetPM ('auto' or numeric redshift, default: auto)
+        #[arg(long = "z-switch", value_name = "AUTO|Z")]
+        z_switch_opt: Option<ZSwitchSpec>,
         /// Maximum N-body steps (0 = auto advance to z=0)
         #[arg(long = "steps", alias = "n-steps")]
         steps_opt: Option<usize>,
@@ -1999,7 +1999,7 @@ fn main() {
             apsd,
             snap,
         } => {
-            let z_switch = z_switch_opt.or(z_switch_pos).unwrap_or(10.0);
+            let z_switch_spec = z_switch_opt.or(z_switch_pos).unwrap_or(ZSwitchSpec::Auto);
             let n_steps = steps_opt.or(steps_pos).unwrap_or(0);
             let custom_box_size = box_size_opt.or(box_size_pos);
             let domain_partitions = domains.unwrap_or_default();
@@ -2008,7 +2008,7 @@ fn main() {
                 &ic_dir,
                 &out_dir,
                 &tag,
-                z_switch,
+                z_switch_spec,
                 n_steps,
                 custom_box_size,
                 apsd.to_config(),
@@ -2118,7 +2118,7 @@ mod cli_tests {
                 assert_eq!(ic_dir, PathBuf::from("/tmp/ic"));
                 assert_eq!(out_dir, PathBuf::from("/tmp/out"));
                 assert_eq!(tag, "box128");
-                assert_eq!(z_switch_pos, Some(10.0));
+                assert_eq!(z_switch_pos, Some(ZSwitchSpec::Manual(10.0)));
                 assert_eq!(steps_pos, Some(0));
                 assert_eq!(domains, Some(vec![4, 8, 16, 32]));
                 let apsd_cfg = apsd.to_config();
@@ -2163,7 +2163,7 @@ mod cli_tests {
                 apsd,
                 ..
             } => {
-                assert_eq!(z_switch_opt, Some(12.0));
+                assert_eq!(z_switch_opt, Some(ZSwitchSpec::Manual(12.0)));
                 assert_eq!(steps_opt, Some(200));
                 assert_eq!(box_size_opt, Some(256.0));
                 assert_eq!(domains, Some(vec![8, 16]));
@@ -2305,5 +2305,60 @@ mod cli_tests {
             "cld:0",
         ]);
         assert!(bad_source.is_err());
+    }
+
+    #[test]
+    fn test_z_switch_auto_and_validation() {
+        let omitted = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
+            .expect("Expected omitted --z-switch to parse");
+        match omitted.command {
+            Commands::Hybrid {
+                z_switch_pos,
+                z_switch_opt,
+                ..
+            } => {
+                assert_eq!(z_switch_opt.or(z_switch_pos).unwrap_or_default(), ZSwitchSpec::Auto);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+
+        let explicit_auto = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--z-switch",
+            "auto",
+        ])
+        .expect("Expected --z-switch auto to parse");
+        match explicit_auto.command {
+            Commands::Hybrid { z_switch_opt, .. } => {
+                assert_eq!(z_switch_opt, Some(ZSwitchSpec::Auto));
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+
+        let bad_neg = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--z-switch",
+            "-2.5",
+        ]);
+        assert!(bad_neg.is_err());
+
+        let bad_str = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run1",
+            "--z-switch",
+            "soon",
+        ]);
+        assert!(bad_str.is_err());
     }
 }

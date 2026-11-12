@@ -375,4 +375,326 @@ impl PhaseSpaceSheet {
 
         (domains, box_totals)
     }
+
+    /// Scans all `6 * N^3` Kuhn tetrahedra under analytic Phase-1 Zel'dovich displacement
+    /// `x(q, a) = q + (a / a_start) * Psi_0(q)` and solves the exact cubic Jacobian equation
+    /// `det(I + g * dPsi/dq) = 0` (`g = a / a_start`) on `g in (0, 1 / a_start]` to predict the
+    /// earliest shell-crossing caustic and a pre-caustic handover redshift `z_switch`.
+    pub fn predict_analytic_shell_crossing(&self, a_start: f64) -> AnalyticCausticEstimate {
+        const HANDOVER_PRE_CAUSTIC_BETA: f64 = 0.70;
+        const MAX_HANDOVER_A: f64 = 0.50; // z_switch >= 1.0 so Phase 2 TetPM always evolves late structure
+
+        let a_start = a_start.clamp(1e-6, 0.99);
+        let g_max = 1.0 / a_start;
+        let n = self.n_grid;
+        let dx = self.box_size / (n as f64);
+        let inv_dx = 1.0 / dx.max(1e-30);
+        let total_cells = n * n * n;
+        let total_tets = total_cells * 6;
+
+        let (min_j_start, inverted_at_start, crossed_by_z0, earliest_g) = (0..total_cells)
+            .into_par_iter()
+            .map(|idx| {
+                let ci = idx / (n * n);
+                let cj = (idx / n) % n;
+                let ck = idx % n;
+                let ci_next = (ci + 1) % n;
+                let cj_next = (cj + 1) % n;
+                let ck_next = (ck + 1) % n;
+
+                let corners = [
+                    [
+                        [self.idx(ci, cj, ck), self.idx(ci, cj, ck_next)],
+                        [self.idx(ci, cj_next, ck), self.idx(ci, cj_next, ck_next)],
+                    ],
+                    [
+                        [self.idx(ci_next, cj, ck), self.idx(ci_next, cj, ck_next)],
+                        [
+                            self.idx(ci_next, cj_next, ck),
+                            self.idx(ci_next, cj_next, ck_next),
+                        ],
+                    ],
+                ];
+
+                let mut local_min_j = f64::INFINITY;
+                let mut local_inv = 0usize;
+                let mut local_cross = 0usize;
+                let mut local_g = f64::INFINITY;
+
+                for tet in &KUHN_TETS {
+                    let v = [
+                        corners[tet[0].0][tet[0].1][tet[0].2],
+                        corners[tet[1].0][tet[1].1][tet[1].2],
+                        corners[tet[2].0][tet[2].1][tet[2].2],
+                        corners[tet[3].0][tet[3].1][tet[3].2],
+                    ];
+
+                    let mut q_hat = [[0.0_f64; 3]; 3];
+                    let mut psi_hat = [[0.0_f64; 3]; 3];
+                    let q0 = [tet[0].0 as f64, tet[0].1 as f64, tet[0].2 as f64];
+                    let p0 = [self.psi_x[v[0]], self.psi_y[v[0]], self.psi_z[v[0]]];
+
+                    for m in 0..3 {
+                        let t = tet[m + 1];
+                        q_hat[m] = [
+                            t.0 as f64 - q0[0],
+                            t.1 as f64 - q0[1],
+                            t.2 as f64 - q0[2],
+                        ];
+                        psi_hat[m] = [
+                            (self.psi_x[v[m + 1]] - p0[0]) * inv_dx,
+                            (self.psi_y[v[m + 1]] - p0[1]) * inv_dx,
+                            (self.psi_z[v[m + 1]] - p0[2]) * inv_dx,
+                        ];
+                    }
+
+                    let cq1 = cross3(q_hat[1], q_hat[2]);
+                    let cq2 = cross3(q_hat[2], q_hat[0]);
+                    let cq3 = cross3(q_hat[0], q_hat[1]);
+
+                    let cp1 = cross3(psi_hat[1], psi_hat[2]);
+                    let cp2 = cross3(psi_hat[2], psi_hat[0]);
+                    let cp3 = cross3(psi_hat[0], psi_hat[1]);
+
+                    let c0 = dot3(q_hat[0], cq1);
+                    let inv_c0 = 1.0 / c0;
+                    let c1 = (dot3(psi_hat[0], cq1) + dot3(psi_hat[1], cq2) + dot3(psi_hat[2], cq3))
+                        * inv_c0;
+                    let c2 = (dot3(q_hat[0], cp1) + dot3(q_hat[1], cp2) + dot3(q_hat[2], cp3))
+                        * inv_c0;
+                    let c3 = dot3(psi_hat[0], cp1) * inv_c0;
+
+                    let j_start = 1.0 + c1 + c2 + c3;
+                    local_min_j = local_min_j.min(j_start);
+                    if j_start <= 0.0 {
+                        local_inv += 1;
+                    }
+
+                    if let Some(g_cross) = smallest_positive_cubic_root(c1, c2, c3, g_max) {
+                        local_cross += 1;
+                        local_g = local_g.min(g_cross);
+                    }
+                }
+
+                (local_min_j, local_inv, local_cross, local_g)
+            })
+            .reduce(
+                || (f64::INFINITY, 0usize, 0usize, f64::INFINITY),
+                |a, b| (a.0.min(b.0), a.1 + b.1, a.2 + b.2, a.3.min(b.3)),
+            );
+
+        let first_caustic_a = if earliest_g.is_finite() {
+            Some(a_start * earliest_g)
+        } else {
+            None
+        };
+        let first_caustic_z = first_caustic_a.map(|a| (1.0 / a.max(1e-8)) - 1.0);
+
+        let a_floor = (a_start * 1.02).min(0.99);
+        let a_ceil = MAX_HANDOVER_A.max(a_floor);
+        let raw_a_switch = match first_caustic_a {
+            Some(a_c) => HANDOVER_PRE_CAUSTIC_BETA * a_c,
+            None => a_ceil,
+        };
+        let recommended_a_switch = raw_a_switch.clamp(a_floor, a_ceil);
+        let recommended_z_switch = (1.0 / recommended_a_switch) - 1.0;
+
+        AnalyticCausticEstimate {
+            first_caustic_a,
+            first_caustic_z,
+            inverted_at_start,
+            min_jacobian_at_start: min_j_start,
+            shell_crossed_frac_z0: (crossed_by_z0 as f64) / (total_tets as f64),
+            recommended_a_switch,
+            recommended_z_switch,
+        }
+    }
 }
+
+/// Summary of Phase-1 analytic Zel'dovich shell-crossing prediction across all Kuhn tetrahedra.
+#[derive(Clone, Copy, Debug)]
+pub struct AnalyticCausticEstimate {
+    /// Earliest scale factor `a` in `(0, 1.0]` where any Kuhn tetrahedron hits `det(J) = 0`.
+    pub first_caustic_a: Option<f64>,
+    /// Earliest shell-crossing redshift `1 / a - 1`.
+    pub first_caustic_z: Option<f64>,
+    /// Number of Kuhn tetrahedra already inverted (`det(J) <= 0`) at `a_start`.
+    pub inverted_at_start: usize,
+    /// Minimum normalized Jacobian `det(I + dPsi/dq)` across all tetrahedra at `a_start`.
+    pub min_jacobian_at_start: f64,
+    /// Fraction of Kuhn tetrahedra that cross zero before `a = 1.0` under analytic Zel'dovich flow.
+    pub shell_crossed_frac_z0: f64,
+    /// Recommended pre-caustic handover scale factor strictly in `(a_start, 1.0)`.
+    pub recommended_a_switch: f64,
+    /// Recommended handover redshift `1 / recommended_a_switch - 1`.
+    pub recommended_z_switch: f64,
+}
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Returns the smallest `g` in `(0, g_max]` where `p(g) = 1 + c1*g + c2*g^2 + c3*g^3 == 0`.
+fn smallest_positive_cubic_root(c1: f64, c2: f64, c3: f64, g_max: f64) -> Option<f64> {
+    let eval_p = |g: f64| -> f64 { 1.0 + g * (c1 + g * (c2 + g * c3)) };
+
+    let mut breaks = [0.0_f64; 5];
+    let mut len = 0usize;
+    breaks[len] = 0.0;
+    len += 1;
+
+    if 1.0 < g_max {
+        breaks[len] = 1.0;
+        len += 1;
+    }
+
+    let a_q = 3.0 * c3;
+    let b_q = 2.0 * c2;
+    if a_q.abs() > 1e-18 {
+        let disc = b_q * b_q - 4.0 * a_q * c1;
+        if disc >= 0.0 {
+            let s = disc.sqrt();
+            let r1 = (-b_q - s) / (2.0 * a_q);
+            let r2 = (-b_q + s) / (2.0 * a_q);
+            if r1 > 0.0 && r1 < g_max {
+                breaks[len] = r1;
+                len += 1;
+            }
+            if r2 > 0.0 && r2 < g_max && (r2 - r1).abs() > 1e-12 {
+                breaks[len] = r2;
+                len += 1;
+            }
+        }
+    } else if b_q.abs() > 1e-18 {
+        let r = -c1 / b_q;
+        if r > 0.0 && r < g_max {
+            breaks[len] = r;
+            len += 1;
+        }
+    }
+
+    breaks[len] = g_max;
+    len += 1;
+    breaks[..len].sort_by(f64::total_cmp);
+
+    for i in 0..(len - 1) {
+        let mut lo = breaks[i];
+        let mut hi = breaks[i + 1];
+        if hi <= lo {
+            continue;
+        }
+        let flo = eval_p(lo);
+        let fhi = eval_p(hi);
+        if flo > 0.0 && fhi <= 0.0 {
+            for _ in 0..48 {
+                let mid = 0.5 * (lo + hi);
+                if eval_p(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(0.5 * (lo + hi));
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::TAU;
+
+    #[test]
+    fn test_predict_analytic_shell_crossing_1d_zeldovich_pancake() {
+        // Exact 1D plane wave: Psi_x(q) = A * sin(k * q_x).
+        // First caustic occurs when max(-dPsi_x/dq_x) * g = 1  =>  g_c = 1 / (A * k).
+        let n = 16usize;
+        let l_box = 64.0_f64;
+        let dx = l_box / (n as f64);
+        let k = TAU / l_box;
+        let a_start = 1.0 / 51.0; // z_start = 50
+        let target_a_caustic = 0.125_f64; // z_caustic = 7.0
+        let amp = a_start / (k * target_a_caustic);
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n, l_box);
+        for ix in 0..n {
+            let qx = (ix as f64) * dx;
+            let psi = amp * (k * qx).sin();
+            for iy in 0..n {
+                for iz in 0..n {
+                    let idx = sheet.idx(ix, iy, iz);
+                    sheet.psi_x[idx] = psi;
+                    sheet.x[idx] = (qx + psi).rem_euclid(l_box);
+                }
+            }
+        }
+
+        let est = sheet.predict_analytic_shell_crossing(a_start);
+        assert_eq!(est.inverted_at_start, 0);
+        assert!(est.min_jacobian_at_start > 0.8);
+        let ac = est.first_caustic_a.expect("Expected caustic before z=0");
+        // Forward difference across one cell from the node q_x = L/2 (k*q = pi) gives
+        // chord slope sin(k*dx)/(k*dx) = sin(pi/8)/(pi/8) ~ 0.9745.
+        let expected_discrete_ac = target_a_caustic * (k * dx) / (k * dx).sin();
+        assert!(
+            (ac - expected_discrete_ac).abs() < 1e-6,
+            "Expected discrete caustic a={:.6}, got {:.6}",
+            expected_discrete_ac,
+            ac
+        );
+        assert!(est.recommended_a_switch > a_start && est.recommended_a_switch < ac);
+        assert!(
+            est.shell_crossed_frac_z0 > 0.4 && est.shell_crossed_frac_z0 <= 0.5,
+            "Unexpected crossed frac: {}",
+            est.shell_crossed_frac_z0
+        );
+    }
+
+    #[test]
+    fn test_predict_analytic_shell_crossing_unperturbed_and_already_crossed() {
+        let n = 8usize;
+        let l_box = 32.0_f64;
+        let a_start = 0.02_f64;
+
+        // 1. Unperturbed sheet: no caustic before z=0, clamps to safe late handover floor (a <= 0.5).
+        let unpert = PhaseSpaceSheet::new_unperturbed(n, l_box);
+        let est0 = unpert.predict_analytic_shell_crossing(a_start);
+        assert!(est0.first_caustic_a.is_none());
+        assert_eq!(est0.inverted_at_start, 0);
+        assert!((est0.min_jacobian_at_start - 1.0).abs() < 1e-12);
+        assert!((est0.recommended_a_switch - 0.5).abs() < 1e-12);
+
+        // 2. Strongly inverted sheet already past caustic at a_start.
+        let mut crossed = PhaseSpaceSheet::new_unperturbed(n, l_box);
+        let dx = l_box / (n as f64);
+        for ix in 0..n {
+            for iy in 0..n {
+                for iz in 0..n {
+                    let idx = crossed.idx(ix, iy, iz);
+                    if ix == 2 {
+                        crossed.psi_x[idx] = 2.0 * dx;
+                    }
+                }
+            }
+        }
+        let est1 = crossed.predict_analytic_shell_crossing(a_start);
+        assert!(est1.inverted_at_start > 0);
+        assert!(est1.min_jacobian_at_start < 0.0);
+        assert!(est1.first_caustic_a.unwrap() <= a_start);
+        assert!(est1.recommended_a_switch > a_start);
+        assert!(est1.recommended_a_switch <= a_start * 1.05);
+    }
+}
+

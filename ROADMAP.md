@@ -58,7 +58,9 @@ In the original hybrid pipeline, after switching from Phase 1 (RZA) to Phase 2 (
 - [x] **3.3 Partition-sourced global Buchert backreaction (`--cosmology backreaction`)**:
   - added `CosmologyMode::Backreaction` in `integrator.rs` with trapezoidal `refine_backreaction_step` updating `q_feedback_gyr2` and integrated `q_a2_integral` consistently with `box_omega_params` and `PoissonSolver3D`,
   - added `--backreaction-source <twd|cld:D>` and `--backreaction-estimator <total|biscale>` in `hybrid.rs` and `main.rs`, defaulting to active-source-only partition tracking unless explicit `--domains` are requested (`resolve_active_partitions`), with full HDF5 snapshot persistence (`snapshot.rs`) and unit/end-to-end verification (`box128_n64` & `test_ic_64`).
-- [ ] **3.4 Automatic shell-crossing handover detection (`--z-switch auto`)**: detect first Lagrangian caustic / shell-crossing automatically in Phase 1 (e.g., Jacobian $\det J_i \to 0$ / critical $\delta_{\text{coll}}$ or multi-stream threshold) to determine optimal $z_{\mathrm{switch}}$ per IC while preserving manual `--z-switch <z>`.
+- [x] **3.4 Automatic shell-crossing handover detection (`--z-switch auto`)**:
+  - added `PhaseSpaceSheet::predict_analytic_shell_crossing` (`AnalyticCausticEstimate`) in `sheet.rs` solving the exact normalized cubic Jacobian `det(I + g * dPsi/dq) = 0` across all `6 * N^3` Kuhn tetrahedra to locate the earliest analytic Zel'dovich caustic (`first_caustic_a`, `first_caustic_z`) and select a pre-caustic handover `a_switch = 0.70 * a_caustic` (safely clamped to `(a_start * 1.02, 0.50]`),
+  - added `ZSwitchSpec` (`Auto` default | `Manual(f64)`) in `hybrid.rs` and `main.rs` so `--z-switch auto` is the default while manual `--z-switch <Z>` overrides remain supported (`test_predict_analytic_shell_crossing_*`, `test_z_switch_auto_and_validation`, verified end-to-end on `box128_n64` -> `z_switch = 9.54` and `test_ic_64` -> `z_switch = 35.12`).
 
 ---
 
