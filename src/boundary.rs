@@ -355,13 +355,9 @@ impl LagrangianBoundaryMesh {
                         let du_ab = [ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2]];
                         let du_ac = [uc[0] - ua[0], uc[1] - ua[1], uc[2] - ua[2]];
 
-                        let mut two_da = cross(dx_ab, dx_ac);
+                        let two_da = cross(dx_ab, dx_ac);
                         let lag_area = dot(two_daq, two_daq).sqrt();
                         let tri_folded = dot(two_da, two_daq) < 0.0;
-                        // Preserve outward normal orientation if boundary triangle folded across a caustic
-                        if tri_folded {
-                            two_da = [-two_da[0], -two_da[1], -two_da[2]];
-                        }
                         let folded_lag_area = if tri_folded { lag_area } else { 0.0 };
                         let u_sum = [ua[0] + ub[0] + uc[0], ua[1] + ub[1] + uc[1], ua[2] + ub[2] + uc[2]];
 
@@ -434,7 +430,7 @@ impl LagrangianBoundaryMesh {
             .map(|k| {
                 let v_lag = self.w_lagrangian[k] * box_vol;
                 let v_raw = v_lag + flux_totals[k][0];
-                let caustic_folded = v_raw <= 1e-6 * v_lag;
+                let caustic_folded = v_raw <= 1e-3 * v_lag;
                 let vol = v_raw.max(1e-6 * v_lag);
 
                 let lag_area = flux_totals[k][4];

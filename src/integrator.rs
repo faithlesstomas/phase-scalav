@@ -472,7 +472,22 @@ impl TetPmSimulation {
                 let h_start = self.hubble_at(self.a_d_prev);
                 let d_ln_a_half = (0.5 * self.a_d_prev * self.a_d_prev * h_start * dtau).min(0.1);
                 let a_mid = self.a_d_prev * d_ln_a_half.exp();
-                let h_mid = self.hubble_at(a_mid);
+                let h_mid = match self.cosmology_mode {
+                    CosmologyMode::EdS => self.h_bg_sq(a_mid).max(1e-12).sqrt(),
+                    CosmologyMode::ClosedLoopBuchert | CosmologyMode::Backreaction => {
+                        let q_step_pred = if self.cosmology_mode == CosmologyMode::Backreaction {
+                            self.q_feedback_gyr2
+                        } else {
+                            self.q_prev
+                        };
+                        let da2_mid = a_mid * a_mid - self.a_d_prev * self.a_d_prev;
+                        let iq_mid = self.q_a2_integral + q_step_pred * da2_mid;
+                        (self.h_bg_sq(a_mid) + iq_mid / (3.0 * a_mid * a_mid))
+                            .max(1e-12)
+                            .sqrt()
+                    }
+                    CosmologyMode::Static => 1.0,
+                };
                 let d_ln_a = (a_mid * a_mid * h_mid * dtau).min(0.2);
                 self.a_d = self.a_d_prev * d_ln_a.exp();
                 let dt = a_mid * a_mid * dtau;

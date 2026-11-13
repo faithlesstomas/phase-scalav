@@ -1,7 +1,7 @@
 //! Phase space sheet in Structure of Arrays (SoA) layout with domain averaging.
 
 use crate::grafic::read_grafic_cube;
-use crate::kuhn::{eval_tetrahedron, KUHN_TETS};
+use crate::kuhn::{eval_tetrahedron_fluxes, KUHN_TETS};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -299,25 +299,30 @@ impl PhaseSpaceSheet {
                                     [self.vx[v[3]], self.vy[v[3]], self.vz[v[3]]],
                                 ];
 
-                                let (vol_signed, inv_i, inv_ii, inv_iii) =
-                                    eval_tetrahedron(&pos, &vel, self.box_size, inv_box);
+                                let (vol_signed, flux_i, flux_ii, flux_iii) =
+                                    eval_tetrahedron_fluxes(&pos, &vel, self.box_size, inv_box);
 
                                 if vol_signed <= 0.0 {
                                     inverted_count += 1;
                                 }
 
-                                let w = vol_signed.abs();
-                                vol_sum += w;
-                                i_sum += w * inv_i;
-                                i_sq_sum += w * inv_i * inv_i;
-                                ii_sum += w * inv_ii;
-                                iii_sum += w * inv_iii;
+                                vol_sum += vol_signed;
+                                i_sum += flux_i;
+                                if vol_signed.abs() > 1e-18 {
+                                    i_sq_sum += (flux_i * flux_i) / vol_signed;
+                                }
+                                ii_sum += flux_ii;
+                                iii_sum += flux_iii;
                             }
                         }
                     }
                 }
 
-                let inv_vol = if vol_sum > 1e-30 { 1.0 / vol_sum } else { 0.0 };
+                let inv_vol = if vol_sum.abs() > 1e-30 {
+                    1.0 / vol_sum
+                } else {
+                    0.0
+                };
                 let i_av = (i_sum * inv_vol) * s1;
                 let i_sq_av = (i_sq_sum * inv_vol) * s2;
                 let ii_av = (ii_sum * inv_vol) * s2;

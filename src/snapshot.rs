@@ -14,11 +14,13 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::fs;
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::apsd::ApsdConfig;
 use crate::deposit::generate_kuhn_mesh;
 use crate::hybrid::{DomainTracker, HybridStepRecord};
 use crate::integrator::{CosmologyMode, TetPmSimulation};
-use crate::kuhn::eval_tetrahedron;
+use crate::kuhn::eval_tetrahedron_fluxes;
 use crate::vqza_native::KMS_PER_MPCGYR;
 
 type HidT = i64;
@@ -623,20 +625,19 @@ fn read_dataset_u8(loc_id: HidT, name: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Simplicial cell-level invariants and Eulerian velocity field for full analysis snapshots.
-struct SnapshotMeshFields {
+/// Cell-level Lagrangian invariants and caustic counts for analysis snapshots.
+struct SnapshotInvariantFields {
     cell_i: Vec<f64>,
     cell_ii: Vec<f64>,
     cell_iii: Vec<f64>,
     cell_jacobian_j: Vec<f64>,
     cell_inv_tets: Vec<u8>,
-    v_euler_kms: Vec<f64>,
 }
 
 /// Computes 3D cell-level invariants `I(q)` [Gyr^-1], `II(q)` [Gyr^-2], `III(q)` [Gyr^-3],
-/// signed volume Jacobian `J = V_E / V_L`, inverted tetrahedron count (`0..6`),
-/// and Eulerian CIC velocity field `v_euler(x)` [km/s] from the current phase-space sheet.
-fn compute_snapshot_mesh_fields(sim: &TetPmSimulation) -> SnapshotMeshFields {
+/// signed volume Jacobian `J = V_E / V_L`, and inverted tetrahedron count (`0..6`) using
+/// division-free signed cofactor fluxes (without `vol.abs()`).
+fn compute_snapshot_invariant_fields(sim: &TetPmSimulation) -> SnapshotInvariantFields {
     let n = sim.n_grid;
     let n_cells = n * n * n;
     let inv_box = 1.0 / sim.box_size;
@@ -647,56 +648,76 @@ fn compute_snapshot_mesh_fields(sim: &TetPmSimulation) -> SnapshotMeshFields {
     let inv_a4 = inv_a2 * inv_a2;
     let inv_a6 = inv_a4 * inv_a2;
 
-    // 1. Lagrangian cell-level invariants I(q), II(q), III(q), volume Jacobian J, and inverted_tet_count
     let mut cell_i = vec![0.0_f64; n_cells];
     let mut cell_ii = vec![0.0_f64; n_cells];
     let mut cell_iii = vec![0.0_f64; n_cells];
     let mut cell_jacobian_j = vec![0.0_f64; n_cells];
     let mut cell_inv_tets = vec![0_u8; n_cells];
 
-    for c_idx in 0..n_cells {
-        let base_tet = 6 * c_idx;
-        let mut v_abs_sum = 0.0_f64;
-        let mut v_signed_sum = 0.0_f64;
-        let mut i_sum = 0.0_f64;
-        let mut ii_sum = 0.0_f64;
-        let mut iii_sum = 0.0_f64;
-        let mut inv_cnt = 0_u8;
+    cell_i
+        .par_iter_mut()
+        .zip(&mut cell_ii)
+        .zip(&mut cell_iii)
+        .zip(&mut cell_jacobian_j)
+        .zip(&mut cell_inv_tets)
+        .enumerate()
+        .for_each(|(c_idx, ((((ci_out, cii_out), ciii_out), j_out), inv_out))| {
+            let base_tet = 6 * c_idx;
+            let mut v_signed_sum = 0.0_f64;
+            let mut f_i_sum = 0.0_f64;
+            let mut f_ii_sum = 0.0_f64;
+            let mut f_iii_sum = 0.0_f64;
+            let mut inv_cnt = 0_u8;
 
-        for sub in 0..6 {
-            let tet = &sim.tets[base_tet + sub];
-            let p_arr = [
-                sim.pos[tet.v[0]],
-                sim.pos[tet.v[1]],
-                sim.pos[tet.v[2]],
-                sim.pos[tet.v[3]],
-            ];
-            let v_arr = [
-                sim.vel[tet.v[0]],
-                sim.vel[tet.v[1]],
-                sim.vel[tet.v[2]],
-                sim.vel[tet.v[3]],
-            ];
-            let (vol, inv_i, inv_ii, inv_iii) =
-                eval_tetrahedron(&p_arr, &v_arr, sim.box_size, inv_box);
-            if vol < 0.0 {
-                inv_cnt += 1;
+            for sub in 0..6 {
+                let tet = &sim.tets[base_tet + sub];
+                let p_arr = [
+                    sim.pos[tet.v[0]],
+                    sim.pos[tet.v[1]],
+                    sim.pos[tet.v[2]],
+                    sim.pos[tet.v[3]],
+                ];
+                let v_arr = [
+                    sim.vel[tet.v[0]],
+                    sim.vel[tet.v[1]],
+                    sim.vel[tet.v[2]],
+                    sim.vel[tet.v[3]],
+                ];
+                let (vol_signed, flux_i, flux_ii, flux_iii) =
+                    eval_tetrahedron_fluxes(&p_arr, &v_arr, sim.box_size, inv_box);
+                if vol_signed < 0.0 {
+                    inv_cnt += 1;
+                }
+                v_signed_sum += vol_signed;
+                f_i_sum += flux_i;
+                f_ii_sum += flux_ii;
+                f_iii_sum += flux_iii;
             }
-            let v_abs = vol.abs().max(1e-30);
-            v_abs_sum += v_abs;
-            v_signed_sum += vol;
-            i_sum += v_abs * inv_i;
-            ii_sum += v_abs * inv_ii;
-            iii_sum += v_abs * inv_iii;
-        }
-        cell_i[c_idx] = (i_sum / v_abs_sum) * inv_a2;
-        cell_ii[c_idx] = (ii_sum / v_abs_sum) * inv_a4;
-        cell_iii[c_idx] = (iii_sum / v_abs_sum) * inv_a6;
-        cell_jacobian_j[c_idx] = v_signed_sum * inv_cell_vol_lag;
-        cell_inv_tets[c_idx] = inv_cnt;
-    }
+            if v_signed_sum.abs() > 1e-12 * cell_vol_lag {
+                let inv_v = 1.0 / v_signed_sum;
+                *ci_out = (f_i_sum * inv_v) * inv_a2;
+                *cii_out = (f_ii_sum * inv_v) * inv_a4;
+                *ciii_out = (f_iii_sum * inv_v) * inv_a6;
+            }
+            *j_out = v_signed_sum * inv_cell_vol_lag;
+            *inv_out = inv_cnt;
+        });
 
-    // 2. Eulerian CIC velocity field [N, N, N, 3] in km/s
+    SnapshotInvariantFields {
+        cell_i,
+        cell_ii,
+        cell_iii,
+        cell_jacobian_j,
+        cell_inv_tets,
+    }
+}
+
+/// Computes the 3D Eulerian CIC velocity field `[N, N, N, 3]` [km/s] separately so
+/// invariant arrays can be dropped before allocating velocity buffers.
+fn compute_snapshot_eulerian_velocity(sim: &TetPmSimulation) -> Vec<f64> {
+    let n = sim.n_grid;
+    let n_cells = n * n * n;
+    let inv_a = 1.0 / sim.a_d.max(1e-8);
     let mut v_euler_sum = vec![0.0_f64; n_cells * 3];
     let mut w_euler_sum = vec![0.0_f64; n_cells];
     let dx = sim.box_size / (n as f64);
@@ -737,23 +758,19 @@ fn compute_snapshot_mesh_fields(sim: &TetPmSimulation) -> SnapshotMeshFields {
         }
     }
 
-    for idx in 0..n_cells {
-        let w = w_euler_sum[idx];
-        if w > 1e-12 {
-            v_euler_sum[3 * idx] /= w;
-            v_euler_sum[3 * idx + 1] /= w;
-            v_euler_sum[3 * idx + 2] /= w;
-        }
-    }
+    v_euler_sum
+        .par_chunks_exact_mut(3)
+        .zip(&w_euler_sum)
+        .for_each(|(v, &w)| {
+            if w > 1e-12 {
+                let inv_w = 1.0 / w;
+                v[0] *= inv_w;
+                v[1] *= inv_w;
+                v[2] *= inv_w;
+            }
+        });
 
-    SnapshotMeshFields {
-        cell_i,
-        cell_ii,
-        cell_iii,
-        cell_jacobian_j,
-        cell_inv_tets,
-        v_euler_kms: v_euler_sum,
-    }
+    v_euler_sum
 }
 
 fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<(), String> {
@@ -795,6 +812,48 @@ fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<()
         .map(|&b| if b { 1 } else { 0 })
         .collect();
     write_dataset_u8(grp.id, "is_void", &[nb], &void_u8)?;
+
+    let sub_will_collapse: Vec<u8> = tracker
+        .subdomains
+        .iter()
+        .map(|s| if s.will_collapse { 1 } else { 0 })
+        .collect();
+    let sub_a_turn: Vec<f64> = tracker.subdomains.iter().map(|s| s.a_turn).collect();
+    let sub_a_vir_base: Vec<f64> = tracker.subdomains.iter().map(|s| s.a_vir_base).collect();
+    let sub_a_vir_safe: Vec<f64> = tracker.subdomains.iter().map(|s| s.a_vir_safe).collect();
+    let sub_omega_vir: Vec<f64> = tracker.subdomains.iter().map(|s| s.omega_vir).collect();
+    let sub_t_gate: Vec<f64> = tracker.subdomains.iter().map(|s| s.t_gate).collect();
+    let sub_gate_w: Vec<f64> = tracker.subdomains.iter().map(|s| s.gate_w).collect();
+    let sub_pi_trace_pec: Vec<f64> = tracker.subdomains.iter().map(|s| s.pi_trace_pec).collect();
+    let sub_pi_aniso: Vec<f64> = tracker.subdomains.iter().map(|s| s.pi_aniso).collect();
+    let sub_virial_ratio_2k_w: Vec<f64> = tracker
+        .subdomains
+        .iter()
+        .map(|s| s.virial_ratio_2k_w)
+        .collect();
+    let sub_phi_well_depth: Vec<f64> = tracker
+        .subdomains
+        .iter()
+        .map(|s| s.phi_well_depth)
+        .collect();
+    let sub_has_live_virial: Vec<u8> = tracker
+        .subdomains
+        .iter()
+        .map(|s| if s.has_live_virial { 1 } else { 0 })
+        .collect();
+
+    write_dataset_u8(grp.id, "sub_will_collapse", &[nb], &sub_will_collapse)?;
+    write_dataset_f64(grp.id, "sub_a_turn", &[nb], &sub_a_turn)?;
+    write_dataset_f64(grp.id, "sub_a_vir_base", &[nb], &sub_a_vir_base)?;
+    write_dataset_f64(grp.id, "sub_a_vir_safe", &[nb], &sub_a_vir_safe)?;
+    write_dataset_f64(grp.id, "sub_omega_vir", &[nb], &sub_omega_vir)?;
+    write_dataset_f64(grp.id, "sub_t_gate", &[nb], &sub_t_gate)?;
+    write_dataset_f64(grp.id, "sub_gate_w", &[nb], &sub_gate_w)?;
+    write_dataset_f64(grp.id, "sub_pi_trace_pec", &[nb], &sub_pi_trace_pec)?;
+    write_dataset_f64(grp.id, "sub_pi_aniso", &[nb], &sub_pi_aniso)?;
+    write_dataset_f64(grp.id, "sub_virial_ratio_2k_w", &[nb], &sub_virial_ratio_2k_w)?;
+    write_dataset_f64(grp.id, "sub_phi_well_depth", &[nb], &sub_phi_well_depth)?;
+    write_dataset_u8(grp.id, "sub_has_live_virial", &[nb], &sub_has_live_virial)?;
 
     let nh = tracker.history.len() as u64;
     if nh > 0 {
@@ -948,6 +1007,105 @@ pub fn restore_tracker_from_group(
     }
     if vir_u8.len() == nb {
         tracker.is_virialised = vir_u8.into_iter().map(|x| x != 0).collect();
+    }
+
+    if tracker.subdomains.len() == nb {
+        if grp.link_exists("sub_will_collapse") {
+            let v = read_dataset_u8(grp.id, "sub_will_collapse")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.will_collapse = x != 0;
+                }
+            }
+        }
+        if grp.link_exists("sub_a_turn") {
+            let v = read_dataset_f64(grp.id, "sub_a_turn")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.a_turn = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_a_vir_base") {
+            let v = read_dataset_f64(grp.id, "sub_a_vir_base")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.a_vir_base = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_a_vir_safe") {
+            let v = read_dataset_f64(grp.id, "sub_a_vir_safe")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.a_vir_safe = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_omega_vir") {
+            let v = read_dataset_f64(grp.id, "sub_omega_vir")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.omega_vir = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_t_gate") {
+            let v = read_dataset_f64(grp.id, "sub_t_gate")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.t_gate = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_gate_w") {
+            let v = read_dataset_f64(grp.id, "sub_gate_w")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.gate_w = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_pi_trace_pec") {
+            let v = read_dataset_f64(grp.id, "sub_pi_trace_pec")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.pi_trace_pec = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_pi_aniso") {
+            let v = read_dataset_f64(grp.id, "sub_pi_aniso")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.pi_aniso = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_virial_ratio_2k_w") {
+            let v = read_dataset_f64(grp.id, "sub_virial_ratio_2k_w")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.virial_ratio_2k_w = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_phi_well_depth") {
+            let v = read_dataset_f64(grp.id, "sub_phi_well_depth")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.phi_well_depth = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_has_live_virial") {
+            let v = read_dataset_u8(grp.id, "sub_has_live_virial")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.has_live_virial = x != 0;
+                }
+            }
+        }
     }
 
     tracker.history.clear();
@@ -1204,18 +1362,23 @@ fn write_hdf5_internal(
                 )?;
             }
 
-            let mf = compute_snapshot_mesh_fields(sim);
-            write_dataset_f64(ef.id, "invariant_i", &[n, n, n], &mf.cell_i)?;
-            write_dataset_f64(ef.id, "invariant_ii", &[n, n, n], &mf.cell_ii)?;
-            write_dataset_f64(ef.id, "invariant_iii", &[n, n, n], &mf.cell_iii)?;
-            write_dataset_f64(ef.id, "volume_jacobian_j", &[n, n, n], &mf.cell_jacobian_j)?;
-            write_dataset_u8(ef.id, "inverted_tet_count", &[n, n, n], &mf.cell_inv_tets)?;
-            write_dataset_f64(
-                ef.id,
-                "eulerian_velocity_field_kms",
-                &[n, n, n, 3],
-                &mf.v_euler_kms,
-            )?;
+            {
+                let mf = compute_snapshot_invariant_fields(sim);
+                write_dataset_f64(ef.id, "invariant_i", &[n, n, n], &mf.cell_i)?;
+                write_dataset_f64(ef.id, "invariant_ii", &[n, n, n], &mf.cell_ii)?;
+                write_dataset_f64(ef.id, "invariant_iii", &[n, n, n], &mf.cell_iii)?;
+                write_dataset_f64(ef.id, "volume_jacobian_j", &[n, n, n], &mf.cell_jacobian_j)?;
+                write_dataset_u8(ef.id, "inverted_tet_count", &[n, n, n], &mf.cell_inv_tets)?;
+            }
+            {
+                let v_euler_kms = compute_snapshot_eulerian_velocity(sim);
+                write_dataset_f64(
+                    ef.id,
+                    "eulerian_velocity_field_kms",
+                    &[n, n, n, 3],
+                    &v_euler_kms,
+                )?;
+            }
 
             if let Some(basin_ids) = watershed_basin_id {
                 if basin_ids.len() == total_cells {
@@ -1461,6 +1624,123 @@ mod tests {
                 assert!((sim_full.vel[i][c] - sim_restarted.vel[i][c]).abs() < 1e-15);
             }
         }
+
+        let _ = std::fs::remove_file(&tmp_h5);
+    }
+
+    #[test]
+    fn test_hdf5_tracker_subdomain_virial_persistence() {
+        use crate::boundary::LagrangianBoundaryMesh;
+        use crate::hybrid::DomainTracker;
+        use crate::vqza_native::DomainInput;
+
+        let n_grid = 4usize;
+        let box_size = 16.0_f64;
+        let d_part = 2usize;
+        let init_i = vec![-0.1_f64; d_part * d_part * d_part];
+        let bmesh = LagrangianBoundaryMesh::from_cubic_partition(n_grid, box_size, d_part, &init_i);
+        let nb = bmesh.n_basins;
+        let dom_inputs = vec![
+            DomainInput {
+                w_lagrangian: 1.0 / (nb as f64),
+                i_av: -0.1,
+                ii_av: 0.002,
+                iii_av: -1e-5,
+                sigma_v_kms: 120.0,
+                l_eff_mpc: 8.0,
+            };
+            nb
+        ];
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+        let a_init = 0.05_f64;
+
+        let mut tracker = DomainTracker::new(
+            format!("cld_d{}", d_part),
+            d_part,
+            bmesh.clone(),
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        tracker.is_virialised[0] = true;
+        tracker.min_vol_halo[0] = 0.25;
+        let sub = &mut tracker.subdomains[0];
+        sub.will_collapse = true;
+        sub.a_turn = 0.28;
+        sub.a_vir_base = 0.16;
+        sub.a_vir_safe = 0.19;
+        sub.omega_vir = 1.45;
+        sub.t_gate = 2.3;
+        sub.gate_w = 0.42;
+        sub.pi_trace_pec = 0.085;
+        sub.pi_aniso = 0.77;
+        sub.virial_ratio_2k_w = 1.38;
+        sub.phi_well_depth = -0.14;
+        sub.has_live_virial = true;
+
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        for p in &mut pos {
+            p[0] *= box_size;
+            p[1] *= box_size;
+            p[2] *= box_size;
+        }
+        let vel = vec![[0.0; 3]; pos.len()];
+        let sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e12,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            0.2,
+            0.5,
+            CosmologyMode::Backreaction,
+            ApsdConfig::disabled(),
+        );
+
+        let tmp_h5 = std::env::temp_dir().join("test_phase_scalav_subdomain_persist.h5");
+        write_hdf5_checkpoint(
+            &tmp_h5,
+            &sim,
+            1.0,
+            10.0,
+            None,
+            std::slice::from_ref(&tracker),
+            None,
+        )
+        .expect("Failed to write subdomain checkpoint");
+
+        let restored_base = DomainTracker::new(
+            format!("cld_d{}", d_part),
+            d_part,
+            bmesh,
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        let mut restored_list = vec![restored_base];
+        load_hdf5_snapshot(&tmp_h5, Some(&mut restored_list), None)
+            .expect("Failed to reload subdomain checkpoint");
+
+        let r_sub = &restored_list[0].subdomains[0];
+        assert!(restored_list[0].is_virialised[0]);
+        assert!((restored_list[0].min_vol_halo[0] - 0.25).abs() < 1e-15);
+        assert_eq!(r_sub.will_collapse, true);
+        assert!((r_sub.a_turn - 0.28).abs() < 1e-15);
+        assert!((r_sub.a_vir_base - 0.16).abs() < 1e-15);
+        assert!((r_sub.a_vir_safe - 0.19).abs() < 1e-15);
+        assert!((r_sub.omega_vir - 1.45).abs() < 1e-15);
+        assert!((r_sub.t_gate - 2.3).abs() < 1e-15);
+        assert!((r_sub.gate_w - 0.42).abs() < 1e-15);
+        assert!((r_sub.pi_trace_pec - 0.085).abs() < 1e-15);
+        assert!((r_sub.pi_aniso - 0.77).abs() < 1e-15);
+        assert!((r_sub.virial_ratio_2k_w - 1.38).abs() < 1e-15);
+        assert!((r_sub.phi_well_depth - (-0.14)).abs() < 1e-15);
+        assert_eq!(r_sub.has_live_virial, true);
 
         let _ = std::fs::remove_file(&tmp_h5);
     }

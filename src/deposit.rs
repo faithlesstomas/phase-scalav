@@ -12,9 +12,26 @@
 
 use rayon::prelude::*;
 use std::f64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::apsd::{refine_tetrahedron_adaptive, ApsdConfig, ApsdStats, SubTet};
 use crate::poisson::idx3d;
+
+/// Lock-free atomic f64 addition using relaxed compare-exchange on bit patterns.
+#[inline(always)]
+fn atomic_add_f64(slot: &AtomicU64, delta: f64) {
+    if delta == 0.0 {
+        return;
+    }
+    let mut cur = slot.load(Ordering::Relaxed);
+    loop {
+        let next = (f64::from_bits(cur) + delta).to_bits();
+        match slot.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// A single tetrahedron descriptor with 4 vertex indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +143,64 @@ impl TetDeposition {
         }
     }
 
+    /// Shared atomic CIC quadrature point accumulator for both base and APSD deposition.
+    #[inline(always)]
+    fn deposit_point_atomic(
+        &self,
+        grid: &[AtomicU64],
+        px: f64,
+        py: f64,
+        pz: f64,
+        q_mass: f64,
+    ) {
+        let n = self.n_grid;
+        let l = self.box_size;
+        let inv_dx = (n as f64) / l;
+
+        // Fast periodic wrap: avoid fmod when in [0, l)
+        let rx = if px >= 0.0 && px < l { px } else { px.rem_euclid(l) };
+        let ry = if py >= 0.0 && py < l { py } else { py.rem_euclid(l) };
+        let rz = if pz >= 0.0 && pz < l { pz } else { pz.rem_euclid(l) };
+
+        let fx = (rx * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+        let fy = (ry * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+        let fz = (rz * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+
+        let ix0 = fx as usize;
+        let iy0 = fy as usize;
+        let iz0 = fz as usize;
+
+        let ix1 = if ix0 + 1 == n { 0 } else { ix0 + 1 };
+        let iy1 = if iy0 + 1 == n { 0 } else { iy0 + 1 };
+        let iz1 = if iz0 + 1 == n { 0 } else { iz0 + 1 };
+
+        let tx = fx - ix0 as f64;
+        let ty = fy - iy0 as f64;
+        let tz = fz - iz0 as f64;
+
+        let w000 = (1.0 - tx) * (1.0 - ty) * (1.0 - tz);
+        let w001 = (1.0 - tx) * (1.0 - ty) * tz;
+        let w010 = (1.0 - tx) * ty * (1.0 - tz);
+        let w011 = (1.0 - tx) * ty * tz;
+        let w100 = tx * (1.0 - ty) * (1.0 - tz);
+        let w101 = tx * (1.0 - ty) * tz;
+        let w110 = tx * ty * (1.0 - tz);
+        let w111 = tx * ty * tz;
+
+        atomic_add_f64(&grid[idx3d(ix0, iy0, iz0, n)], q_mass * w000);
+        atomic_add_f64(&grid[idx3d(ix0, iy0, iz1, n)], q_mass * w001);
+        atomic_add_f64(&grid[idx3d(ix0, iy1, iz0, n)], q_mass * w010);
+        atomic_add_f64(&grid[idx3d(ix0, iy1, iz1, n)], q_mass * w011);
+        atomic_add_f64(&grid[idx3d(ix1, iy0, iz0, n)], q_mass * w100);
+        atomic_add_f64(&grid[idx3d(ix1, iy0, iz1, n)], q_mass * w101);
+        atomic_add_f64(&grid[idx3d(ix1, iy1, iz0, n)], q_mass * w110);
+        atomic_add_f64(&grid[idx3d(ix1, iy1, iz1, n)], q_mass * w111);
+    }
+
     /// Deposits the continuous mass of all tetrahedra onto a 3D density grid.
+    ///
+    /// Uses a single shared `AtomicU64` grid across contiguous `tets` chunks to keep peak
+    /// memory O(N^3) rather than O(threads * N^3) for N=256^3 runs.
     ///
     /// Parameters:
     /// - `pos`: Vertex coordinates array of shape (n_vertices, 3).
@@ -138,7 +212,6 @@ impl TetDeposition {
     pub fn deposit_tetrahedra(&self, pos: &[[f64; 3]], tets: &[SimplexTet], total_mass: f64) -> Vec<f64> {
         let n = self.n_grid;
         let total_cells = n * n * n;
-        let inv_dx = (n as f64) / self.box_size;
         let l = self.box_size;
         let cell_vol = self.dx * self.dx * self.dx;
 
@@ -146,94 +219,46 @@ impl TetDeposition {
         assert!(n_tets > 0, "Tetrahedra list cannot be empty");
         let tet_mass = total_mass / (n_tets as f64);
 
-        // Multi-threaded accumulation using thread-local grids via fold + reduce to avoid lock contention
-        let mut global_mass_grid = tets
-            .par_chunks(2048)
-            .fold(
-                || vec![0.0_f64; total_cells],
-                |mut local_grid, chunk| {
-                    for tet in chunk {
-                        let p0 = pos[tet.v[0]];
-                        let p1 = pos[tet.v[1]];
-                        let p2 = pos[tet.v[2]];
-                        let p3 = pos[tet.v[3]];
+        let grid_atomic: Vec<AtomicU64> = (0..total_cells)
+            .into_par_iter()
+            .map(|_| AtomicU64::new(0))
+            .collect();
 
-                        // Unwrap periodic boundaries
-                        let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, l);
+        let n_threads = rayon::current_num_threads().max(1);
+        let chunk_size = n_tets.div_ceil(n_threads).max(2048);
 
-                        // Multi-point quadrature deposition
-                        for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
-                            let px = bary[0] * u0[0] + bary[1] * u1[0] + bary[2] * u2[0] + bary[3] * u3[0];
-                            let py = bary[0] * u0[1] + bary[1] * u1[1] + bary[2] * u2[1] + bary[3] * u3[1];
-                            let pz = bary[0] * u0[2] + bary[1] * u1[2] + bary[2] * u2[2] + bary[3] * u3[2];
+        tets.par_chunks(chunk_size).for_each(|chunk| {
+            for tet in chunk {
+                let p0 = pos[tet.v[0]];
+                let p1 = pos[tet.v[1]];
+                let p2 = pos[tet.v[2]];
+                let p3 = pos[tet.v[3]];
 
-                            let q_mass = tet_mass * w_q;
+                let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, l);
 
-                            // Fast periodic wrap: avoid fmod when in [0, l)
-                            let rx = if px >= 0.0 && px < l { px } else { px.rem_euclid(l) };
-                            let ry = if py >= 0.0 && py < l { py } else { py.rem_euclid(l) };
-                            let rz = if pz >= 0.0 && pz < l { pz } else { pz.rem_euclid(l) };
+                for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
+                    let px = bary[0] * u0[0] + bary[1] * u1[0] + bary[2] * u2[0] + bary[3] * u3[0];
+                    let py = bary[0] * u0[1] + bary[1] * u1[1] + bary[2] * u2[1] + bary[3] * u3[1];
+                    let pz = bary[0] * u0[2] + bary[1] * u1[2] + bary[2] * u2[2] + bary[3] * u3[2];
 
-                            let fx = (rx * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
-                            let fy = (ry * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
-                            let fz = (rz * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+                    self.deposit_point_atomic(&grid_atomic, px, py, pz, tet_mass * w_q);
+                }
+            }
+        });
 
-                            let ix0 = fx as usize;
-                            let iy0 = fy as usize;
-                            let iz0 = fz as usize;
-
-                            let ix1 = if ix0 + 1 == n { 0 } else { ix0 + 1 };
-                            let iy1 = if iy0 + 1 == n { 0 } else { iy0 + 1 };
-                            let iz1 = if iz0 + 1 == n { 0 } else { iz0 + 1 };
-
-                            let tx = fx - ix0 as f64;
-                            let ty = fy - iy0 as f64;
-                            let tz = fz - iz0 as f64;
-
-                            let w000 = (1.0 - tx) * (1.0 - ty) * (1.0 - tz);
-                            let w001 = (1.0 - tx) * (1.0 - ty) * tz;
-                            let w010 = (1.0 - tx) * ty * (1.0 - tz);
-                            let w011 = (1.0 - tx) * ty * tz;
-                            let w100 = tx * (1.0 - ty) * (1.0 - tz);
-                            let w101 = tx * (1.0 - ty) * tz;
-                            let w110 = tx * ty * (1.0 - tz);
-                            let w111 = tx * ty * tz;
-
-                            local_grid[idx3d(ix0, iy0, iz0, n)] += q_mass * w000;
-                            local_grid[idx3d(ix0, iy0, iz1, n)] += q_mass * w001;
-                            local_grid[idx3d(ix0, iy1, iz0, n)] += q_mass * w010;
-                            local_grid[idx3d(ix0, iy1, iz1, n)] += q_mass * w011;
-                            local_grid[idx3d(ix1, iy0, iz0, n)] += q_mass * w100;
-                            local_grid[idx3d(ix1, iy0, iz1, n)] += q_mass * w101;
-                            local_grid[idx3d(ix1, iy1, iz0, n)] += q_mass * w110;
-                            local_grid[idx3d(ix1, iy1, iz1, n)] += q_mass * w111;
-                        }
-                    }
-                    local_grid
-                },
-            )
-            .reduce(
-                || vec![0.0_f64; total_cells],
-                |mut a, b| {
-                    for (ga, gb) in a.iter_mut().zip(b) {
-                        *ga += gb;
-                    }
-                    a
-                },
-            );
-
-        // Convert mass to density: rho = mass / cell_vol
         let inv_cell_vol = 1.0 / cell_vol;
-        global_mass_grid.par_iter_mut().for_each(|m| *m *= inv_cell_vol);
-
-        global_mass_grid
+        grid_atomic
+            .into_par_iter()
+            .map(|slot| f64::from_bits(slot.into_inner()) * inv_cell_vol)
+            .collect()
     }
 
     /// Deposits continuous mass with optional Adaptive Phase-Space Density (APSD) refinement.
     ///
     /// When `apsd.enabled` is false, this performs standard 4-point Kuhn tetrahedral deposition with zero overhead.
     /// When `apsd.enabled` is true, tetrahedra whose phase-space edge elongation exceeds `apsd.edge_threshold`
-    /// are adaptively bisected along their longest phase-space edge down to `apsd.max_depth`.
+    /// are adaptively bisected along their longest phase-space edge down to `apsd.max_depth`,
+    /// normalizing velocity differences by the global velocity dispersion variance `\sigma_{v,0}^2`.
     pub fn deposit_tetrahedra_apsd(
         &self,
         pos: &[[f64; 3]],
@@ -256,7 +281,6 @@ impl TetDeposition {
 
         let n = self.n_grid;
         let total_cells = n * n * n;
-        let inv_dx = (n as f64) / self.box_size;
         let l = self.box_size;
         let cell_vol = self.dx * self.dx * self.dx;
         // In a Kuhn triangulation of a cube [0, dx]^3, the unperturbed edge lengths are dx, sqrt(2)*dx, and sqrt(3)*dx.
@@ -268,120 +292,117 @@ impl TetDeposition {
         assert!(n_tets > 0, "Tetrahedra list cannot be empty");
         let tet_mass = total_mass / (n_tets as f64);
 
-        let dummy_vel = vec![[0.0; 3]; pos.len()];
-        let v_slice = vel.unwrap_or(&dummy_vel);
+        let dummy_vel: Vec<[f64; 3]>;
+        let v_slice = match vel {
+            Some(v) => v,
+            None => {
+                dummy_vel = vec![[0.0; 3]; pos.len()];
+                &dummy_vel
+            }
+        };
 
-        let (mut global_mass_grid, total_stats) = tets
-            .par_chunks(2048)
-            .fold(
-                || (vec![0.0_f64; total_cells], ApsdStats::default()),
-                |(mut local_grid, mut local_stats), chunk| {
-                    local_stats.total_base_tets += chunk.len();
-                    let mut sub_buf = Vec::with_capacity(16);
+        // Global 3D velocity variance \sigma_{v,0}^2 so APSD's velocity term is dimensionless.
+        let sigma_v0_sq = if !v_slice.is_empty() {
+            let n_v = v_slice.len() as f64;
+            let (sx, sy, sz, s2) = v_slice
+                .par_iter()
+                .map(|v| (v[0], v[1], v[2], v[0] * v[0] + v[1] * v[1] + v[2] * v[2]))
+                .reduce(
+                    || (0.0, 0.0, 0.0, 0.0),
+                    |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+                );
+            let mx = sx / n_v;
+            let my = sy / n_v;
+            let mz = sz / n_v;
+            (s2 / n_v - (mx * mx + my * my + mz * mz)).max(1e-12)
+        } else {
+            1.0
+        };
 
-                    for tet in chunk {
-                        let p0 = pos[tet.v[0]];
-                        let p1 = pos[tet.v[1]];
-                        let p2 = pos[tet.v[2]];
-                        let p3 = pos[tet.v[3]];
+        let grid_atomic: Vec<AtomicU64> = (0..total_cells)
+            .into_par_iter()
+            .map(|_| AtomicU64::new(0))
+            .collect();
 
-                        let v0 = v_slice[tet.v[0]];
-                        let v1 = v_slice[tet.v[1]];
-                        let v2 = v_slice[tet.v[2]];
-                        let v3 = v_slice[tet.v[3]];
+        let n_threads = rayon::current_num_threads().max(1);
+        let chunk_size = n_tets.div_ceil(n_threads).max(2048);
 
-                        let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, l);
+        let total_stats = tets
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                let mut local_stats = ApsdStats {
+                    total_base_tets: chunk.len(),
+                    ..Default::default()
+                };
+                let mut sub_buf = Vec::with_capacity(16);
 
-                        let root = SubTet {
-                            pos: [u0, u1, u2, u3],
-                            vel: [v0, v1, v2, v3],
-                            mass_fraction: 1.0,
-                            depth: 0,
-                        };
+                for tet in chunk {
+                    let p0 = pos[tet.v[0]];
+                    let p1 = pos[tet.v[1]];
+                    let p2 = pos[tet.v[2]];
+                    let p3 = pos[tet.v[3]];
 
-                        sub_buf.clear();
-                        refine_tetrahedron_adaptive(root, apsd, dx0_sq, &mut sub_buf, &mut local_stats);
-                        local_stats.sub_tets_generated += sub_buf.len();
+                    let v0 = v_slice[tet.v[0]];
+                    let v1 = v_slice[tet.v[1]];
+                    let v2 = v_slice[tet.v[2]];
+                    let v3 = v_slice[tet.v[3]];
 
-                        for sub in &sub_buf {
-                            let sub_m = tet_mass * sub.mass_fraction;
+                    let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, l);
 
-                            for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
-                                let px = bary[0] * sub.pos[0][0]
-                                    + bary[1] * sub.pos[1][0]
-                                    + bary[2] * sub.pos[2][0]
-                                    + bary[3] * sub.pos[3][0];
-                                let py = bary[0] * sub.pos[0][1]
-                                    + bary[1] * sub.pos[1][1]
-                                    + bary[2] * sub.pos[2][1]
-                                    + bary[3] * sub.pos[3][1];
-                                let pz = bary[0] * sub.pos[0][2]
-                                    + bary[1] * sub.pos[1][2]
-                                    + bary[2] * sub.pos[2][2]
-                                    + bary[3] * sub.pos[3][2];
+                    let root = SubTet {
+                        pos: [u0, u1, u2, u3],
+                        vel: [v0, v1, v2, v3],
+                        mass_fraction: 1.0,
+                        depth: 0,
+                    };
 
-                                let q_mass = sub_m * w_q;
+                    sub_buf.clear();
+                    refine_tetrahedron_adaptive(
+                        root,
+                        apsd,
+                        dx0_sq,
+                        sigma_v0_sq,
+                        &mut sub_buf,
+                        &mut local_stats,
+                    );
+                    local_stats.sub_tets_generated += sub_buf.len();
 
-                                // Fast periodic wrap: avoid fmod when in [0, l)
-                                let rx = if px >= 0.0 && px < l { px } else { px.rem_euclid(l) };
-                                let ry = if py >= 0.0 && py < l { py } else { py.rem_euclid(l) };
-                                let rz = if pz >= 0.0 && pz < l { pz } else { pz.rem_euclid(l) };
+                    for sub in &sub_buf {
+                        let sub_m = tet_mass * sub.mass_fraction;
 
-                                let fx = (rx * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
-                                let fy = (ry * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
-                                let fz = (rz * inv_dx).clamp(0.0, (n - 1) as f64 + 0.99999999);
+                        for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
+                            let px = bary[0] * sub.pos[0][0]
+                                + bary[1] * sub.pos[1][0]
+                                + bary[2] * sub.pos[2][0]
+                                + bary[3] * sub.pos[3][0];
+                            let py = bary[0] * sub.pos[0][1]
+                                + bary[1] * sub.pos[1][1]
+                                + bary[2] * sub.pos[2][1]
+                                + bary[3] * sub.pos[3][1];
+                            let pz = bary[0] * sub.pos[0][2]
+                                + bary[1] * sub.pos[1][2]
+                                + bary[2] * sub.pos[2][2]
+                                + bary[3] * sub.pos[3][2];
 
-                                let ix0 = fx as usize;
-                                let iy0 = fy as usize;
-                                let iz0 = fz as usize;
-
-                                let ix1 = if ix0 + 1 == n { 0 } else { ix0 + 1 };
-                                let iy1 = if iy0 + 1 == n { 0 } else { iy0 + 1 };
-                                let iz1 = if iz0 + 1 == n { 0 } else { iz0 + 1 };
-
-                                let tx = fx - ix0 as f64;
-                                let ty = fy - iy0 as f64;
-                                let tz = fz - iz0 as f64;
-
-                                let w000 = (1.0 - tx) * (1.0 - ty) * (1.0 - tz);
-                                let w001 = (1.0 - tx) * (1.0 - ty) * tz;
-                                let w010 = (1.0 - tx) * ty * (1.0 - tz);
-                                let w011 = (1.0 - tx) * ty * tz;
-                                let w100 = tx * (1.0 - ty) * (1.0 - tz);
-                                let w101 = tx * (1.0 - ty) * tz;
-                                let w110 = tx * ty * (1.0 - tz);
-                                let w111 = tx * ty * tz;
-
-                                local_grid[idx3d(ix0, iy0, iz0, n)] += q_mass * w000;
-                                local_grid[idx3d(ix0, iy0, iz1, n)] += q_mass * w001;
-                                local_grid[idx3d(ix0, iy1, iz0, n)] += q_mass * w010;
-                                local_grid[idx3d(ix0, iy1, iz1, n)] += q_mass * w011;
-                                local_grid[idx3d(ix1, iy0, iz0, n)] += q_mass * w100;
-                                local_grid[idx3d(ix1, iy0, iz1, n)] += q_mass * w101;
-                                local_grid[idx3d(ix1, iy1, iz0, n)] += q_mass * w110;
-                                local_grid[idx3d(ix1, iy1, iz1, n)] += q_mass * w111;
-                            }
+                            self.deposit_point_atomic(&grid_atomic, px, py, pz, sub_m * w_q);
                         }
                     }
-                    (local_grid, local_stats)
-                },
-            )
-            .reduce(
-                || (vec![0.0_f64; total_cells], ApsdStats::default()),
-                |mut a, b| {
-                    for (ga, gb) in a.0.iter_mut().zip(b.0) {
-                        *ga += gb;
-                    }
-                    a.1.total_base_tets += b.1.total_base_tets;
-                    a.1.refined_tets += b.1.refined_tets;
-                    a.1.sub_tets_generated += b.1.sub_tets_generated;
-                    a.1.max_depth_reached = a.1.max_depth_reached.max(b.1.max_depth_reached);
-                    a
-                },
-            );
+                }
+                local_stats
+            })
+            .reduce(ApsdStats::default, |mut a, b| {
+                a.total_base_tets += b.total_base_tets;
+                a.refined_tets += b.refined_tets;
+                a.sub_tets_generated += b.sub_tets_generated;
+                a.max_depth_reached = a.max_depth_reached.max(b.max_depth_reached);
+                a
+            });
 
         let inv_cell_vol = 1.0 / cell_vol;
-        global_mass_grid.par_iter_mut().for_each(|m| *m *= inv_cell_vol);
+        let global_mass_grid = grid_atomic
+            .into_par_iter()
+            .map(|slot| f64::from_bits(slot.into_inner()) * inv_cell_vol)
+            .collect();
 
         (global_mass_grid, total_stats)
     }

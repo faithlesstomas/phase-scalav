@@ -100,11 +100,14 @@ pub fn find_longest_phase_space_edge(
     pos: &[[f64; 3]; 4],
     vel: &[[f64; 3]; 4],
     dx0_sq: f64,
+    sigma_v0_sq: f64,
     alpha_v: f64,
 ) -> (usize, (usize, usize), f64) {
     let mut max_sq = -1.0_f64;
     let mut best_edge_idx = 0;
     let mut best_pair = (0, 1);
+    let inv_dx0_sq = 1.0 / dx0_sq.max(1e-30);
+    let inv_sv0_sq = 1.0 / sigma_v0_sq.max(1e-30);
 
     for (idx, &(i, j)) in TET_EDGES.iter().enumerate() {
         let dx = pos[i][0] - pos[j][0];
@@ -117,7 +120,7 @@ pub fn find_longest_phase_space_edge(
         let dvz = vel[i][2] - vel[j][2];
         let dist_v_sq = dvx * dvx + dvy * dvy + dvz * dvz;
 
-        let metric_sq = dist_x_sq / dx0_sq + alpha_v * dist_v_sq;
+        let metric_sq = dist_x_sq * inv_dx0_sq + alpha_v * dist_v_sq * inv_sv0_sq;
         if metric_sq > max_sq {
             max_sq = metric_sq;
             best_edge_idx = idx;
@@ -187,6 +190,7 @@ pub fn refine_tetrahedron_adaptive(
     root: SubTet,
     config: &ApsdConfig,
     dx0_sq: f64,
+    sigma_v0_sq: f64,
     output: &mut Vec<SubTet>,
     stats: &mut ApsdStats,
 ) {
@@ -199,6 +203,7 @@ pub fn refine_tetrahedron_adaptive(
         &root.pos,
         &root.vel,
         dx0_sq,
+        sigma_v0_sq,
         config.velocity_weight,
     );
 
@@ -209,8 +214,8 @@ pub fn refine_tetrahedron_adaptive(
         }
         stats.max_depth_reached = stats.max_depth_reached.max(child1.depth);
 
-        refine_tetrahedron_adaptive(child1, config, dx0_sq, output, stats);
-        refine_tetrahedron_adaptive(child2, config, dx0_sq, output, stats);
+        refine_tetrahedron_adaptive(child1, config, dx0_sq, sigma_v0_sq, output, stats);
+        refine_tetrahedron_adaptive(child2, config, dx0_sq, sigma_v0_sq, output, stats);
     } else {
         output.push(root);
     }
@@ -246,7 +251,7 @@ mod tests {
         };
 
         // Longest edge is between (1,0,0) and (0,1,0), length sqrt(2)
-        let (_, edge, _) = find_longest_phase_space_edge(&pos, &vel, 1.0, 0.0);
+        let (_, edge, _) = find_longest_phase_space_edge(&pos, &vel, 1.0, 1.0, 0.0);
         let (c1, c2) = bisect_tetrahedron(&root, edge);
 
         let v1 = compute_tet_volume(c1.pos[0], c1.pos[1], c1.pos[2], c1.pos[3]);
@@ -283,7 +288,7 @@ mod tests {
         let mut output = Vec::new();
         let mut stats = ApsdStats::default();
 
-        refine_tetrahedron_adaptive(root, &config, 1.0, &mut output, &mut stats);
+        refine_tetrahedron_adaptive(root, &config, 1.0, 1.0, &mut output, &mut stats);
 
         assert!(output.len() > 1);
         assert_eq!(stats.refined_tets, 1);
@@ -291,5 +296,31 @@ mod tests {
 
         let total_mass_fraction: f64 = output.iter().map(|s| s.mass_fraction).sum();
         assert!((total_mass_fraction - 1.0).abs() < 1e-13);
+    }
+
+    #[test]
+    fn test_phase_space_metric_dimensionless_velocity_invariance() {
+        let pos = [
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+        ];
+        let vel1 = [
+            [0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let vel2 = [
+            [0.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [0.0, 0.0, 10.0],
+        ];
+        let (_, p1, m1) = find_longest_phase_space_edge(&pos, &vel1, 1.0, 4.0, 0.05);
+        let (_, p2, m2) = find_longest_phase_space_edge(&pos, &vel2, 1.0, 400.0, 0.05);
+        assert_eq!(p1, p2);
+        assert!((m1 - m2).abs() < 1e-14);
     }
 }
