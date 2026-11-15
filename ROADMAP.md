@@ -34,7 +34,7 @@ Hardcoded grid-cell thresholds (`1024` for $N=256$, `128` for $N=128$, `16` for 
 
 ---
 
-## Stage 2 (P1): Direct TetPM Particle / Surface Evolution for TWD & CLD Domains
+## Stage 2 (P1): Direct TetPM Particle / Surface Evolution for TB (TWD) & CLD Domains
 
 In the original hybrid pipeline, after switching from Phase 1 (RZA) to Phase 2 (`TetPM`), domain evolution in `advance_tracker_to_time` integrated the autonomous RZA2+virial ODE instead of measuring nonlinear domain deformations directly from `TetPM` particles.
 
@@ -43,6 +43,9 @@ In the original hybrid pipeline, after switching from Phase 1 (RZA) to Phase 2 (
   - computed $(a_k, H_k, \ddot{a}_k, Q_k, \langle\mathcal{R}\rangle_k)$ directly from live `TetPM` Gauss–Stokes boundary integrals ($a_k = a_{\mathrm{box}}(V_k/V_{\mathrm{lag}})^{1/3}$, $H_k = H_{\mathrm{box}} + \langle I_{\mathrm{pec}}\rangle_k/3$, $Q_k = Q_k^{\mathrm{kin}}$),
   - transitioned collapsed / caustic-folded halos smoothly into dispersion-driven damped virial relaxation via shared `evolve_subdomain_ode` with a smooth $C^1$ cubic-Hermite ramp `s_vir` into `DirectPostCollapseVirial` (without discontinuous `a_k` floor teleporting) and live turnaround anchoring across `will_collapse` / `bound_and_collapsing` gates,
   - added `DomainEvolutionMode` (`TetpmDirect` default vs `Rza2` reference ODE) and CLI flag `--evolution direct|rza2`, verified with `hybrid::tests::test_tetpm_direct_*`.
+- [ ] **2.3 Phase-1 $\to$ Phase-2 (`z_switch`) volume and invariant continuity in `TetpmDirect` mode**:
+  - **Issue**: in `Phase1_AnalyticRZA`, `DomainTracker::new` initializes all subdomains at $z_{\mathrm{start}} = 50$ ($a_{\mathrm{init}}$) with uniform `a_sub[k] = a_init` and unperturbed grid weights `w_lag = cell_count / N_total` ($z = \infty$), so the 1D Phase-1 ODE only accumulates differential volume growth $\propto (a - a_{\mathrm{init}})/a_{\mathrm{init}}$. At Step 1 of `Phase2_TetPM_APSD` (`TetpmDirect`), `integrate_subdomain_states` switches to direct Gauss–Stokes boundary integration `LagrangianBoundaryMesh::evaluate_basins`, which measures total displacement $\mathbf{\Psi}(t) = \mathbf{x}(t) - \mathbf{q}_{\mathrm{Lag}}$ from $z = \infty$ (including the initial Zel'dovich displacement $\mathbf{\Psi}(a_{\mathrm{init}})$ already applied to `sheet` at $z_{\mathrm{start}} = 50$). This causes a small step discontinuity at $t_{\mathrm{switch}}$ in $f_{\mathcal{V}}$, $\Omega_m^{\mathcal{D}}$, $\Omega_{\mathcal{R}}^{\mathcal{D}}$, and $q^{\mathcal{D}}$ (e.g. $\Delta f_{\mathcal{V}} \approx +2\text{--}4.6\text{ pp}$, $\Delta \Omega_{\mathcal{R}}^{\mathcal{D}} \approx +0.01\text{--}0.028$).
+  - **Fix**: evaluate Phase-1 analytic samples directly via `boundary_mesh.evaluate_basins` on the analytically advanced Zel'dovich sheet (or initialize `a_sub[k](t_init)` and $\dot{a}_k(t_{\mathrm{init}})$ from the displaced $z_{\mathrm{start}}$ boundary volumes $V_k(t_{\mathrm{init}})/V_{\mathrm{Lag},k}$) so that $a_{\mathcal{D}}(t)$, $f_{\mathcal{V}}(t)$, $\Omega_i^{\mathcal{D}}(t)$, and $q^{\mathcal{D}}(t)$ are $C^1$-continuous across $z_{\mathrm{switch}}$, then re-run the full $N=128^3$ and $N=256^3$ production suites.
 
 ---
 
