@@ -295,6 +295,10 @@ pub struct DomainTracker {
     /// Lagrangian volume-weighted characteristic domain scale $L_{\mathcal{D}} = \sum_k w_k L_{\mathrm{eff},k}$ [Mpc/h_eff].
     pub l_eff_weighted_mpch: f64,
     pub gm_const: f64,
+    /// Exact uniform Lagrangian subdomain gravity constant 4*pi*G*rho_bar_com = 1.5 * H_i^2 * a_init^3 (for TetpmDirect where a_k = a_box * (V_k/V_lag)^(1/3)).
+    pub a_const_lag: f64,
+    /// Exact global conserved matter constant 8*pi*G*rho_bar_com / 3 = H_i^2 * a_init^3 (for TetpmDirect).
+    pub gm_const_lag: f64,
     pub t1_gyr: f64,
     pub a_init: f64,
     pub subdomains: Vec<SubdomainRaychaudhuri>,
@@ -466,7 +470,9 @@ impl DomainTracker {
             subdomains.push(sub);
         }
 
-        let gm_const = h_i * h_i * a_init.powi(3) * total_mass_factor;
+        let gm_const_lag = h_i * h_i * a_init.powi(3);
+        let a_const_lag = 1.5 * gm_const_lag;
+        let gm_const = gm_const_lag * total_mass_factor;
 
         Self {
             label,
@@ -475,6 +481,8 @@ impl DomainTracker {
             initial_f_void: initial_f_void.clamp(0.01, 0.99),
             l_eff_weighted_mpch,
             gm_const,
+            a_const_lag,
+            gm_const_lag,
             t1_gyr,
             a_init,
             subdomains,
@@ -774,8 +782,8 @@ enum SubdomainOdeKind {
     /// Phase 1 / `Rza2` mode: analytic RZA2 backreaction with gated virial relaxation.
     Rza2WithVirialGate,
     /// Post-collapse damped Jeans-Buchert virial relaxation in `TetpmDirect` mode,
-    /// anchored to live `TetPM` velocity dispersion.
-    DirectPostCollapseVirial,
+    /// anchored to live `TetPM` velocity dispersion and exact Lagrangian mass `a_const_lag`.
+    DirectPostCollapseVirial { a_const_lag: f64 },
 }
 
 /// Integrates `[a_k, adot_k]` from `t_start` to `t_end` using adaptive RK45 for either
@@ -825,15 +833,15 @@ fn evolve_subdomain_ode(
                     [y[1], addot]
                 }
             }
-            SubdomainOdeKind::DirectPostCollapseVirial => {
+            SubdomainOdeKind::DirectPostCollapseVirial { a_const_lag } => {
                 let u = ((t - sub.t_gate) / sub.gate_w.max(0.05)).clamp(0.0, 1.0);
                 let s_vir = u * u * (3.0 - 2.0 * u);
                 let a_val = y[0].max(0.2 * sub.a_vir_safe).max(1e-6);
                 let p_disp_term =
-                    s_vir * sub.a_const * (sub.a_vir_safe * sub.a_vir_safe) / a_val.powi(4);
+                    s_vir * a_const_lag * (sub.a_vir_safe * sub.a_vir_safe) / a_val.powi(4);
                 let damping = 2.0 * s_vir * sub.omega_vir * y[1];
                 let addot =
-                    (1.0 / 3.0) * (-sub.a_const / (a_val * a_val) + p_disp_term) - damping;
+                    (1.0 / 3.0) * (-a_const_lag / (a_val * a_val) + p_disp_term) - damping;
                 [y[1], addot]
             }
         }
@@ -889,6 +897,7 @@ fn prepare_virial_and_triggers(
 ) -> Vec<bool> {
     let nb = tracker.subdomains.len();
     let a_init = tracker.a_init;
+    let a_const_lag = tracker.a_const_lag;
     let box_vol = tracker.boundary_mesh.box_size.powi(3);
     let mut use_virial_direct = vec![false; nb];
 
@@ -908,8 +917,14 @@ fn prepare_virial_and_triggers(
                 sub.has_live_virial = true;
             }
 
-            let rho_ratio_live =
-                (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30));
+            // In TetpmDirect, V_lag is unperturbed Lagrangian volume carrying uniform cell mass,
+            // so rho_k / rho_bar = V_lag / V_k directly (without double-counting (1 - I_i)).
+            let rho_ratio_live = match evolution_mode {
+                DomainEvolutionMode::TetpmDirect => v_lag / st.volume.max(1e-30),
+                DomainEvolutionMode::Rza2 => {
+                    (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30))
+                }
+            };
 
             let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
                 let is_compressed = st.v_raw_signed < 0.5 * v_lag;
@@ -961,6 +976,10 @@ fn prepare_virial_and_triggers(
             };
 
             if update_virial {
+                let a_const_eff = match evolution_mode {
+                    DomainEvolutionMode::TetpmDirect => a_const_lag,
+                    DomainEvolutionMode::Rza2 => sub.a_const,
+                };
                 if sub.has_live_virial && evolution_mode == DomainEvolutionMode::TetpmDirect {
                     // Stage 4 physical virial equilibrium:
                     // Combine live Clausius virial ratio (2K/|W|) with triaxial dispersion isotropy
@@ -971,7 +990,7 @@ fn prepare_virial_and_triggers(
                     let a_vir = sub.a_vir_base * vir_scale;
                     sub.a_vir_safe = a_vir
                         .clamp(0.35 * a_init, 1.25 * sub.a_turn.max(sub.a_vir_base * 1.5));
-                    sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
+                    sub.omega_vir = ((2.0 * a_const_eff) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
                 } else {
                     let h_local = match evolution_mode {
                         DomainEvolutionMode::Rza2 => KMS_PER_MPCGYR / (1.5 * t_gyr.max(0.05)),
@@ -983,7 +1002,7 @@ fn prepare_virial_and_triggers(
                     let a_vir = sub.a_vir_base * boost;
                     sub.a_vir_safe =
                         a_vir.min(0.85 * sub.a_turn.max(a_vir * 1.2)).max(0.5 * a_init);
-                    sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
+                    sub.omega_vir = ((2.0 * a_const_eff) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
                 }
 
                 if entered_virial_now {
@@ -1012,6 +1031,7 @@ fn integrate_subdomain_states(
     let nb = tracker.subdomains.len();
     let t1_gyr = tracker.t1_gyr;
     let a_init = tracker.a_init;
+    let a_const_lag = tracker.a_const_lag;
     let box_vol = tracker.boundary_mesh.box_size.powi(3);
     let sub_ref = &tracker.subdomains;
     let w_lag_ref = &tracker.boundary_mesh.w_lagrangian;
@@ -1028,7 +1048,7 @@ fn integrate_subdomain_states(
                     if use_virial_direct[k] {
                         let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
                             sub,
-                            SubdomainOdeKind::DirectPostCollapseVirial,
+                            SubdomainOdeKind::DirectPostCollapseVirial { a_const_lag },
                             t_start_step,
                             t_gyr,
                             t1_gyr,
@@ -1036,22 +1056,24 @@ fn integrate_subdomain_states(
                             [a_sub_ref[k], adot_sub_ref[k]],
                         );
                         let h_k = adot_k / a_k;
-                        let q_k_eff = 3.0 * (addot_k / a_k) + sub.a_const / (a_k * a_k * a_k);
+                        let q_k_eff = 3.0 * (addot_k / a_k) + a_const_lag / (a_k * a_k * a_k);
                         let r_curv_k =
-                            4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
+                            4.0 * a_const_lag / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
                         return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, true);
                     }
 
                     // Direct Gauss-Stokes measurement on evolving TetPM subdomain boundaries:
                     //   a_k = a_box * (V_k / V_lag)^(1/3),  H_k = H_box + <I_pec>_k / 3
+                    // With a_k normalized to unperturbed V_lag carrying uniform Lagrangian mass,
+                    // 4*pi*G*<rho>_k = a_const_lag / a_k^3 cleanly without double-counting (1 - I_i).
                     let v_lag = w_lag_ref[k] * box_vol;
                     let a_k = (a_box * (st.volume / v_lag.max(1e-30)).cbrt()).max(0.5 * a_init);
                     let h_k = h_box_inv_gyr + st.i_av / 3.0;
                     let adot_k = a_k * h_k;
                     let q_k_eff = st.q_kin;
-                    let addot_k = (1.0 / 3.0) * (q_k_eff * a_k - sub.a_const / (a_k * a_k));
+                    let addot_k = (1.0 / 3.0) * (q_k_eff * a_k - a_const_lag / (a_k * a_k));
                     let r_curv_k =
-                        4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
+                        4.0 * a_const_lag / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
                     return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, false);
                 }
             }
@@ -1304,7 +1326,12 @@ fn preview_backreaction_q_from_prepared(
         h_box_inv_gyr,
         evolution_mode,
     );
-    let agg = aggregate_bob26_domains(&tracker.subdomains, tracker.gm_const, &evolved);
+    let gm_const_eff = if evolution_mode == DomainEvolutionMode::TetpmDirect && b_states.is_some() {
+        tracker.gm_const_lag
+    } else {
+        tracker.gm_const
+    };
+    let agg = aggregate_bob26_domains(&tracker.subdomains, gm_const_eff, &evolved);
     match estimator {
         BackreactionEstimator::Total => agg.q_total_box,
         BackreactionEstimator::Biscale => agg.q_biscale_gyr2,
@@ -1342,7 +1369,14 @@ fn commit_tracker_step(
         h_box_inv_gyr,
         evolution_mode,
     );
-    let agg = aggregate_bob26_domains(&tracker.subdomains, tracker.gm_const, &evolved);
+    let use_direct_lag =
+        evolution_mode == DomainEvolutionMode::TetpmDirect && b_states.is_some();
+    let gm_const_eff = if use_direct_lag {
+        tracker.gm_const_lag
+    } else {
+        tracker.gm_const
+    };
+    let agg = aggregate_bob26_domains(&tracker.subdomains, gm_const_eff, &evolved);
     let inv_6_heff_sq = 1.0 / (6.0 * agg.h_eff_inv_gyr * agg.h_eff_inv_gyr).max(1e-30);
     let box_vol = tracker.boundary_mesh.box_size.powi(3);
 
@@ -1359,7 +1393,11 @@ fn commit_tracker_step(
         tracker.q_sub_gyr2[k] = q_k;
         tracker.r_curv_sub_gyr2[k] = r_k;
         tracker.omega_r_sub[k] = -r_k * inv_6_heff_sq;
-        tracker.rho_ratio_sub[k] = (1.0 - sub.inv_i).max(0.02) * (a_box / a_k).powi(3);
+        tracker.rho_ratio_sub[k] = if use_direct_lag {
+            (a_box / a_k).powi(3)
+        } else {
+            (1.0 - sub.inv_i).max(0.02) * (a_box / a_k).powi(3)
+        };
         tracker.is_virialised[k] = is_vir;
     }
     let _ = agg.v_tot;
@@ -3622,5 +3660,15 @@ mod tests {
         assert!((r2.om_m_eff - r1.om_m_eff).abs() < 1e-4);
         assert!((r2.om_r_eff - r1.om_r_eff).abs() < 1e-4);
         assert!((r2.q_eff - r1.q_eff).abs() < 1e-4);
+        // Exact Buchert Hamiltonian constraint Om_m + Om_R + Om_Q == 1 without double-counted (1 - I_i)
+        for (label, rec) in [("p1_start", r0), ("p1_switch", r1), ("p2_step1", r2)] {
+            let h_sum = rec.om_m_eff + rec.om_r_eff + rec.om_q_eff;
+            assert!(
+                (h_sum - 1.0).abs() < 1e-12,
+                "{} Hamiltonian closure mismatch: {}",
+                label,
+                h_sum
+            );
+        }
     }
 }
