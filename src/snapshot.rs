@@ -17,7 +17,7 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::apsd::ApsdConfig;
-use crate::deposit::generate_kuhn_mesh;
+use crate::deposit::kuhn_tet_vertices_by_cell;
 use crate::hybrid::{DomainTracker, HybridStepRecord};
 use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::kuhn::eval_tetrahedron_fluxes;
@@ -670,18 +670,22 @@ fn compute_snapshot_invariant_fields(sim: &TetPmSimulation) -> SnapshotInvariant
             let mut inv_cnt = 0_u8;
 
             for sub in 0..6 {
-                let tet = &sim.tets[base_tet + sub];
+                let v = if sim.tets.is_empty() {
+                    kuhn_tet_vertices_by_cell(sim.n_grid, c_idx, sub)
+                } else {
+                    sim.tets[base_tet + sub].v
+                };
                 let p_arr = [
-                    sim.pos[tet.v[0]],
-                    sim.pos[tet.v[1]],
-                    sim.pos[tet.v[2]],
-                    sim.pos[tet.v[3]],
+                    sim.pos[v[0]],
+                    sim.pos[v[1]],
+                    sim.pos[v[2]],
+                    sim.pos[v[3]],
                 ];
                 let v_arr = [
-                    sim.vel[tet.v[0]],
-                    sim.vel[tet.v[1]],
-                    sim.vel[tet.v[2]],
-                    sim.vel[tet.v[3]],
+                    sim.vel[v[0]],
+                    sim.vel[v[1]],
+                    sim.vel[v[2]],
+                    sim.vel[v[3]],
                 ];
                 let (vol_signed, flux_i, flux_ii, flux_iii) =
                     eval_tetrahedron_fluxes(&p_arr, &v_arr, sim.box_size, inv_box);
@@ -1488,8 +1492,10 @@ pub fn load_hdf5_snapshot(
         pos[i] = [pos_flat[3 * i], pos_flat[3 * i + 1], pos_flat[3 * i + 2]];
         vel[i] = [u_flat[3 * i], u_flat[3 * i + 1], u_flat[3 * i + 2]];
     }
+    drop(pos_flat);
+    drop(u_flat);
 
-    let (_, tets) = generate_kuhn_mesh(n_grid);
+    // Use zero-allocation implicit regular Kuhn lattice (saves 192 B/cell).
     // Note: TetPmSimulation::new_with_params automatically invokes sim.recompute_forces()
     // so forces, last_rho_grid, and last_phi_grid are reconstructed to machine precision.
     let mut sim = TetPmSimulation::new_with_params(
@@ -1498,7 +1504,7 @@ pub fn load_hdf5_snapshot(
         total_mass,
         pos,
         vel,
-        tets,
+        Vec::new(),
         h0_inv_gyr,
         omega_m0,
         a_box,

@@ -188,93 +188,106 @@ impl PoissonSolver3D {
 
         // Source prefactor in supercomoving time d\tau = dt / a_D^2: (3/2) H_0^2 \Omega_m0 * a_D
         let source_scale = factor_4pi_g * a_d;
-
         let two_pi_over_l = 2.0 * PI / self.box_size;
         let dx = self.dx;
-
-        let mut fourier_phi = vec![Complex64::default(); total_cells];
-        let mut fourier_gx = vec![Complex64::default(); total_cells];
-        let mut fourier_gy = vec![Complex64::default(); total_cells];
-        let mut fourier_gz = vec![Complex64::default(); total_cells];
-
-        // 3. Apply Green's function in Fourier space and compute spectral force gradients
         let plane_size = n * n;
-        fourier_phi
+
+        // 3. Convert delta_rho(k) -> phi(k) IN-PLACE inside fourier_grid (saves 48 B/cell vs 5 Complex64 grids)
+        fourier_grid
             .par_chunks_exact_mut(plane_size)
-            .zip(fourier_gx.par_chunks_exact_mut(plane_size))
-            .zip(fourier_gy.par_chunks_exact_mut(plane_size))
-            .zip(fourier_gz.par_chunks_exact_mut(plane_size))
             .enumerate()
-            .for_each(|(x, (((phi_plane, gx_plane), gy_plane), gz_plane))| {
-                let kx_idx = if x <= n / 2 {
-                    x as f64
-                } else {
-                    x as f64 - n as f64
-                };
+            .for_each(|(x, plane)| {
+                let kx_idx = if x <= n / 2 { x as f64 } else { x as f64 - n as f64 };
                 let kx = kx_idx * two_pi_over_l;
+                let sx = (0.5 * kx * dx).sin();
 
                 for y in 0..n {
-                    let ky_idx = if y <= n / 2 {
-                        y as f64
-                    } else {
-                        y as f64 - n as f64
-                    };
+                    let ky_idx = if y <= n / 2 { y as f64 } else { y as f64 - n as f64 };
                     let ky = ky_idx * two_pi_over_l;
+                    let sy = (0.5 * ky * dx).sin();
 
                     for z in 0..n {
-                        let kz_idx = if z <= n / 2 {
-                            z as f64
-                        } else {
-                            z as f64 - n as f64
-                        };
-                        let kz = kz_idx * two_pi_over_l;
-
                         let yz_idx = y * n + z;
-                        let global_idx = x * plane_size + yz_idx;
-                        let delta_k = fourier_grid[global_idx];
-
                         if x == 0 && y == 0 && z == 0 {
-                            phi_plane[yz_idx] = Complex64::default();
-                            gx_plane[yz_idx] = Complex64::default();
-                            gy_plane[yz_idx] = Complex64::default();
-                            gz_plane[yz_idx] = Complex64::default();
+                            plane[yz_idx] = Complex64::default();
                             continue;
                         }
-
+                        let kz_idx = if z <= n / 2 { z as f64 } else { z as f64 - n as f64 };
+                        let kz = kz_idx * two_pi_over_l;
                         let k_sq = if use_discrete_greens {
-                            let sx = (0.5 * kx * dx).sin();
-                            let sy = (0.5 * ky * dx).sin();
                             let sz = (0.5 * kz * dx).sin();
                             (4.0 / (dx * dx)) * (sx * sx + sy * sy + sz * sz)
                         } else {
                             kx * kx + ky * ky + kz * kz
                         };
-
-                        let phi_k = -source_scale * delta_k / k_sq;
-                        phi_plane[yz_idx] = phi_k;
-
-                        let eff_kx = (kx * dx).sin() / dx;
-                        let eff_ky = (ky * dx).sin() / dx;
-                        let eff_kz = (kz * dx).sin() / dx;
-
-                        let i_unit = Complex64::new(0.0, 1.0);
-                        gx_plane[yz_idx] = -i_unit * eff_kx * phi_k;
-                        gy_plane[yz_idx] = -i_unit * eff_ky * phi_k;
-                        gz_plane[yz_idx] = -i_unit * eff_kz * phi_k;
+                        plane[yz_idx] = -source_scale * plane[yz_idx] / k_sq;
                     }
                 }
             });
 
-        // 4. Inverse 3D FFT back to real space
-        self.fft_3d_inverse(&mut fourier_phi);
-        self.fft_3d_inverse(&mut fourier_gx);
-        self.fft_3d_inverse(&mut fourier_gy);
-        self.fft_3d_inverse(&mut fourier_gz);
+        // 4. Sequentially compute gx, gy, gz using ONE reused Complex64 scratch buffer
+        let mut work_buf = vec![Complex64::default(); total_cells];
+        let i_unit = Complex64::new(0.0, 1.0);
 
-        let phi_real: Vec<f64> = fourier_phi.into_par_iter().map(|c| c.re).collect();
-        let gx_real: Vec<f64> = fourier_gx.into_par_iter().map(|c| c.re).collect();
-        let gy_real: Vec<f64> = fourier_gy.into_par_iter().map(|c| c.re).collect();
-        let gz_real: Vec<f64> = fourier_gz.into_par_iter().map(|c| c.re).collect();
+        // 4a. gx(k) = -i * eff_kx * phi(k) -> gx(x)
+        work_buf
+            .par_chunks_exact_mut(plane_size)
+            .zip(fourier_grid.par_chunks_exact(plane_size))
+            .enumerate()
+            .for_each(|(x, (dst_plane, phi_plane))| {
+                let kx_idx = if x <= n / 2 { x as f64 } else { x as f64 - n as f64 };
+                let eff_kx = (kx_idx * two_pi_over_l * dx).sin() / dx;
+                let factor = -i_unit * eff_kx;
+                for i in 0..plane_size {
+                    dst_plane[i] = factor * phi_plane[i];
+                }
+            });
+        self.fft_3d_inverse(&mut work_buf);
+        let gx_real: Vec<f64> = work_buf.par_iter().map(|c| c.re).collect();
+
+        // 4b. gy(k) = -i * eff_ky * phi(k) -> gy(x)
+        work_buf
+            .par_chunks_exact_mut(plane_size)
+            .zip(fourier_grid.par_chunks_exact(plane_size))
+            .for_each(|(dst_plane, phi_plane)| {
+                for y in 0..n {
+                    let ky_idx = if y <= n / 2 { y as f64 } else { y as f64 - n as f64 };
+                    let eff_ky = (ky_idx * two_pi_over_l * dx).sin() / dx;
+                    let factor = -i_unit * eff_ky;
+                    let row_off = y * n;
+                    for z in 0..n {
+                        dst_plane[row_off + z] = factor * phi_plane[row_off + z];
+                    }
+                }
+            });
+        self.fft_3d_inverse(&mut work_buf);
+        let gy_real: Vec<f64> = work_buf.par_iter().map(|c| c.re).collect();
+
+        // 4c. gz(k) = -i * eff_kz * phi(k) -> gz(x)
+        let eff_kz_table: Vec<f64> = (0..n)
+            .map(|z| {
+                let kz_idx = if z <= n / 2 { z as f64 } else { z as f64 - n as f64 };
+                (kz_idx * two_pi_over_l * dx).sin() / dx
+            })
+            .collect();
+        work_buf
+            .par_chunks_exact_mut(plane_size)
+            .zip(fourier_grid.par_chunks_exact(plane_size))
+            .for_each(|(dst_plane, phi_plane)| {
+                for y in 0..n {
+                    let row_off = y * n;
+                    for z in 0..n {
+                        dst_plane[row_off + z] = (-i_unit * eff_kz_table[z]) * phi_plane[row_off + z];
+                    }
+                }
+            });
+        self.fft_3d_inverse(&mut work_buf);
+        let gz_real: Vec<f64> = work_buf.par_iter().map(|c| c.re).collect();
+        drop(work_buf);
+
+        // 4d. phi(k) -> phi(x) IN-PLACE inside fourier_grid
+        self.fft_3d_inverse(&mut fourier_grid);
+        let phi_real: Vec<f64> = fourier_grid.into_par_iter().map(|c| c.re).collect();
 
         (phi_real, gx_real, gy_real, gz_real)
     }

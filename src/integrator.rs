@@ -12,7 +12,10 @@
 use rayon::prelude::*;
 use std::f64;
 
-use crate::deposit::{compute_tet_volume, unwrap_periodic_tetrahedron, SimplexTet, TetDeposition};
+use crate::deposit::{
+    compute_tet_volume, kuhn_tet_vertices_by_cell, unwrap_periodic_tetrahedron, SimplexTet,
+    TetDeposition,
+};
 use crate::kuhn::eval_tetrahedron_fluxes;
 use crate::poisson::{GravityUnits, PoissonSolver3D};
 
@@ -284,62 +287,126 @@ impl TetPmSimulation {
     ///   volume and induces a nonzero `vol.abs()` residual once `inverted_tets > 0`.
     pub fn audit_torus_stokes(&self) -> TorusStokesAudit {
         let inv_box = 1.0 / self.box_size;
-        let (vol_signed, i_signed, ii_signed, vol_abs, i_abs, ii_abs, inverted_tets) = self
-            .tets
-            .par_chunks(4096)
-            .map(|chunk| {
-                let mut vs = 0.0_f64;
-                let mut is = 0.0_f64;
-                let mut iis = 0.0_f64;
-                let mut va = 0.0_f64;
-                let mut ia = 0.0_f64;
-                let mut iia = 0.0_f64;
-                let mut local_inv = 0usize;
+        let eval_one = |v: [usize; 4],
+                        vs: &mut f64,
+                        is: &mut f64,
+                        iis: &mut f64,
+                        va: &mut f64,
+                        ia: &mut f64,
+                        iia: &mut f64,
+                        local_inv: &mut usize| {
+            let p_arr = [
+                self.pos[v[0]],
+                self.pos[v[1]],
+                self.pos[v[2]],
+                self.pos[v[3]],
+            ];
+            let v_arr = [
+                self.vel[v[0]],
+                self.vel[v[1]],
+                self.vel[v[2]],
+                self.vel[v[3]],
+            ];
+            let (vol_s, f_i, f_ii, _) =
+                eval_tetrahedron_fluxes(&p_arr, &v_arr, self.box_size, inv_box);
 
-                for tet in chunk {
-                    let mut p_arr = [[0.0; 3]; 4];
-                    let mut v_arr = [[0.0; 3]; 4];
-                    for (k, &v_idx) in tet.v.iter().enumerate() {
-                        p_arr[k] = self.pos[v_idx];
-                        v_arr[k] = self.vel[v_idx];
-                    }
-                    let (vol_s, f_i, f_ii, _) =
-                        eval_tetrahedron_fluxes(&p_arr, &v_arr, self.box_size, inv_box);
+            *vs += vol_s;
+            *is += f_i;
+            *iis += f_ii;
 
-                    vs += vol_s;
-                    is += f_i;
-                    iis += f_ii;
+            if vol_s <= 0.0 {
+                *local_inv += 1;
+            }
+            let sign = if vol_s > 0.0 {
+                1.0
+            } else if vol_s < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            *va += vol_s.abs();
+            *ia += sign * f_i;
+            *iia += sign * f_ii;
+        };
 
-                    if vol_s <= 0.0 {
-                        local_inv += 1;
-                    }
-                    let sign = if vol_s > 0.0 {
-                        1.0
-                    } else if vol_s < 0.0 {
-                        -1.0
-                    } else {
-                        0.0
-                    };
-                    va += vol_s.abs();
-                    ia += sign * f_i;
-                    iia += sign * f_ii;
-                }
-                (vs, is, iis, va, ia, iia, local_inv)
-            })
-            .reduce(
-                || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0usize),
-                |a, b| {
-                    (
-                        a.0 + b.0,
-                        a.1 + b.1,
-                        a.2 + b.2,
-                        a.3 + b.3,
-                        a.4 + b.4,
-                        a.5 + b.5,
-                        a.6 + b.6,
+        let (vol_signed, i_signed, ii_signed, vol_abs, i_abs, ii_abs, inverted_tets) =
+            if self.tets.is_empty() {
+                let n = self.n_grid;
+                let total_cells = n * n * n;
+                (0..total_cells)
+                    .into_par_iter()
+                    .chunks(1024)
+                    .map(|cells| {
+                        let (mut vs, mut is, mut iis) = (0.0_f64, 0.0_f64, 0.0_f64);
+                        let (mut va, mut ia, mut iia) = (0.0_f64, 0.0_f64, 0.0_f64);
+                        let mut local_inv = 0usize;
+                        for c_idx in cells {
+                            for sub in 0..6 {
+                                let v = kuhn_tet_vertices_by_cell(n, c_idx, sub);
+                                eval_one(
+                                    v,
+                                    &mut vs,
+                                    &mut is,
+                                    &mut iis,
+                                    &mut va,
+                                    &mut ia,
+                                    &mut iia,
+                                    &mut local_inv,
+                                );
+                            }
+                        }
+                        (vs, is, iis, va, ia, iia, local_inv)
+                    })
+                    .reduce(
+                        || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0usize),
+                        |a, b| {
+                            (
+                                a.0 + b.0,
+                                a.1 + b.1,
+                                a.2 + b.2,
+                                a.3 + b.3,
+                                a.4 + b.4,
+                                a.5 + b.5,
+                                a.6 + b.6,
+                            )
+                        },
                     )
-                },
-            );
+            } else {
+                self.tets
+                    .par_chunks(4096)
+                    .map(|chunk| {
+                        let (mut vs, mut is, mut iis) = (0.0_f64, 0.0_f64, 0.0_f64);
+                        let (mut va, mut ia, mut iia) = (0.0_f64, 0.0_f64, 0.0_f64);
+                        let mut local_inv = 0usize;
+                        for tet in chunk {
+                            eval_one(
+                                tet.v,
+                                &mut vs,
+                                &mut is,
+                                &mut iis,
+                                &mut va,
+                                &mut ia,
+                                &mut iia,
+                                &mut local_inv,
+                            );
+                        }
+                        (vs, is, iis, va, ia, iia, local_inv)
+                    })
+                    .reduce(
+                        || (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0usize),
+                        |a, b| {
+                            (
+                                a.0 + b.0,
+                                a.1 + b.1,
+                                a.2 + b.2,
+                                a.3 + b.3,
+                                a.4 + b.4,
+                                a.5 + b.5,
+                                a.6 + b.6,
+                            )
+                        },
+                    )
+            };
 
         let inv_a4 = 1.0 / (self.a_d.powi(4).max(1e-16));
         let q_signed_gyr2 = if vol_signed.abs() > 1e-10 {
@@ -365,6 +432,10 @@ impl TetPmSimulation {
 
     /// Recomputes the density grid via TetPM deposition and solves the Poisson equation.
     pub fn recompute_forces(&mut self) {
+        // Release previous step's rho and phi grids before allocating new deposition/FFT buffers (saves 16 B/cell).
+        self.last_rho_grid = Vec::new();
+        self.last_phi_grid = Vec::new();
+
         let (rho_grid, stats) = self.deposit.deposit_tetrahedra_apsd(
             &self.pos,
             Some(&self.vel),

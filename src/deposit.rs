@@ -204,7 +204,8 @@ impl TetDeposition {
     ///
     /// Parameters:
     /// - `pos`: Vertex coordinates array of shape (n_vertices, 3).
-    /// - `tets`: Tetrahedra connectivity array.
+    /// - `tets`: Tetrahedra connectivity array. If empty, uses the implicit regular Kuhn
+    ///   6-tetrahedra lattice of size `self.n_grid^3` (0 bytes of connectivity RAM).
     /// - `total_mass`: Total physical mass M_tot in the simulation box.
     ///
     /// Returns:
@@ -215,7 +216,8 @@ impl TetDeposition {
         let l = self.box_size;
         let cell_vol = self.dx * self.dx * self.dx;
 
-        let n_tets = tets.len();
+        let use_implicit = tets.is_empty();
+        let n_tets = if use_implicit { total_cells * 6 } else { tets.len() };
         assert!(n_tets > 0, "Tetrahedra list cannot be empty");
         let tet_mass = total_mass / (n_tets as f64);
 
@@ -225,26 +227,49 @@ impl TetDeposition {
             .collect();
 
         let n_threads = rayon::current_num_threads().max(1);
-        let chunk_size = n_tets.div_ceil(n_threads).max(2048);
 
-        tets.par_chunks(chunk_size).for_each(|chunk| {
-            for tet in chunk {
-                let p0 = pos[tet.v[0]];
-                let p1 = pos[tet.v[1]];
-                let p2 = pos[tet.v[2]];
-                let p3 = pos[tet.v[3]];
+        if use_implicit {
+            let cell_chunk = total_cells.div_ceil(n_threads).max(512);
+            (0..total_cells)
+                .into_par_iter()
+                .chunks(cell_chunk)
+                .for_each(|cells| {
+                    for c_idx in cells {
+                        for sub in 0..6 {
+                            let v = kuhn_tet_vertices_by_cell(n, c_idx, sub);
+                            let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(
+                                pos[v[0]], pos[v[1]], pos[v[2]], pos[v[3]], l,
+                            );
+                            for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
+                                let px = bary[0] * u0[0] + bary[1] * u1[0] + bary[2] * u2[0] + bary[3] * u3[0];
+                                let py = bary[0] * u0[1] + bary[1] * u1[1] + bary[2] * u2[1] + bary[3] * u3[1];
+                                let pz = bary[0] * u0[2] + bary[1] * u1[2] + bary[2] * u2[2] + bary[3] * u3[2];
+                                self.deposit_point_atomic(&grid_atomic, px, py, pz, tet_mass * w_q);
+                            }
+                        }
+                    }
+                });
+        } else {
+            let chunk_size = n_tets.div_ceil(n_threads).max(2048);
+            tets.par_chunks(chunk_size).for_each(|chunk| {
+                for tet in chunk {
+                    let p0 = pos[tet.v[0]];
+                    let p1 = pos[tet.v[1]];
+                    let p2 = pos[tet.v[2]];
+                    let p3 = pos[tet.v[3]];
 
-                let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, l);
+                    let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, l);
 
-                for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
-                    let px = bary[0] * u0[0] + bary[1] * u1[0] + bary[2] * u2[0] + bary[3] * u3[0];
-                    let py = bary[0] * u0[1] + bary[1] * u1[1] + bary[2] * u2[1] + bary[3] * u3[1];
-                    let pz = bary[0] * u0[2] + bary[1] * u1[2] + bary[2] * u2[2] + bary[3] * u3[2];
+                    for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
+                        let px = bary[0] * u0[0] + bary[1] * u1[0] + bary[2] * u2[0] + bary[3] * u3[0];
+                        let py = bary[0] * u0[1] + bary[1] * u1[1] + bary[2] * u2[1] + bary[3] * u3[1];
+                        let pz = bary[0] * u0[2] + bary[1] * u1[2] + bary[2] * u2[2] + bary[3] * u3[2];
 
-                    self.deposit_point_atomic(&grid_atomic, px, py, pz, tet_mass * w_q);
+                        self.deposit_point_atomic(&grid_atomic, px, py, pz, tet_mass * w_q);
+                    }
                 }
-            }
-        });
+            });
+        }
 
         let inv_cell_vol = 1.0 / cell_vol;
         grid_atomic
@@ -259,6 +284,7 @@ impl TetDeposition {
     /// When `apsd.enabled` is true, tetrahedra whose phase-space edge elongation exceeds `apsd.edge_threshold`
     /// are adaptively bisected along their longest phase-space edge down to `apsd.max_depth`,
     /// normalizing velocity differences by the global velocity dispersion variance `\sigma_{v,0}^2`.
+    /// If `tets` is empty, uses the implicit regular Kuhn 6-tetrahedra lattice of size `self.n_grid^3`.
     pub fn deposit_tetrahedra_apsd(
         &self,
         pos: &[[f64; 3]],
@@ -267,20 +293,23 @@ impl TetDeposition {
         total_mass: f64,
         apsd: &ApsdConfig,
     ) -> (Vec<f64>, ApsdStats) {
+        let n = self.n_grid;
+        let total_cells = n * n * n;
+        let use_implicit = tets.is_empty();
+        let n_tets = if use_implicit { total_cells * 6 } else { tets.len() };
+
         if !apsd.enabled {
             return (
                 self.deposit_tetrahedra(pos, tets, total_mass),
                 ApsdStats {
-                    total_base_tets: tets.len(),
+                    total_base_tets: n_tets,
                     refined_tets: 0,
-                    sub_tets_generated: tets.len(),
+                    sub_tets_generated: n_tets,
                     max_depth_reached: 0,
                 },
             );
         }
 
-        let n = self.n_grid;
-        let total_cells = n * n * n;
         let l = self.box_size;
         let cell_vol = self.dx * self.dx * self.dx;
         // In a Kuhn triangulation of a cube [0, dx]^3, the unperturbed edge lengths are dx, sqrt(2)*dx, and sqrt(3)*dx.
@@ -288,7 +317,6 @@ impl TetDeposition {
         // relative elongation metric = 1.0, so APSD threshold > 1.0 triggers only on genuine physical stretching.
         let dx0_sq = 3.0 * self.dx * self.dx;
 
-        let n_tets = tets.len();
         assert!(n_tets > 0, "Tetrahedra list cannot be empty");
         let tet_mass = total_mass / (n_tets as f64);
 
@@ -325,78 +353,94 @@ impl TetDeposition {
             .collect();
 
         let n_threads = rayon::current_num_threads().max(1);
-        let chunk_size = n_tets.div_ceil(n_threads).max(2048);
 
-        let total_stats = tets
-            .par_chunks(chunk_size)
-            .map(|chunk| {
-                let mut local_stats = ApsdStats {
-                    total_base_tets: chunk.len(),
-                    ..Default::default()
-                };
-                let mut sub_buf = Vec::with_capacity(16);
+        let deposit_one_apsd = |v: [usize; 4],
+                                sub_buf: &mut Vec<SubTet>,
+                                local_stats: &mut ApsdStats| {
+            let (u0, u1, u2, u3) =
+                unwrap_periodic_tetrahedron(pos[v[0]], pos[v[1]], pos[v[2]], pos[v[3]], l);
 
-                for tet in chunk {
-                    let p0 = pos[tet.v[0]];
-                    let p1 = pos[tet.v[1]];
-                    let p2 = pos[tet.v[2]];
-                    let p3 = pos[tet.v[3]];
+            let root = SubTet {
+                pos: [u0, u1, u2, u3],
+                vel: [v_slice[v[0]], v_slice[v[1]], v_slice[v[2]], v_slice[v[3]]],
+                mass_fraction: 1.0,
+                depth: 0,
+            };
 
-                    let v0 = v_slice[tet.v[0]];
-                    let v1 = v_slice[tet.v[1]];
-                    let v2 = v_slice[tet.v[2]];
-                    let v3 = v_slice[tet.v[3]];
+            sub_buf.clear();
+            refine_tetrahedron_adaptive(root, apsd, dx0_sq, sigma_v0_sq, sub_buf, local_stats);
+            local_stats.sub_tets_generated += sub_buf.len();
 
-                    let (u0, u1, u2, u3) = unwrap_periodic_tetrahedron(p0, p1, p2, p3, l);
+            for sub in sub_buf.iter() {
+                let sub_m = tet_mass * sub.mass_fraction;
 
-                    let root = SubTet {
-                        pos: [u0, u1, u2, u3],
-                        vel: [v0, v1, v2, v3],
-                        mass_fraction: 1.0,
-                        depth: 0,
+                for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
+                    let px = bary[0] * sub.pos[0][0]
+                        + bary[1] * sub.pos[1][0]
+                        + bary[2] * sub.pos[2][0]
+                        + bary[3] * sub.pos[3][0];
+                    let py = bary[0] * sub.pos[0][1]
+                        + bary[1] * sub.pos[1][1]
+                        + bary[2] * sub.pos[2][1]
+                        + bary[3] * sub.pos[3][1];
+                    let pz = bary[0] * sub.pos[0][2]
+                        + bary[1] * sub.pos[1][2]
+                        + bary[2] * sub.pos[2][2]
+                        + bary[3] * sub.pos[3][2];
+
+                    self.deposit_point_atomic(&grid_atomic, px, py, pz, sub_m * w_q);
+                }
+            }
+        };
+
+        let total_stats = if use_implicit {
+            let cell_chunk = total_cells.div_ceil(n_threads).max(512);
+            (0..total_cells)
+                .into_par_iter()
+                .chunks(cell_chunk)
+                .map(|cells| {
+                    let mut local_stats = ApsdStats {
+                        total_base_tets: cells.len() * 6,
+                        ..Default::default()
                     };
-
-                    sub_buf.clear();
-                    refine_tetrahedron_adaptive(
-                        root,
-                        apsd,
-                        dx0_sq,
-                        sigma_v0_sq,
-                        &mut sub_buf,
-                        &mut local_stats,
-                    );
-                    local_stats.sub_tets_generated += sub_buf.len();
-
-                    for sub in &sub_buf {
-                        let sub_m = tet_mass * sub.mass_fraction;
-
-                        for (&w_q, &bary) in self.quad.weights.iter().zip(&self.quad.coords) {
-                            let px = bary[0] * sub.pos[0][0]
-                                + bary[1] * sub.pos[1][0]
-                                + bary[2] * sub.pos[2][0]
-                                + bary[3] * sub.pos[3][0];
-                            let py = bary[0] * sub.pos[0][1]
-                                + bary[1] * sub.pos[1][1]
-                                + bary[2] * sub.pos[2][1]
-                                + bary[3] * sub.pos[3][1];
-                            let pz = bary[0] * sub.pos[0][2]
-                                + bary[1] * sub.pos[1][2]
-                                + bary[2] * sub.pos[2][2]
-                                + bary[3] * sub.pos[3][2];
-
-                            self.deposit_point_atomic(&grid_atomic, px, py, pz, sub_m * w_q);
+                    let mut sub_buf = Vec::with_capacity(16);
+                    for c_idx in cells {
+                        for sub in 0..6 {
+                            let v = kuhn_tet_vertices_by_cell(n, c_idx, sub);
+                            deposit_one_apsd(v, &mut sub_buf, &mut local_stats);
                         }
                     }
-                }
-                local_stats
-            })
-            .reduce(ApsdStats::default, |mut a, b| {
-                a.total_base_tets += b.total_base_tets;
-                a.refined_tets += b.refined_tets;
-                a.sub_tets_generated += b.sub_tets_generated;
-                a.max_depth_reached = a.max_depth_reached.max(b.max_depth_reached);
-                a
-            });
+                    local_stats
+                })
+                .reduce(ApsdStats::default, |mut a, b| {
+                    a.total_base_tets += b.total_base_tets;
+                    a.refined_tets += b.refined_tets;
+                    a.sub_tets_generated += b.sub_tets_generated;
+                    a.max_depth_reached = a.max_depth_reached.max(b.max_depth_reached);
+                    a
+                })
+        } else {
+            let chunk_size = n_tets.div_ceil(n_threads).max(2048);
+            tets.par_chunks(chunk_size)
+                .map(|chunk| {
+                    let mut local_stats = ApsdStats {
+                        total_base_tets: chunk.len(),
+                        ..Default::default()
+                    };
+                    let mut sub_buf = Vec::with_capacity(16);
+                    for tet in chunk {
+                        deposit_one_apsd(tet.v, &mut sub_buf, &mut local_stats);
+                    }
+                    local_stats
+                })
+                .reduce(ApsdStats::default, |mut a, b| {
+                    a.total_base_tets += b.total_base_tets;
+                    a.refined_tets += b.refined_tets;
+                    a.sub_tets_generated += b.sub_tets_generated;
+                    a.max_depth_reached = a.max_depth_reached.max(b.max_depth_reached);
+                    a
+                })
+        };
 
         let inv_cell_vol = 1.0 / cell_vol;
         let global_mass_grid = grid_atomic
@@ -406,6 +450,29 @@ impl TetDeposition {
 
         (global_mass_grid, total_stats)
     }
+}
+
+/// Computes the 4 vertex indices of Kuhn tetrahedron `sub` (`0..6`) in cell `cell_idx`
+/// (`(ix * n_grid + iy) * n_grid + iz`) on a periodic `n_grid^3` regular lattice.
+#[inline(always)]
+pub fn kuhn_tet_vertices_by_cell(n_grid: usize, cell_idx: usize, sub: usize) -> [usize; 4] {
+    let iz = cell_idx % n_grid;
+    let tmp = cell_idx / n_grid;
+    let iy = tmp % n_grid;
+    let ix = tmp / n_grid;
+
+    let ix1 = if ix + 1 == n_grid { 0 } else { ix + 1 };
+    let iy1 = if iy + 1 == n_grid { 0 } else { iy + 1 };
+    let iz1 = if iz + 1 == n_grid { 0 } else { iz + 1 };
+
+    let pat = &crate::kuhn::KUHN_TETS[sub];
+    let pick = |d: (usize, usize, usize)| {
+        let x = if d.0 == 0 { ix } else { ix1 };
+        let y = if d.1 == 0 { iy } else { iy1 };
+        let z = if d.2 == 0 { iz } else { iz1 };
+        idx3d(x, y, z, n_grid)
+    };
+    [pick(pat[0]), pick(pat[1]), pick(pat[2]), pick(pat[3])]
 }
 
 /// Generates the standard Kuhn simplicial decomposition (6 tetrahedra per cell)

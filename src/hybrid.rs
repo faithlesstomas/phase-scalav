@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use crate::apsd::ApsdConfig;
 use crate::boundary::{BasinBoundaryState, LagrangianBoundaryMesh};
+#[cfg(test)]
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
 use crate::integrator::{CosmologyMode, TetPmSimulation};
@@ -2022,29 +2023,32 @@ pub fn run_hybrid_simulation_with_snapshots(
         // PHASE 2: Symplectic TetPM N-body Handover & Evolution (z_switch -> z = 0)
         // ------------------------------------------------------------------
         println!("\n[PHASE 2] Handover to Symplectic TetPM N-body Engine with Gauss-Stokes Boundary Mesh...");
-        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
-        let n_total = pos.len();
+        let n_total = n_grid * n_grid * n_grid;
+        let mut pos = Vec::with_capacity(n_total);
         for i in 0..n_total {
-            pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+            pos.push([sheet.x[i], sheet.y[i], sheet.z[i]]);
         }
-        let mut vel = vec![[0.0, 0.0, 0.0]; n_total];
         let u_scale = a_switch / KMS_PER_MPCGYR;
+        let mut vel = Vec::with_capacity(n_total);
         for i in 0..n_total {
-            vel[i] = [
+            vel.push([
                 sheet.vx[i] * u_scale,
                 sheet.vy[i] * u_scale,
                 sheet.vz[i] * u_scale,
-            ];
+            ]);
         }
+        // Release PhaseSpaceSheet (72 B/cell) before allocating Phase 2 TetPM + FFT buffers.
+        drop(sheet);
 
         let total_mass = 1.0e12_f64;
+        // Pass empty tets vec to use zero-allocation implicit regular Kuhn lattice (saves 192 B/cell).
         let mut sim_init = TetPmSimulation::new_with_params(
             n_grid,
             box_size,
             total_mass,
             pos,
             vel,
-            tets,
+            Vec::new(),
             h0_inv_gyr,
             hdr.omegam,
             a_switch,
