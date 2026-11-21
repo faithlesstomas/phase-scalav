@@ -1,6 +1,7 @@
 use phase_scalav::benchmarks::{
-    run_benchmark_ramses_compare, run_benchmark_stokes_hamilton, run_benchmark_tophat,
-    run_benchmark_zeldovich,
+    run_benchmark_momentum_layzer_irvine, run_benchmark_ramses_compare,
+    run_benchmark_rza2_integrability, run_benchmark_stokes_hamilton, run_benchmark_tophat,
+    run_benchmark_wiegand_buchert_2010, run_benchmark_zeldovich,
 };
 use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::hybrid::{
@@ -1806,6 +1807,30 @@ enum Commands {
         #[arg(default_value_t = 60)]
         n_steps: usize,
     },
+    /// Benchmark 5: RZA2 multi-domain Buchert integrability & Hamiltonian audit
+    BenchRza2 {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+    },
+    /// Benchmark 6: Wiegand & Buchert (2010) analytical two-region n=-1 scaling solution
+    BenchWb2010 {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+    },
+    /// Benchmark 7: Oblique Zel'dovich wave, COM momentum conservation & Layzer-Irvine balance
+    BenchMomentum {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// 1D grid resolution
+        #[arg(default_value_t = 32)]
+        n_grid: usize,
+        /// Number of N-body steps
+        #[arg(default_value_t = 60)]
+        n_steps: usize,
+    },
 }
 
 /// Normalizes legacy CLI flags (`--hybrid` subcommand style and multi-value `--enable-apsd T D` /
@@ -2048,6 +2073,19 @@ fn main() {
         } => {
             run_benchmark_ramses_compare(&ic_dir, &log_path, &out_dir, n_steps);
         }
+        Commands::BenchRza2 { out_dir } => {
+            run_benchmark_rza2_integrability(&out_dir);
+        }
+        Commands::BenchWb2010 { out_dir } => {
+            run_benchmark_wiegand_buchert_2010(&out_dir);
+        }
+        Commands::BenchMomentum {
+            out_dir,
+            n_grid,
+            n_steps,
+        } => {
+            run_benchmark_momentum_layzer_irvine(&out_dir, n_grid, n_steps);
+        }
         Commands::BenchAll {
             out_dir,
             ic_dir,
@@ -2062,9 +2100,12 @@ fn main() {
             run_benchmark_tophat(&out_dir, 32, 50);
             run_benchmark_stokes_hamilton(&out_dir, 32, 40);
             run_benchmark_ramses_compare(&ic_dir, &log_path, &out_dir, 60);
+            run_benchmark_rza2_integrability(&out_dir);
+            run_benchmark_wiegand_buchert_2010(&out_dir);
+            run_benchmark_momentum_layzer_irvine(&out_dir, 32, 60);
             println!("============================================================");
             println!(
-                " All 4 Benchmarks completed in {:.2} s!",
+                " All 7 Benchmarks completed in {:.2} s!",
                 t0.elapsed().as_secs_f64()
             );
             println!("============================================================");

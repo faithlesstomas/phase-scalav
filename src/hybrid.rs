@@ -967,9 +967,7 @@ fn prepare_virial_and_triggers(
             }
 
             let update_virial = match evolution_mode {
-                DomainEvolutionMode::Rza2 => {
-                    sub.will_collapse && t_gyr < sub.t_gate && sub.l_eff_mpc > 1e-6
-                }
+                DomainEvolutionMode::Rza2 => sub.will_collapse && sub.l_eff_mpc > 1e-6,
                 DomainEvolutionMode::TetpmDirect => {
                     (use_virial_direct[k] || (sub.will_collapse && t_gyr < sub.t_gate))
                         && sub.l_eff_mpc > 1e-6
@@ -981,8 +979,8 @@ fn prepare_virial_and_triggers(
                     DomainEvolutionMode::TetpmDirect => a_const_lag,
                     DomainEvolutionMode::Rza2 => sub.a_const,
                 };
-                if sub.has_live_virial && evolution_mode == DomainEvolutionMode::TetpmDirect {
-                    // Stage 4 physical virial equilibrium:
+                if sub.has_live_virial {
+                    // Stage 4 physical virial equilibrium (shared by TetpmDirect and Rza2):
                     // Combine live Clausius virial ratio (2K/|W|) with triaxial dispersion isotropy
                     // f_iso = 1 - beta_aniso^2 / 3 (in [2/3, 1]).
                     let q_vir = st.virial_ratio_2k_w.clamp(0.25, 2.0);
@@ -993,10 +991,7 @@ fn prepare_virial_and_triggers(
                         .clamp(0.35 * a_init, 1.25 * sub.a_turn.max(sub.a_vir_base * 1.5));
                     sub.omega_vir = ((2.0 * a_const_eff) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
                 } else {
-                    let h_local = match evolution_mode {
-                        DomainEvolutionMode::Rza2 => KMS_PER_MPCGYR / (1.5 * t_gyr.max(0.05)),
-                        DomainEvolutionMode::TetpmDirect => h_box_inv_gyr * KMS_PER_MPCGYR,
-                    };
+                    let h_local = h_box_inv_gyr * KMS_PER_MPCGYR;
                     let v_hubble = h_local * a_box * sub.l_eff_mpc;
                     let boost =
                         (1.0 + 0.04 * (sigma_v_live / v_hubble.max(5.0)).powi(2)).clamp(1.0, 1.15);
@@ -2127,37 +2122,58 @@ pub fn run_hybrid_simulation_with_snapshots(
     };
 
     let max_steps = if n_steps_nbody == 0 { 5000 } else { n_steps_nbody };
+    let use_aeff_stop = snap_cfg.cosmology_mode == CosmologyMode::Backreaction
+        && snap_cfg.evolution_mode == DomainEvolutionMode::Rza2;
+    let stop_label = if use_aeff_stop { "a_eff" } else { "a_box" };
 
     if n_steps_nbody == 0 {
-        println!("\n[PHASE 2 TARGET] Integrating dynamically until present epoch a_box >= 1.0 (z = 0)...");
+        println!(
+            "\n[PHASE 2 TARGET] Integrating dynamically until present epoch {} >= 1.0 (z = 0)...",
+            stop_label
+        );
     } else {
         println!(
-            "\n[PHASE 2 TARGET] Integrating up to {} steps (or until a_box >= 1.0)...",
-            n_steps_nbody
+            "\n[PHASE 2 TARGET] Integrating up to {} steps (or until {} >= 1.0)...",
+            n_steps_nbody, stop_label
         );
     }
 
     let mut box_audit_rows: Vec<BoxBuchertAuditRecord> = Vec::new();
 
     for step in start_step..=max_steps {
-        if sim.a_d >= 1.0 - 1e-6 {
+        let (a_stop_prev, h_stop_prev) = if use_aeff_stop {
+            select_source_tracker(
+                &trackers,
+                ws_tracker.as_ref(),
+                snap_cfg.cosmology_mode,
+                snap_cfg.backreaction_source,
+            )
+            .map_or((sim.a_d, box_hubble_inv_gyr(&sim)), |src| {
+                (src.a_d_curr, src.h_d_prev_inv_gyr.max(1e-6))
+            })
+        } else {
+            (sim.a_d, box_hubble_inv_gyr(&sim))
+        };
+
+        if a_stop_prev >= 1.0 - 1e-6 {
             println!(
-                "==> Already at present epoch (a_box = {:.6}). Stopping.",
-                sim.a_d
+                "==> Already at present epoch ({} = {:.6}, a_box = {:.6}). Stopping.",
+                stop_label, a_stop_prev, sim.a_d
             );
             break;
         }
 
-        let z_prev = ((1.0 / sim.a_d.max(1e-8)) - 1.0).max(0.0);
+        let z_prev = ((1.0 / a_stop_prev.max(1e-8)) - 1.0).max(0.0);
         let a_target = 1.0_f64;
         let nominal_dtau = sim.compute_adaptive_dtau(0.35, 0.8);
         let h_curr = box_hubble_inv_gyr(&sim);
-        let d_ln_a_nominal = (sim.a_d * sim.a_d * h_curr * nominal_dtau).min(0.2);
-        let a_pred = sim.a_d * d_ln_a_nominal.exp();
+        let dt_nominal = sim.a_d * sim.a_d * nominal_dtau;
+        let d_ln_a_nominal = (h_stop_prev * dt_nominal).min(0.2);
+        let a_pred = a_stop_prev * d_ln_a_nominal.exp();
 
         let dtau_to_use = if a_pred >= a_target {
-            let d_ln_a_exact = (a_target / sim.a_d).ln();
-            let exact_dtau = d_ln_a_exact / (sim.a_d * sim.a_d * h_curr);
+            let d_ln_a_exact = (a_target / a_stop_prev).ln();
+            let exact_dtau = d_ln_a_exact / (sim.a_d * sim.a_d * h_stop_prev.max(h_curr * 0.5));
             exact_dtau.max(1e-6)
         } else {
             nominal_dtau
@@ -2507,7 +2523,12 @@ pub fn run_hybrid_simulation_with_snapshots(
             src_mean_pi_aniso,
         });
 
-        let is_final = diag.a_d >= a_target - 1e-6 || step == max_steps;
+        let a_stop_curr = if use_aeff_stop {
+            src_rec_opt.map_or(diag.a_d, |r| r.a_eff)
+        } else {
+            diag.a_d
+        };
+        let is_final = a_stop_curr >= a_target - 1e-6 || step == max_steps;
         if step % 10 == 0 || step == start_step || is_final {
             let primary_cld = trackers.iter().find(|t| t.d_size == 8).or_else(|| trackers.first());
             match (primary_cld, ws_tracker.as_ref()) {
@@ -2629,10 +2650,10 @@ pub fn run_hybrid_simulation_with_snapshots(
             );
         }
 
-        if diag.a_d >= a_target - 1e-6 {
+        if a_stop_curr >= a_target - 1e-6 {
             println!(
-                "==> Present epoch reached (a_box = {:.6}, t = {:.3} Gyr, z = {:.4}) at step {}. Simulation complete.",
-                diag.a_d, diag.t_cosmic_gyr, z_curr, step
+                "==> Present epoch reached ({} = {:.6}, a_box = {:.6}, t = {:.3} Gyr, z = {:.4}) at step {}. Simulation complete.",
+                stop_label, a_stop_curr, diag.a_d, diag.t_cosmic_gyr, z_curr, step
             );
             break;
         }

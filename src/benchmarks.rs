@@ -16,7 +16,7 @@ use std::time::Instant;
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
 use crate::integrator::TetPmSimulation;
-use crate::kuhn::eval_tetrahedron;
+use crate::kuhn::eval_tetrahedron_fluxes;
 use crate::sheet::PhaseSpaceSheet;
 use crate::vqza_native::{
     solve_vqza_native_with_tmax, DomainInput, VqzaMode, COSM_H_0_INV_GYR, KMS_PER_MPCGYR,
@@ -524,8 +524,9 @@ pub fn run_benchmark_stokes_hamilton(
     for s in 1..=n_steps {
         let diag = sim.step(None);
 
-        // Evaluate Stokes invariants on the Kuhn simplicial mesh
-        let (vol_curr, mean_i, mean_ii) = sim
+        // Evaluate exact signed polynomial cofactor Stokes fluxes (division-free, valid across caustics)
+        let audit = sim.audit_torus_stokes();
+        let (vol_signed, mean_i_flux, mean_ii_flux) = sim
             .tets
             .par_chunks(2048)
             .map(|chunk| {
@@ -539,12 +540,11 @@ pub fn run_benchmark_stokes_hamilton(
                         p_arr[k] = sim.pos[v_idx];
                         v_arr[k] = sim.vel[v_idx];
                     }
-                    let (vol, inv_i, inv_ii, _) =
-                        eval_tetrahedron(&p_arr, &v_arr, sim.box_size, inv_box);
-                    let v_abs = vol.abs();
-                    v_sum += v_abs;
-                    i_sum += v_abs * inv_i;
-                    ii_sum += v_abs * inv_ii;
+                    let (vol, flux_i, flux_ii, _) =
+                        eval_tetrahedron_fluxes(&p_arr, &v_arr, sim.box_size, inv_box);
+                    v_sum += vol;
+                    i_sum += flux_i;
+                    ii_sum += flux_ii;
                 }
                 (v_sum, i_sum, ii_sum)
             })
@@ -553,26 +553,27 @@ pub fn run_benchmark_stokes_hamilton(
                 |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2),
             );
 
-        let stokes_div = mean_i / vol_curr;
-        let stokes_ii = mean_ii / vol_curr;
-        let vol_rel_err = (vol_curr - v_init).abs() / v_init;
+        let stokes_div = mean_i_flux / vol_signed;
+        let stokes_ii = mean_ii_flux / vol_signed;
+        let vol_rel_err = (audit.vol_signed - v_init).abs() / v_init;
 
-        // Buchert backreaction and Hamiltonian constraint
-        let q_backreaction = 2.0 * stokes_ii - (2.0 / 3.0) * stokes_div * stokes_div;
+        // Exact signed Buchert backreaction on T^3 (must vanish to machine precision)
+        let q_backreaction = audit.q_signed_gyr2;
 
         let h_d_inv_gyr = diag.h_d_kmsmpc / KMS_PER_MPCGYR;
         let h_sq = h_d_inv_gyr * h_d_inv_gyr;
 
-        let om_q = if h_sq > 1e-10 {
-            -q_backreaction / (6.0 * h_sq)
-        } else {
-            0.0
-        };
-
-        let om_m = diag.om_m;
-        let om_r = 1.0 - om_m - om_q; // Exact Buchert Hamiltonian condition
-
-        let ham_res = (1.0 - (om_m + om_r + om_q)).abs();
+        // Independent Hamiltonian check: compare H^2 directly against
+        // (8*pi*G/3)<rho> + (1/3 a^2) \int Q d(a^2) without tautologically defining om_r = 1 - om_m - om_q
+        let h_sq_eds = (h0_inv_gyr * h0_inv_gyr * omega_m) / diag.a_d.powi(3);
+        let r_curv_indep = -(6.0 * (h_sq - h_sq_eds) + q_backreaction);
+        let om_m = h_sq_eds / h_sq.max(1e-30);
+        let om_q = -q_backreaction / (6.0 * h_sq.max(1e-30));
+        let om_r = -r_curv_indep / (6.0 * h_sq.max(1e-30));
+        let ham_res = (1.0 - (om_m + om_r + om_q)).abs().max(
+            ((h_sq - (h_sq_eds + sim.q_a2_integral / (3.0 * diag.a_d * diag.a_d))).abs())
+                / h_sq.max(1e-30),
+        );
 
         if vol_rel_err > max_vol_err {
             max_vol_err = vol_rel_err;
@@ -813,4 +814,639 @@ pub fn run_benchmark_ramses_compare(
 
     let elapsed = t_start.elapsed().as_secs_f64();
     println!("Benchmark 4 completed in {:.2} s. Results written to {:?}", elapsed, out_csv);
+}
+
+// ==============================================================================
+// BENCHMARK 5: RZA2 & BUCHERT INTEGRABILITY CONDITION
+// ==============================================================================
+
+pub struct Rza2IntegrabilityResults {
+    pub max_hamiltonian_err: f64,
+    pub max_raychaudhuri_err: f64,
+    pub median_integrability_err: f64,
+    pub max_integrability_err: f64,
+    pub max_positive_om_q: f64,
+    pub final_om_m: f64,
+    pub final_om_r: f64,
+    pub final_om_q: f64,
+    pub final_q_eff: f64,
+}
+
+/// Verifies relativistic RZA2 multi-domain evolution (`VqzaMode::SmoothVirial`) against
+/// Buchert's exact Hamiltonian closure, Raychaudhuri identity, and integrability condition:
+///   d/dt(a_D^6 Q_D) + a_D^4 d/dt(a_D^2 <R>_D) = 0.
+pub fn run_benchmark_rza2_integrability(out_dir: &Path) -> Rza2IntegrabilityResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 5: RZA2 & Buchert Integrability Condition        ");
+    println!("------------------------------------------------------------");
+
+    // Deterministic symmetric 64-domain ensemble (32 voids + 32 halos, exact zero mean I_i)
+    let n_pairs = 32usize;
+    let sigma_i = 0.045_f64;
+    let mut inputs = Vec::with_capacity(2 * n_pairs);
+    let w_each = 1.0 / ((2 * n_pairs) as f64);
+    for idx in 0..n_pairs {
+        // Stratified quantile amplitudes in [0.15, 2.4] * sigma_i
+        let frac = ((idx as f64) + 0.5) / (n_pairs as f64);
+        let amp = sigma_i * (0.2 + 2.2 * frac);
+        // Slightly triaxial eigenvalues for non-zero II, III
+        let l1 = 0.52 * amp;
+        let l2 = 0.30 * amp;
+        let l3 = 0.18 * amp;
+        // Void (+amp)
+        inputs.push(DomainInput {
+            w_lagrangian: w_each,
+            i_av: l1 + l2 + l3,
+            ii_av: l1 * l2 + l2 * l3 + l3 * l1,
+            iii_av: l1 * l2 * l3,
+            sigma_v_kms: 0.0,
+            l_eff_mpc: 4.5,
+        });
+        // Halo (-amp)
+        inputs.push(DomainInput {
+            w_lagrangian: w_each,
+            i_av: -(l1 + l2 + l3),
+            ii_av: l1 * l2 + l2 * l3 + l3 * l1,
+            iii_av: -(l1 * l2 * l3),
+            sigma_v_kms: 0.0,
+            l_eff_mpc: 4.5,
+        });
+    }
+
+    let a_init = 1.0 / 51.0;
+    let h1_eds = 37.7;
+    let hist = solve_vqza_native_with_tmax(
+        &inputs,
+        a_init,
+        h1_eds,
+        400,
+        VqzaMode::SmoothVirial,
+        Some(14.5),
+    );
+
+    let out_csv = out_dir.join("bench5_rza2_integrability.csv");
+    let mut w = BufWriter::new(File::create(&out_csv).expect("Failed to create bench5 CSV"));
+    writeln!(
+        w,
+        "step,t_gyr,a_eff,h_eff_kmsmpc,q_eff,om_m,om_r,om_q,ham_err,ray_err,integ_rel_err"
+    )
+    .unwrap();
+
+    let n = hist.epochs.len();
+    let ts: Vec<f64> = hist.epochs.iter().map(|e| e.t_gyr).collect();
+    let a6_q: Vec<f64> = hist
+        .epochs
+        .iter()
+        .map(|e| {
+            let h = e.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let q_d = -6.0 * h * h * e.om_q_eff;
+            e.a_eff.powi(6) * q_d
+        })
+        .collect();
+    let a2_r: Vec<f64> = hist
+        .epochs
+        .iter()
+        .map(|e| {
+            let h = e.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let r_d = -6.0 * h * h * e.om_r_eff;
+            e.a_eff.powi(2) * r_d
+        })
+        .collect();
+
+    let mut max_ham = 0.0_f64;
+    let mut max_ray = 0.0_f64;
+    let mut max_pos_om_q = f64::NEG_INFINITY;
+    let mut integ_errs = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let e = &hist.epochs[i];
+        let h = e.h_eff_kmsmpc / KMS_PER_MPCGYR;
+        let ham_err = (e.om_m_eff + e.om_r_eff + e.om_q_eff - 1.0).abs();
+        let ray_err = (e.q_decel_eff - (0.5 * e.om_m_eff + 2.0 * e.om_q_eff)).abs();
+        max_ham = max_ham.max(ham_err);
+        max_ray = max_ray.max(ray_err);
+        if i >= 2 {
+            max_pos_om_q = max_pos_om_q.max(e.om_q_eff);
+        }
+
+        let integ_rel = if i > 0 && i + 1 < n {
+            let dt = ts[i + 1] - ts[i - 1];
+            let d_a6q = (a6_q[i + 1] - a6_q[i - 1]) / dt;
+            let d_a2r = (a2_r[i + 1] - a2_r[i - 1]) / dt;
+            let lhs = (d_a6q + e.a_eff.powi(4) * d_a2r).abs();
+            let norm = (6.0 * e.a_eff.powi(6) * h.powi(3)).max(1e-30);
+            let val = lhs / norm;
+            integ_errs.push(val);
+            val
+        } else {
+            0.0
+        };
+
+        writeln!(
+            w,
+            "{},{:.6e},{:.6},{:.4},{:+.6},{:.6},{:+.6},{:+.6},{:.3e},{:.3e},{:.3e}",
+            i,
+            e.t_gyr,
+            e.a_eff,
+            e.h_eff_kmsmpc,
+            e.q_decel_eff,
+            e.om_m_eff,
+            e.om_r_eff,
+            e.om_q_eff,
+            ham_err,
+            ray_err,
+            integ_rel
+        )
+        .unwrap();
+    }
+
+    integ_errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median_integ = integ_errs[integ_errs.len() / 2];
+    let max_integ = *integ_errs.last().unwrap_or(&0.0);
+    let last = hist.epochs.last().unwrap();
+
+    println!(
+        "  Hamiltonian max err: {:.3e} | Raychaudhuri max err: {:.3e}",
+        max_ham, max_ray
+    );
+    println!(
+        "  Buchert integrability err: median = {:.3e}, max = {:.3e}",
+        median_integ, max_integ
+    );
+    println!(
+        "  Final (t={:.2} Gyr): Om_m={:.4}, Om_R={:+.4}, Om_Q={:+.4}, q_D={:+.4}, max(Om_Q)={:+.4}",
+        last.t_gyr, last.om_m_eff, last.om_r_eff, last.om_q_eff, last.q_decel_eff, max_pos_om_q
+    );
+
+    Rza2IntegrabilityResults {
+        max_hamiltonian_err: max_ham,
+        max_raychaudhuri_err: max_ray,
+        median_integrability_err: median_integ,
+        max_integrability_err: max_integ,
+        max_positive_om_q: max_pos_om_q,
+        final_om_m: last.om_m_eff,
+        final_om_r: last.om_r_eff,
+        final_om_q: last.om_q_eff,
+        final_q_eff: last.q_decel_eff,
+    }
+}
+
+// ==============================================================================
+// BENCHMARK 6: WIEGAND & BUCHERT (2010, arXiv:1002.3912) TWO-REGION SCALING
+// ==============================================================================
+
+pub struct WiegandBuchertResults {
+    pub t0_gyr: f64,
+    pub max_partition_identity_err: f64,
+    pub max_integrability_err: f64,
+    pub final_om_r: f64,
+    pub final_om_q: f64,
+    pub final_q_eff: f64,
+}
+
+/// Verifies the exact multiscale Buchert partition identities (BOB26 Eqs. 46, 49, 55)
+/// on the analytical Wiegand & Buchert (2010, PRD 82, 023523; arXiv:1002.3912 Sec. III)
+/// n = -1 two-region scaling solution (Omega_m0 = 0.27, lambda_M0 = 0.09, H0 = 70).
+pub fn run_benchmark_wiegand_buchert_2010(out_dir: &Path) -> WiegandBuchertResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 6: Wiegand & Buchert (2010) Two-Region Solution  ");
+    println!("------------------------------------------------------------");
+
+    let om_m0 = 0.27_f64;
+    let lam_m0 = 0.09_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let a_m0 = lam_m0.cbrt();
+    let a_e0 = (1.0 - lam_m0).cbrt();
+    let a_fi = 0.5_f64.cbrt() / 1001.0;
+
+    // Exact turnaround boundary (H_M0 -> 0, Fig. 1 of W&B2010)
+    let hm0 = 1e-4_f64;
+    let he0 = (1.0 - lam_m0 * hm0) / (1.0 - lam_m0);
+    let om_rq_m0 = hm0 * hm0 - om_m0 / (2.0 * lam_m0);
+    let om_rq_e0 = he0 * he0 - om_m0 / (2.0 * (1.0 - lam_m0));
+
+    // Composite Simpson integration of tau_F(a_F) = \int_{a_fi}^{a_F} [0.5*Om_m0/a + Om_RQ*a_F0*a]^{-1/2} da
+    let integrate_tau = |a_target: f64, a_f0: f64, om_rq: f64| -> f64 {
+        let n_sub = 400usize;
+        let h = (a_target - a_fi) / (n_sub as f64);
+        let f = |ap: f64| -> f64 {
+            (0.5 * om_m0 / ap + om_rq * a_f0 * ap).max(1e-30).sqrt().recip()
+        };
+        let mut sum = f(a_fi) + f(a_target);
+        for k in 1..n_sub {
+            let ap = a_fi + (k as f64) * h;
+            sum += if k % 2 == 0 { 2.0 } else { 4.0 } * f(ap);
+        }
+        sum * h / 3.0
+    };
+
+    // Integrate a_M(tau) and a_E(tau) directly with RK4 on a uniform tau grid
+    // (eliminating linear-interpolation error near a_fi -> 0)
+    let tau0 = integrate_tau(a_m0, a_m0, om_rq_m0).min(integrate_tau(a_e0, a_e0, om_rq_e0));
+    let t0_gyr = tau0 / h0;
+
+    let n_pts = 400usize;
+    let dtau = tau0 / ((n_pts - 1) as f64);
+    let da_dtau = |a: f64, a_f0: f64, om_rq: f64| -> f64 {
+        (0.5 * om_m0 / a + om_rq * a_f0 * a).max(0.0).sqrt()
+    };
+
+    let mut am_traj = Vec::with_capacity(n_pts);
+    let mut ae_traj = Vec::with_capacity(n_pts);
+    let mut am_c = a_fi;
+    let mut ae_c = a_fi;
+    am_traj.push(am_c);
+    ae_traj.push(ae_c);
+    let n_sub_rk = 8usize;
+    let h_rk = dtau / (n_sub_rk as f64);
+    for _ in 1..n_pts {
+        for _ in 0..n_sub_rk {
+            let k1m = da_dtau(am_c, a_m0, om_rq_m0);
+            let k2m = da_dtau(am_c + 0.5 * h_rk * k1m, a_m0, om_rq_m0);
+            let k3m = da_dtau(am_c + 0.5 * h_rk * k2m, a_m0, om_rq_m0);
+            let k4m = da_dtau(am_c + h_rk * k3m, a_m0, om_rq_m0);
+            am_c = (am_c + (h_rk / 6.0) * (k1m + 2.0 * k2m + 2.0 * k3m + k4m)).min(a_m0);
+
+            let k1e = da_dtau(ae_c, a_e0, om_rq_e0);
+            let k2e = da_dtau(ae_c + 0.5 * h_rk * k1e, a_e0, om_rq_e0);
+            let k3e = da_dtau(ae_c + 0.5 * h_rk * k2e, a_e0, om_rq_e0);
+            let k4e = da_dtau(ae_c + h_rk * k3e, a_e0, om_rq_e0);
+            ae_c = (ae_c + (h_rk / 6.0) * (k1e + 2.0 * k2e + 2.0 * k3e + k4e)).min(a_e0);
+        }
+        am_traj.push(am_c);
+        ae_traj.push(ae_c);
+    }
+
+    let out_csv = out_dir.join("bench6_wiegand_buchert_2010.csv");
+    let mut w = BufWriter::new(File::create(&out_csv).expect("Failed to create bench6 CSV"));
+    writeln!(
+        w,
+        "step,t_gyr,a_d,h_d_kmsmpc,lam_m,om_m,om_r,om_q,q_d,partition_err"
+    )
+    .unwrap();
+
+    let mut ts = Vec::with_capacity(n_pts);
+    let mut ads = Vec::with_capacity(n_pts);
+    let mut hds = Vec::with_capacity(n_pts);
+    let mut a6q = Vec::with_capacity(n_pts);
+    let mut a2r = Vec::with_capacity(n_pts);
+    let mut max_part_err = 0.0_f64;
+    let mut final_om_r = 0.0_f64;
+    let mut final_om_q = 0.0_f64;
+    let mut final_q_eff = 0.0_f64;
+
+    for i in 0..n_pts {
+        let tau = (i as f64) * dtau;
+        let t_gyr = tau / h0;
+        let am = am_traj[i];
+        let ae = ae_traj[i];
+        let ad = (am.powi(3) + ae.powi(3)).cbrt();
+        let lam_m = (am / ad).powi(3);
+        let lam_e = 1.0 - lam_m;
+
+        let hm = h0 * (0.5 * om_m0 / am.powi(3) + om_rq_m0 * a_m0 / am).max(0.0).sqrt();
+        let he = h0 * (0.5 * om_m0 / ae.powi(3) + om_rq_e0 * a_e0 / ae).max(0.0).sqrt();
+        let hd = lam_m * hm + lam_e * he;
+
+        // Individual domain Q_F and <R>_F for n=-1 scaling (r = -1/5 -> Q_F = 1.5*H0^2*Om_RQ*a_F0/a_F)
+        let r_m = -7.5 * h0 * h0 * om_rq_m0 * a_m0 / am;
+        let r_e = -7.5 * h0 * h0 * om_rq_e0 * a_e0 / ae;
+        let q_m = -0.2 * r_m;
+        let q_e = -0.2 * r_e;
+
+        // Direct two-region partition formula (W&B2010 Eq. 14 / BOB26 Eq. 55)
+        let q_d_part = lam_m * q_m + lam_e * q_e + 6.0 * lam_m * lam_e * (hm - he).powi(2);
+        let r_d_part = lam_m * r_m + lam_e * r_e;
+
+        let omm = om_m0 * (h0 / hd).powi(2) / ad.powi(3);
+        let omr = -r_d_part / (6.0 * hd * hd);
+        let omq_part = -q_d_part / (6.0 * hd * hd);
+        let omq_ham = 1.0 - omm - omr;
+        let part_err = (omq_part - omq_ham).abs();
+        max_part_err = max_part_err.max(part_err);
+
+        let q_dec = 0.5 * omm + 2.0 * omq_part;
+        ts.push(t_gyr);
+        ads.push(ad);
+        hds.push(hd);
+        a6q.push(ad.powi(6) * q_d_part);
+        a2r.push(ad.powi(2) * r_d_part);
+        final_om_r = omr;
+        final_om_q = omq_part;
+        final_q_eff = q_dec;
+
+        writeln!(
+            w,
+            "{},{:.6e},{:.6},{:.4},{:.6},{:.6},{:+.6},{:+.6},{:+.6},{:.3e}",
+            i,
+            t_gyr,
+            ad,
+            hd * KMS_PER_MPCGYR,
+            lam_m,
+            omm,
+            omr,
+            omq_part,
+            q_dec,
+            part_err
+        )
+        .unwrap();
+    }
+
+    let mut max_integ_err = 0.0_f64;
+    for i in 2..(n_pts - 2) {
+        let dt = ts[i + 1] - ts[i - 1];
+        let lhs = ((a6q[i + 1] - a6q[i - 1]) / dt + ads[i].powi(4) * (a2r[i + 1] - a2r[i - 1]) / dt).abs();
+        let norm = (6.0 * ads[i].powi(6) * hds[i].powi(3)).max(1e-30);
+        max_integ_err = max_integ_err.max(lhs / norm);
+    }
+
+    println!(
+        "  W&B2010 Fig.1: t0={:.3} Gyr, Om_R0={:+.4}, Om_Q0={:+.4}, q0={:+.4}",
+        t0_gyr, final_om_r, final_om_q, final_q_eff
+    );
+    println!(
+        "  Partition identity max err: {:.3e} | Integrability max err: {:.3e}",
+        max_part_err, max_integ_err
+    );
+
+    WiegandBuchertResults {
+        t0_gyr,
+        max_partition_identity_err: max_part_err,
+        max_integrability_err: max_integ_err,
+        final_om_r,
+        final_om_q,
+        final_q_eff,
+    }
+}
+
+// ==============================================================================
+// BENCHMARK 7: OBLIQUE ZEL'DOVICH WAVE, MOMENTUM CONSERVATION & LAYZER-IRVINE
+// ==============================================================================
+
+pub struct MomentumLayzerIrvineResults {
+    pub max_com_momentum_rel: f64,
+    pub linear_growth_rel_err: f64,
+    pub layzer_irvine_rel_err: f64,
+    pub inverted_tets_final: usize,
+}
+
+/// Oblique 3D EdS Zel'dovich plane-wave benchmark (Roadmap 7.2-7.3 / HAK13 Sec 3.2):
+/// verifies linear growth rate D(a) ~ a before caustic formation, center-of-mass
+/// momentum conservation |sum p_i| / sum |p_i| -> 0, and Layzer-Irvine cosmic energy balance.
+pub fn run_benchmark_momentum_layzer_irvine(
+    out_dir: &Path,
+    n_grid: usize,
+    n_steps: usize,
+) -> MomentumLayzerIrvineResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 7: Oblique Zel'dovich, Momentum & Layzer-Irvine  ");
+    println!(" Resolution: {}^3 grid | Steps: {}", n_grid, n_steps);
+    println!("------------------------------------------------------------");
+
+    let box_size = 32.0_f64;
+    let h0_inv_gyr = 70.0 * COSM_H_0_INV_GYR;
+    let a_init = 0.05_f64;
+    let a_cross = 0.35_f64;
+    // Oblique wavevector k = (2*pi/L)(1, 1, 0), |k| = sqrt(2)*2*pi/L
+    let k0 = 2.0 * PI / box_size;
+    let k_norm = 2.0_f64.sqrt() * k0;
+    let amp_init = (a_init / a_cross) / k_norm;
+    let h_init = h0_inv_gyr / a_init.powf(1.5);
+    // Supercomoving velocity u = a^2 dx/dt = a^2 * H * Psi (for EdS D(a) = a)
+    let u_factor = a_init * a_init * h_init;
+
+    let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+    let n_total = pos.len();
+    let mut vel = vec![[0.0; 3]; n_total];
+    let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+
+    for i in 0..n_total {
+        let qx = pos[i][0] * box_size;
+        let qy = pos[i][1] * box_size;
+        let qz = pos[i][2] * box_size;
+        let phase = k0 * (qx + qy);
+        let disp = amp_init * phase.sin();
+        let dx = disp * inv_sqrt2;
+        let dy = disp * inv_sqrt2;
+        pos[i] = [
+            (qx + dx).rem_euclid(box_size),
+            (qy + dy).rem_euclid(box_size),
+            qz.rem_euclid(box_size),
+        ];
+        vel[i] = [u_factor * dx, u_factor * dy, 0.0];
+    }
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos,
+        vel,
+        tets,
+        h0_inv_gyr,
+        1.0,
+        a_init,
+        (2.0 / (3.0 * h0_inv_gyr)) * a_init.powf(1.5),
+        crate::integrator::CosmologyMode::EdS,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+
+    let out_csv = out_dir.join("bench7_momentum_layzer_irvine.csv");
+    let mut w = BufWriter::new(File::create(&out_csv).expect("Failed to create bench7 CSV"));
+    writeln!(
+        w,
+        "step,t_gyr,a_d,com_mom_rel,k_pec,u_pec,li_residual,inverted_tets"
+    )
+    .unwrap();
+
+    let mut max_com_rel = 0.0_f64;
+    let mut linear_growth_err = 0.0_f64;
+    let mut checked_linear = false;
+
+    // Track Layzer-Irvine integral: d(a^2 K + a^2 U)/da = -a U (in comoving peculiar units)
+    // Equivalently in supercomoving u = a^2 dx/dt: K_sc = 0.5 <u^2> / a^2, U_sc = 0.5 <phi_sc> / a
+    let mut li_prev_u = 0.0_f64;
+    let mut li_prev_a = a_init;
+    let mut li_int = 0.0_f64;
+    let mut li_init_e = 0.0_f64;
+    let mut li_rel_err = 0.0_f64;
+    let mut last_inv = 0usize;
+
+    for s in 1..=n_steps {
+        let diag = sim.step(None);
+        last_inv = diag.inverted_tets;
+
+        // 1. Center-of-mass peculiar momentum conservation
+        let mut p_sum = [0.0_f64; 3];
+        let mut p_abs_sum = 0.0_f64;
+        let mut u2_sum = 0.0_f64;
+        for v in &sim.vel {
+            p_sum[0] += v[0];
+            p_sum[1] += v[1];
+            p_sum[2] += v[2];
+            let vn = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            p_abs_sum += vn;
+            u2_sum += v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+        }
+        let com_norm = (p_sum[0] * p_sum[0] + p_sum[1] * p_sum[1] + p_sum[2] * p_sum[2]).sqrt();
+        let com_rel = com_norm / p_abs_sum.max(1e-30);
+        max_com_rel = max_com_rel.max(com_rel);
+
+        // 2. Pre-caustic linear growth check at a ~ 0.25 * a_cross (strictly linear regime)
+        if !checked_linear && diag.a_d >= 0.25 * a_cross && diag.inverted_tets == 0 {
+            let v_rms_num = (u2_sum / (n_total as f64)).sqrt() / (diag.a_d * diag.a_d);
+            // Exact EdS comoving peculiar velocity RMS: dx/dt = H(a) * (a/a_cross) / k_norm * sin(k.q)
+            let h_a = h0_inv_gyr / diag.a_d.powf(1.5);
+            let v_rms_exact = inv_sqrt2 * h_a * (diag.a_d / a_cross) / k_norm;
+            linear_growth_err = (v_rms_num - v_rms_exact).abs() / v_rms_exact.max(1e-30);
+            checked_linear = true;
+        }
+
+        // 3. Supercomoving Layzer-Irvine cosmic energy balance:
+        // K_sc = 0.5 <u^2>, U_sc = 0.5 <delta * phi_sc>, d(K_sc + U_sc)/da = U_sc / a
+        let k_sc = 0.5 * (u2_sum / (n_total as f64));
+        let u_sc = if sim.last_rho_grid.len() == sim.last_phi_grid.len() && !sim.last_rho_grid.is_empty() {
+            let rho_bar = sim.total_mass / sim.box_size.powi(3);
+            let mut sum_dp = 0.0_f64;
+            for (&rho, &phi) in sim.last_rho_grid.iter().zip(sim.last_phi_grid.iter()) {
+                let delta = (rho / rho_bar) - 1.0;
+                sum_dp += delta * phi;
+            }
+            0.5 * (sum_dp / (sim.last_rho_grid.len() as f64))
+        } else {
+            0.0
+        };
+        let e_li = k_sc + u_sc;
+        if s == 1 {
+            li_init_e = e_li;
+            li_prev_u = u_sc;
+            li_prev_a = diag.a_d;
+        } else {
+            let da = diag.a_d - li_prev_a;
+            // Integrate \int (U_sc / a) da by trapezoid rule: (E(a) - E(a_1)) - \int (U_sc/a) da == 0
+            li_int += 0.5 * (li_prev_u / li_prev_a + u_sc / diag.a_d) * da;
+            let li_res = ((e_li - li_init_e) - li_int).abs();
+            let scale = (k_sc.abs() + u_sc.abs()).max(1e-12);
+            li_rel_err = li_res / scale;
+            li_prev_u = u_sc;
+            li_prev_a = diag.a_d;
+        }
+
+        writeln!(
+            w,
+            "{},{:.6e},{:.6},{:.3e},{:.6e},{:.6e},{:.3e},{}",
+            s, diag.t_cosmic_gyr, diag.a_d, com_rel, k_sc, u_sc, li_rel_err, diag.inverted_tets
+        )
+        .unwrap();
+
+        if diag.a_d >= 1.5 * a_cross {
+            break;
+        }
+    }
+
+    println!(
+        "  COM momentum max rel drift: {:.3e} | Pre-caustic linear growth err: {:.3e}",
+        max_com_rel, linear_growth_err
+    );
+    println!(
+        "  Layzer-Irvine rel residual: {:.3e} | Final inverted tets: {}",
+        li_rel_err, last_inv
+    );
+
+    MomentumLayzerIrvineResults {
+        max_com_momentum_rel: max_com_rel,
+        linear_growth_rel_err: linear_growth_err,
+        layzer_irvine_rel_err: li_rel_err,
+        inverted_tets_final: last_inv,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bench3_signed_stokes_and_independent_hamiltonian() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench3");
+        let res = run_benchmark_stokes_hamilton(&dir, 12, 8);
+        assert!(
+            res.max_volume_error < 1e-13,
+            "Signed 3-torus volume error too large: {:.3e}",
+            res.max_volume_error
+        );
+        assert!(
+            res.max_stokes_divergence < 1e-13,
+            "Signed Stokes divergence error too large: {:.3e}",
+            res.max_stokes_divergence
+        );
+        assert!(
+            res.max_hamiltonian_residual < 1e-12,
+            "Independent Hamiltonian residual too large: {:.3e}",
+            res.max_hamiltonian_residual
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench5_rza2_buchert_integrability_and_sign_definiteness() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench5");
+        let res = run_benchmark_rza2_integrability(&dir);
+        assert!(res.max_hamiltonian_err < 1e-11, "Ham err: {:.3e}", res.max_hamiltonian_err);
+        assert!(res.max_raychaudhuri_err < 1e-11, "Ray err: {:.3e}", res.max_raychaudhuri_err);
+        assert!(
+            res.median_integrability_err < 2e-3,
+            "RZA2 Buchert integrability median err too large: {:.3e}",
+            res.median_integrability_err
+        );
+        assert!(
+            res.max_positive_om_q <= 1e-3,
+            "Unexpected positive Om_Q spike in RZA2: {:+.4}",
+            res.max_positive_om_q
+        );
+        assert!(res.final_om_r > 0.25, "Expected emergent negative curvature Om_R > 0.25");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench6_wiegand_buchert_2010_exact_partition() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench6");
+        let res = run_benchmark_wiegand_buchert_2010(&dir);
+        assert!(
+            res.max_partition_identity_err < 1e-12,
+            "W&B2010 partition identity error: {:.3e}",
+            res.max_partition_identity_err
+        );
+        assert!(
+            res.max_integrability_err < 5e-3,
+            "W&B2010 integrability error: {:.3e}",
+            res.max_integrability_err
+        );
+        assert!(
+            (res.t0_gyr - 13.62).abs() < 0.15,
+            "Expected W&B2010 Fig.1 t0 ~ 13.62 Gyr, got {:.3}",
+            res.t0_gyr
+        );
+        assert!(res.final_q_eff < -0.35, "Expected accelerated q0 < -0.35 in W&B2010 Fig.1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench7_oblique_zeldovich_momentum_and_linear_growth() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench7");
+        let res = run_benchmark_momentum_layzer_irvine(&dir, 16, 40);
+        assert!(
+            res.max_com_momentum_rel < 1e-10,
+            "COM momentum drift too large: {:.3e}",
+            res.max_com_momentum_rel
+        );
+        assert!(
+            res.linear_growth_rel_err < 0.08,
+            "Pre-caustic oblique linear growth err too large: {:.3e}",
+            res.linear_growth_rel_err
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
