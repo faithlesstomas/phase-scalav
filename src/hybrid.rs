@@ -229,6 +229,10 @@ pub struct HybridSnapConfig {
     pub twd_min_scale_mpc: f64,
     /// Optional explicit grid cell count override for TWD minimum basin size (if `Some`, overrides `twd_min_scale_mpc`).
     pub twd_min_cells_override: Option<usize>,
+    /// Optional physical Gaussian coarse-graining radius R_G [Mpc] applied exclusively to the
+    /// initial field used for TWD watershed partitioning and RZA2 subdomain invariants (0.0 = disabled).
+    /// 3D TetPM N-body initial conditions remain completely unsmoothed.
+    pub twd_smooth_mpc: f64,
     /// Background cosmology mode for Phase 2 `TetPM` integration.
     /// Default: `CosmologyMode::EdS`.
     pub cosmology_mode: CosmologyMode,
@@ -249,6 +253,7 @@ impl Default for HybridSnapConfig {
             restart_from: None,
             twd_min_scale_mpc: DEFAULT_TWD_MIN_SCALE_MPC,
             twd_min_cells_override: None,
+            twd_smooth_mpc: 0.0,
             cosmology_mode: CosmologyMode::EdS,
             evolution_mode: DomainEvolutionMode::TetpmDirect,
             backreaction_source: BackreactionSource::Twd,
@@ -1789,11 +1794,25 @@ pub fn run_hybrid_simulation_with_snapshots(
         .collect();
 
     let (ws_part, mut ws_tracker) = if enable_twd {
-        let cells_init = compute_cell_quantities(&sheet, unit_scale_init);
+        let sheet_twd_opt = if snap_cfg.twd_smooth_mpc > 0.0 {
+            println!(
+                "  [TWD COARSE-GRAINING] Gaussian pre-smoothing R_G = {:.3} Mpc ({:.3} Mpc/h_eff) applied to initial TWD/RZA2 domain field (3D TetPM N-body ICs remain unsmoothed)",
+                snap_cfg.twd_smooth_mpc,
+                snap_cfg.twd_smooth_mpc * H_EFF_REF
+            );
+            Some(crate::watershed::smooth_sheet_gaussian(
+                &sheet,
+                snap_cfg.twd_smooth_mpc,
+            ))
+        } else {
+            None
+        };
+        let sheet_for_twd = sheet_twd_opt.as_ref().unwrap_or(&sheet);
+        let cells_init = compute_cell_quantities(sheet_for_twd, unit_scale_init);
         let min_cells = snap_cfg.twd_min_cells_override.unwrap_or_else(|| {
             twd_min_cells_from_physical_scale(box_size, n_grid, snap_cfg.twd_min_scale_mpc)
         });
-        let ws_p = compute_watershed_partition_full(&sheet, &cells_init, min_cells);
+        let ws_p = compute_watershed_partition_full(sheet_for_twd, &cells_init, min_cells);
         let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
         let n_cells_tot = (n_grid * n_grid * n_grid) as f64;
         let ws_inputs: Vec<DomainInput> = ws_p

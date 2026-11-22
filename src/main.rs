@@ -1540,6 +1540,11 @@ struct SnapCliArgs {
     #[arg(long = "twd-min-cells", value_name = "CELLS")]
     twd_min_cells: Option<usize>,
 
+    /// Physical comoving Gaussian coarse-graining radius R_G [Mpc] applied exclusively to the
+    /// initial TWD/RZA2 domain partitioning & invariants (0 = disabled; 3D TetPM N-body ICs untouched)
+    #[arg(long = "twd-smooth-mpc", default_value_t = 0.0, value_name = "MPC")]
+    twd_smooth_mpc: f64,
+
     /// Background cosmology mode during Phase 2 TetPM evolution
     #[arg(long = "cosmology", value_enum, default_value_t = CliCosmologyMode::Eds)]
     cosmology: CliCosmologyMode,
@@ -1577,6 +1582,7 @@ impl SnapCliArgs {
             restart_from: self.restart.clone(),
             twd_min_scale_mpc: self.twd_min_scale_mpc,
             twd_min_cells_override: self.twd_min_cells,
+            twd_smooth_mpc: self.twd_smooth_mpc,
             cosmology_mode: self.cosmology.into(),
             evolution_mode: self.evolution.into(),
             backreaction_source: self.backreaction_source,

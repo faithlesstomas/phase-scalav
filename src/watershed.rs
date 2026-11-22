@@ -7,9 +7,86 @@
 //! and evaluates the Buchert (2001) velocity dispersion tensor.
 
 use crate::kuhn::{eval_tetrahedron, KUHN_TETS};
+use crate::poisson::{GravityUnits, PoissonSolver3D};
 use crate::sheet::PhaseSpaceSheet;
 use rayon::prelude::*;
 use std::collections::HashMap;
+
+/// Returns a Gaussian-coarse-grained copy of `sheet` at physical comoving scale `r_smooth_mpc`
+/// (W_G(k) = exp(-0.5 * k^2 * R_G^2)) for UV-convergent TWD watershed partitioning and RZA2
+/// subdomain invariant initialization. The original `sheet` used by 3D TetPM N-body is untouched.
+pub fn smooth_sheet_gaussian(sheet: &PhaseSpaceSheet, r_smooth_mpc: f64) -> PhaseSpaceSheet {
+    let n = sheet.n_grid;
+    let box_size = sheet.box_size;
+    let dx_grid = box_size / (n as f64);
+    let n_tot = n * n * n;
+
+    let solver = PoissonSolver3D::new(n, box_size, GravityUnits::default());
+
+    // Extract periodic minimum-image displacements relative to the regular Lagrangian lattice
+    let mut disp_x = vec![0.0_f64; n_tot];
+    let mut disp_y = vec![0.0_f64; n_tot];
+    let mut disp_z = vec![0.0_f64; n_tot];
+    let half_box = 0.5 * box_size;
+
+    for i in 0..n {
+        let qx = i as f64 * dx_grid;
+        for j in 0..n {
+            let qy = j as f64 * dx_grid;
+            for k in 0..n {
+                let qz = k as f64 * dx_grid;
+                let idx = (i * n + j) * n + k;
+                let mut d_x = sheet.x[idx] - qx;
+                let mut d_y = sheet.y[idx] - qy;
+                let mut d_z = sheet.z[idx] - qz;
+                if d_x > half_box { d_x -= box_size; } else if d_x < -half_box { d_x += box_size; }
+                if d_y > half_box { d_y -= box_size; } else if d_y < -half_box { d_y += box_size; }
+                if d_z > half_box { d_z -= box_size; } else if d_z < -half_box { d_z += box_size; }
+                disp_x[idx] = d_x;
+                disp_y[idx] = d_y;
+                disp_z[idx] = d_z;
+            }
+        }
+    }
+
+    let dx_s = solver.smooth_field_gaussian(&disp_x, r_smooth_mpc);
+    let dy_s = solver.smooth_field_gaussian(&disp_y, r_smooth_mpc);
+    let dz_s = solver.smooth_field_gaussian(&disp_z, r_smooth_mpc);
+    let vx_s = solver.smooth_field_gaussian(&sheet.vx, r_smooth_mpc);
+    let vy_s = solver.smooth_field_gaussian(&sheet.vy, r_smooth_mpc);
+    let vz_s = solver.smooth_field_gaussian(&sheet.vz, r_smooth_mpc);
+
+    let mut x_s = vec![0.0_f64; n_tot];
+    let mut y_s = vec![0.0_f64; n_tot];
+    let mut z_s = vec![0.0_f64; n_tot];
+    for i in 0..n {
+        let qx = i as f64 * dx_grid;
+        for j in 0..n {
+            let qy = j as f64 * dx_grid;
+            for k in 0..n {
+                let qz = k as f64 * dx_grid;
+                let idx = (i * n + j) * n + k;
+                x_s[idx] = (qx + dx_s[idx]).rem_euclid(box_size);
+                y_s[idx] = (qy + dy_s[idx]).rem_euclid(box_size);
+                z_s[idx] = (qz + dz_s[idx]).rem_euclid(box_size);
+            }
+        }
+    }
+
+    PhaseSpaceSheet {
+        n_grid: n,
+        box_size,
+        x: x_s,
+        y: y_s,
+        z: z_s,
+        vx: vx_s,
+        vy: vy_s,
+        vz: vz_s,
+        psi_x: dx_s,
+        psi_y: dy_s,
+        psi_z: dz_s,
+    }
+}
 
 /// Effective reference dimensionless Hubble constant h_eff = H_0^eff / 100
 /// used in Roukema (2018) to report comoving scales in Mpc / h_eff.
@@ -687,5 +764,34 @@ mod tests {
         );
         let w_tot: f64 = part.basins.iter().map(|b| b.w_lagrangian).sum();
         assert!((w_tot - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_smooth_sheet_gaussian_preserves_stokes_and_damps_uv() {
+        let box_size = 32.0;
+        let mut s = PhaseSpaceSheet::new_unperturbed(16, box_size);
+        let k0 = 2.0 * std::f64::consts::PI / box_size;
+        s.apply_sinusoidal_wave(4.0 * k0, 0.0, 0.0, 0.01);
+
+        let r_g = 2.0;
+        let s_sm = smooth_sheet_gaussian(&s, r_g);
+        let cells_raw = compute_cell_quantities(&s, 1.0);
+        let cells_sm = compute_cell_quantities(&s_sm, 1.0);
+        let part_sm = compute_watershed_partition_full(&s_sm, &cells_sm, 1);
+
+        assert!(
+            part_sm.stokes_i_sum.abs() < 1e-15,
+            "Smoothed sheet violated Stokes theorem: <I> = {:e}",
+            part_sm.stokes_i_sum
+        );
+
+        let var_raw: f64 = cells_raw.iter().map(|c| c.i * c.i).sum::<f64>() / cells_raw.len() as f64;
+        let var_sm: f64 = cells_sm.iter().map(|c| c.i * c.i).sum::<f64>() / cells_sm.len() as f64;
+        assert!(
+            var_sm < 0.5 * var_raw && var_sm > 0.0,
+            "Expected Gaussian smoothing to damp UV variance: raw={:e}, sm={:e}",
+            var_raw,
+            var_sm
+        );
     }
 }

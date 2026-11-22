@@ -87,6 +87,38 @@ impl PoissonSolver3D {
         data.par_iter_mut().for_each(|v| *v *= norm);
     }
 
+    /// Applies a periodic 3D Gaussian low-pass filter W_G(k) = exp(-0.5 * k^2 * R_G^2)
+    /// in Fourier space to a scalar field of length `n_grid^3`.
+    pub fn smooth_field_gaussian(&self, field: &[f64], r_smooth_mpc: f64) -> Vec<f64> {
+        if r_smooth_mpc <= 0.0 {
+            return field.to_vec();
+        }
+        let n = self.n_grid;
+        let n_tot = n * n * n;
+        assert_eq!(field.len(), n_tot);
+        let mut buf: Vec<Complex64> = field.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+        self.fft_3d_forward(&mut buf);
+
+        let dk = 2.0 * PI / self.box_size;
+        let half_r2 = 0.5 * r_smooth_mpc * r_smooth_mpc;
+        let half_n = (n / 2) as isize;
+        let n_i = n as isize;
+        buf.par_iter_mut().enumerate().for_each(|(idx, val)| {
+            let ix = (idx / (n * n)) as isize;
+            let rem = idx % (n * n);
+            let iy = (rem / n) as isize;
+            let iz = (rem % n) as isize;
+            let kx_i = if ix <= half_n { ix } else { ix - n_i };
+            let ky_i = if iy <= half_n { iy } else { iy - n_i };
+            let kz_i = if iz <= half_n { iz } else { iz - n_i };
+            let k2 = ((kx_i * kx_i + ky_i * ky_i + kz_i * kz_i) as f64) * dk * dk;
+            *val *= (-half_r2 * k2).exp();
+        });
+
+        self.fft_3d_inverse(&mut buf);
+        buf.into_par_iter().map(|c| c.re).collect()
+    }
+
     /// Internal 3-pass parallel 3D FFT executor.
     fn fft_3d_execute(&self, data: &mut [Complex64], inverse: bool) {
         let n = self.n_grid;
