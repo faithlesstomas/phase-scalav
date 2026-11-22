@@ -385,7 +385,10 @@ impl DomainTracker {
                 let xi_sc = find_first_caustic_xi(inv_i, inv_ii, inv_iii, xi_max * 1.05);
                 let (raw_collapse, t_coll_exact, t_turn, a_turn, _) =
                     integrate_dust_domain(dom, &t_scan, t1_gyr, a_init, false, false);
-                let will_collapse = raw_collapse && inv_i <= 0.0;
+                // Any domain that turns around and collapses in RZA2 (including shear-driven
+                // tidal collapse with inv_i > 0, gamma_1 < 0) must activate kinetic dispersion
+                // virialization rather than collapsing to the numerical floor.
+                let will_collapse = raw_collapse;
 
                 let disp_boost = if l_eff_mpc > 1e-6 {
                     let v_hubble_mpc = (a_dot_eds_i * KMS_PER_MPCGYR) * l_eff_mpc;
@@ -964,6 +967,22 @@ fn prepare_virial_and_triggers(
                     sub.a_vir_base = a_k_curr.max(0.5 * a_init);
                 }
                 sub.t_gate = t_start_step;
+            }
+
+            if evolution_mode == DomainEvolutionMode::Rza2
+                && !sub.will_collapse
+                && tracker.adot_sub[k] < 0.0
+            {
+                // Catch any late dynamic turnaround in Rza2 so kinetic dispersion virialization
+                // activates smoothly before the domain can reach small radii.
+                sub.will_collapse = true;
+                sub.t_turn = t_start_step;
+                sub.t_gate = t_start_step;
+                sub.a_turn = tracker.a_sub[k].max(0.6 * a_init);
+                sub.a_vir_base = (0.5 * sub.a_turn).max(0.5 * a_init);
+                sub.a_vir_safe = sub.a_vir_base;
+                sub.omega_vir = ((2.0 * sub.a_const) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
+                sub.gate_w = (0.5 / sub.omega_vir.max(0.25)).clamp(0.15, 1.2);
             }
 
             let update_virial = match evolution_mode {
