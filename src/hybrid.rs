@@ -222,6 +222,9 @@ pub struct HybridSnapConfig {
     /// (`{tag}_snap_{step:04}.h5`) (0 = disabled). Default: 20 (or 0 when `--z-snap` is passed
     /// without an explicit `--z-snap-interval`).
     pub z_snap_interval: usize,
+    /// Interval (in simulation steps) for saving compact 2D morphological mid-plane slices
+    /// (`morph_slices/{tag}_slice_{step:04}.h5`, `f32`) for animations (0 = disabled).
+    pub morph_slice_interval: usize,
     /// Optional path to an existing `.h5` snapshot or checkpoint file to resume from.
     pub restart_from: Option<std::path::PathBuf>,
     /// Physical comoving minimum basin scale L_min (in Mpc) for Topological Watershed Domains (TWD).
@@ -250,6 +253,7 @@ impl Default for HybridSnapConfig {
             save_interval: 20,
             z_snap_targets: Vec::new(),
             z_snap_interval: 20,
+            morph_slice_interval: 0,
             restart_from: None,
             twd_min_scale_mpc: DEFAULT_TWD_MIN_SCALE_MPC,
             twd_min_cells_override: None,
@@ -1524,6 +1528,9 @@ pub fn resolve_active_partitions(
     cosmology_mode: CosmologyMode,
     backreaction_source: BackreactionSource,
 ) -> (Vec<usize>, bool) {
+    if cosmology_mode == CosmologyMode::FlatLcdm {
+        return (requested_domains.to_vec(), true);
+    }
     if cosmology_mode != CosmologyMode::Backreaction {
         let partitions = if requested_domains.is_empty() {
             vec![8]
@@ -1748,7 +1755,14 @@ pub fn run_hybrid_simulation_with_snapshots(
     }
 
     // Build initial deformations & Lagrangian boundary meshes for cubic partitions + optional 3D watershed
-    let unit_scale_init = hdr.astart.sqrt() / hdr.h0;
+    // For FlatLcdm (omega_m0 < 1), high-z matter Hubble normalization is H0 * sqrt(omega_m0) (identical to H0 when omega_m0 == 1)
+    let h0_matter_kmsmpc = if snap_cfg.cosmology_mode == CosmologyMode::FlatLcdm {
+        hdr.h0 * hdr.omegam.clamp(1e-6, 1.0).sqrt()
+    } else {
+        hdr.h0
+    };
+    let h0_matter_inv_gyr = h0_matter_kmsmpc * COSM_H_0_INV_GYR;
+    let unit_scale_init = hdr.astart.sqrt() / h0_matter_kmsmpc;
     let initial_domain_deformations: Vec<(usize, Vec<crate::sheet::DomainScalars>)> = partitions
         .iter()
         .map(|&d| {
@@ -1782,7 +1796,7 @@ pub fn run_hybrid_simulation_with_snapshots(
                 bmesh,
                 &dom_inputs,
                 a_start,
-                h0_inv_gyr,
+                h0_matter_inv_gyr,
                 box_size,
             );
             println!(
@@ -1833,7 +1847,7 @@ pub fn run_hybrid_simulation_with_snapshots(
             ws_bmesh,
             &ws_inputs,
             a_start,
-            h0_inv_gyr,
+            h0_matter_inv_gyr,
             box_size,
         );
         let (void_w_sum, void_l_sum, halo_w_sum, halo_l_sum) = ws_p.basins.iter().fold(
@@ -1931,7 +1945,24 @@ pub fn run_hybrid_simulation_with_snapshots(
             "\n[PHASE 1] Executing Analytic Lagrangian RZA Evolution (z: {:.1} -> {:.1})...",
             z_start, z_switch
         );
-        let t_switch_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_switch.powf(1.5);
+        let eval_bg_t_and_h = |a_val: f64| -> (f64, f64) {
+            if snap_cfg.cosmology_mode == CosmologyMode::FlatLcdm
+                && hdr.omegam > 1e-6
+                && hdr.omegam < 1.0 - 1e-6
+            {
+                let om_m = hdr.omegam;
+                let om_l = 1.0 - om_m;
+                let t_g = (2.0 / (3.0 * h0_inv_gyr * om_l.sqrt()))
+                    * ((om_l / om_m).sqrt() * a_val.powf(1.5)).asinh();
+                let h_g = h0_inv_gyr * (om_m / a_val.powi(3) + om_l).sqrt();
+                (t_g, h_g.max(1e-6))
+            } else {
+                let t_g = (2.0 / (3.0 * h0_inv_gyr)) * a_val.powf(1.5);
+                let h_g = (h0_inv_gyr / a_val.powf(1.5)).max(1e-6);
+                (t_g, h_g)
+            }
+        };
+        let (t_switch_gyr, _) = eval_bg_t_and_h(a_switch);
         let n_analytic_samples = 6;
         let n_total_sheet = n_grid * n_grid * n_grid;
         let dx_sheet = box_size / (n_grid as f64);
@@ -1950,8 +1981,7 @@ pub fn run_hybrid_simulation_with_snapshots(
             let frac = (i as f64) / (n_analytic_samples as f64);
             let a_curr = a_start + frac * (a_switch - a_start);
             let z_curr = (1.0 / a_curr) - 1.0;
-            let t_curr_gyr = (2.0 / (3.0 * h0_inv_gyr)) * a_curr.powf(1.5);
-            let h_curr_inv_gyr = (h0_inv_gyr / a_curr.powf(1.5)).max(1e-6);
+            let (t_curr_gyr, h_curr_inv_gyr) = eval_bg_t_and_h(a_curr);
 
             let max_v_kms_curr = if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
                 let f_grow = a_curr / a_start;
@@ -2203,14 +2233,23 @@ pub fn run_hybrid_simulation_with_snapshots(
 
         let z_prev = ((1.0 / a_stop_prev.max(1e-8)) - 1.0).max(0.0);
         let a_target = 1.0_f64;
+        let mut a_step_target = a_target;
+        for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
+            if !z_snap_done[idx] && zt > 1e-6 {
+                let at = 1.0 / (1.0 + zt);
+                if at > a_stop_prev + 1e-5 && at < a_step_target {
+                    a_step_target = at;
+                }
+            }
+        }
         let nominal_dtau = sim.compute_adaptive_dtau(0.35, 0.8);
         let h_curr = box_hubble_inv_gyr(&sim);
         let dt_nominal = sim.a_d * sim.a_d * nominal_dtau;
         let d_ln_a_nominal = (h_stop_prev * dt_nominal).min(0.2);
         let a_pred = a_stop_prev * d_ln_a_nominal.exp();
 
-        let dtau_to_use = if a_pred >= a_target {
-            let d_ln_a_exact = (a_target / a_stop_prev).ln();
+        let dtau_to_use = if a_pred >= a_step_target {
+            let d_ln_a_exact = (a_step_target / a_stop_prev).ln();
             let exact_dtau = d_ln_a_exact / (sim.a_d * sim.a_d * h_stop_prev.max(h_curr * 0.5));
             exact_dtau.max(1e-6)
         } else {
@@ -2566,6 +2605,7 @@ pub fn run_hybrid_simulation_with_snapshots(
         } else {
             diag.a_d
         };
+        let z_stop_curr = ((1.0 / a_stop_curr.max(1e-8)) - 1.0).max(0.0);
         let is_final = a_stop_curr >= a_target - 1e-6 || step == max_steps;
         if step % 10 == 0 || step == start_step || is_final {
             let primary_cld = trackers.iter().find(|t| t.d_size == 8).or_else(|| trackers.first());
@@ -2627,7 +2667,8 @@ pub fn run_hybrid_simulation_with_snapshots(
         let mut write_analysis_snap = false;
         let mut matched_z_target: Option<f64> = None;
         for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
-            if !z_snap_done[idx] && ((z_prev >= zt && z_curr <= zt + 1e-4) || (is_final && zt <= 1e-3))
+            if !z_snap_done[idx]
+                && ((z_prev >= zt - 1e-4 && z_stop_curr <= zt + 2e-3) || (is_final && zt <= 1e-3))
             {
                 write_analysis_snap = true;
                 z_snap_done[idx] = true;
@@ -2653,15 +2694,62 @@ pub fn run_hybrid_simulation_with_snapshots(
             )?;
             if let Some(zt) = matched_z_target {
                 println!(
-                    "  [HDF5 ANALYSIS SNAPSHOT] Step {:04} (target z = {:.2}, actual z = {:.3}, a_box = {:.4}) -> {:?}",
-                    step, zt, z_curr, diag.a_d, snap_path
+                    "  [HDF5 ANALYSIS SNAPSHOT] Step {:04} (target z = {:.2}, actual z_eff = {:.4}, a_stop = {:.4}, a_box = {:.4}) -> {:?}",
+                    step, zt, z_stop_curr, a_stop_curr, diag.a_d, snap_path
                 );
             } else {
                 println!(
-                    "  [HDF5 ANALYSIS SNAPSHOT] Step {:04} (z = {:.3}, a_box = {:.4}) -> {:?}",
-                    step, z_curr, diag.a_d, snap_path
+                    "  [HDF5 ANALYSIS SNAPSHOT] Step {:04} (z_eff = {:.4}, a_stop = {:.4}, a_box = {:.4}) -> {:?}",
+                    step, z_stop_curr, a_stop_curr, diag.a_d, snap_path
                 );
             }
+        }
+
+        // 1b. High-cadence 2D morphological mid-plane slices (`--morph-slice-interval`)
+        if snap_cfg.morph_slice_interval > 0
+            && (step == start_step
+                || step % snap_cfg.morph_slice_interval == 0
+                || write_analysis_snap
+                || is_final)
+        {
+            let slice_path = out_dir
+                .join("morph_slices")
+                .join(format!("{}_slice_{:04}.h5", tag, step));
+            let (h_slice, omm_s, omr_s, omq_s, fv_s) = if use_aeff_stop {
+                if let Some(r) = src_rec_opt {
+                    (r.h_eff_kmsmpc, r.om_m_eff, r.om_r_eff, r.om_q_eff, r.f_void)
+                } else {
+                    (
+                        h_box_eff_inv_gyr * KMS_PER_MPCGYR,
+                        om_m_eff_box,
+                        om_r_eff_box,
+                        om_q_eff_box,
+                        0.0,
+                    )
+                }
+            } else {
+                let fv_p = twd_rec_opt.map_or(0.0, |r| r.f_void);
+                (
+                    h_box_eff_inv_gyr * KMS_PER_MPCGYR,
+                    om_m_eff_box,
+                    om_r_eff_box,
+                    om_q_eff_box,
+                    fv_p,
+                )
+            };
+            crate::snapshot::write_hdf5_morph_slice(
+                &slice_path,
+                &sim,
+                z_stop_curr,
+                a_stop_curr,
+                h_slice,
+                omm_s,
+                omr_s,
+                omq_s,
+                fv_s,
+                ws_tracker.as_ref(),
+                ws_part.as_ref().map(|p| p.cell_basin_id.as_slice()),
+            )?;
         }
 
         // 2. Check if lightweight restart checkpoint (`--save-interval`) should be updated

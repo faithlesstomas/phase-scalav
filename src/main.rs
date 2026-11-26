@@ -1460,6 +1460,8 @@ impl ApsdCliArgs {
 enum CliCosmologyMode {
     #[value(name = "eds")]
     Eds,
+    #[value(name = "flat-lcdm")]
+    FlatLcdm,
     #[value(name = "closed-loop-buchert")]
     ClosedLoopBuchert,
     #[value(name = "backreaction")]
@@ -1470,6 +1472,7 @@ impl From<CliCosmologyMode> for CosmologyMode {
     fn from(val: CliCosmologyMode) -> Self {
         match val {
             CliCosmologyMode::Eds => CosmologyMode::EdS,
+            CliCosmologyMode::FlatLcdm => CosmologyMode::FlatLcdm,
             CliCosmologyMode::ClosedLoopBuchert => CosmologyMode::ClosedLoopBuchert,
             CliCosmologyMode::Backreaction => CosmologyMode::Backreaction,
         }
@@ -1523,6 +1526,10 @@ struct SnapCliArgs {
     /// Step interval for full HDF5 snapshots (default: 20, or 0 when --z-snap is used without this flag)
     #[arg(long = "z-snap-interval", alias = "snap-every", value_name = "N")]
     z_snap_interval: Option<usize>,
+
+    /// Step interval for compact f32 2D mid-plane morphological slices (0 = disabled)
+    #[arg(long = "morph-slice-interval", default_value_t = 0, value_name = "N")]
+    morph_slice_interval: usize,
 
     /// Resume simulation from an existing HDF5 checkpoint or snapshot file
     #[arg(long = "restart", value_name = "FILE.h5")]
@@ -1579,6 +1586,7 @@ impl SnapCliArgs {
             save_interval: self.save_interval,
             z_snap_targets: self.z_snap.clone(),
             z_snap_interval,
+            morph_slice_interval: self.morph_slice_interval,
             restart_from: self.restart.clone(),
             twd_min_scale_mpc: self.twd_min_scale_mpc,
             twd_min_cells_override: self.twd_min_cells,

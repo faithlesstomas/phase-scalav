@@ -98,11 +98,13 @@ unsafe extern "C" {
     fn H5Aclose(attr_id: HidT) -> HerrT;
 
     static H5T_IEEE_F64LE_g: HidT;
+    static H5T_IEEE_F32LE_g: HidT;
     static H5T_STD_I64LE_g: HidT;
     static H5T_STD_U64LE_g: HidT;
     static H5T_STD_U32LE_g: HidT;
     static H5T_STD_U8LE_g: HidT;
     static H5T_NATIVE_DOUBLE_g: HidT;
+    static H5T_NATIVE_FLOAT_g: HidT;
     static H5T_NATIVE_INT64_g: HidT;
     static H5T_NATIVE_UINT64_g: HidT;
     static H5T_NATIVE_UINT32_g: HidT;
@@ -392,6 +394,40 @@ fn write_dataset_f64(loc_id: HidT, name: &str, dims: &[u64], data: &[f64]) -> Re
         H5Sclose(space);
         if status < 0 {
             return Err(format!("Failed to write f64 dataset '{}'", name));
+        }
+        Ok(())
+    }
+}
+
+fn write_dataset_f32(loc_id: HidT, name: &str, dims: &[u64], data: &[f32]) -> Result<(), String> {
+    unsafe {
+        let c_name = CString::new(name).map_err(|e| e.to_string())?;
+        let space = H5Screate_simple(dims.len() as c_int, dims.as_ptr(), std::ptr::null());
+        let dset = H5Dcreate2(
+            loc_id,
+            c_name.as_ptr(),
+            H5T_IEEE_F32LE_g,
+            space,
+            H5P_DEFAULT,
+            H5P_DEFAULT,
+            H5P_DEFAULT,
+        );
+        if dset < 0 {
+            H5Sclose(space);
+            return Err(format!("Failed to create f32 dataset '{}'", name));
+        }
+        let status = H5Dwrite(
+            dset,
+            H5T_NATIVE_FLOAT_g,
+            H5S_ALL,
+            H5S_ALL,
+            H5P_DEFAULT,
+            data.as_ptr() as *const c_void,
+        );
+        H5Dclose(dset);
+        H5Sclose(space);
+        if status < 0 {
+            return Err(format!("Failed to write f32 dataset '{}'", name));
         }
         Ok(())
     }
@@ -1302,6 +1338,7 @@ fn write_hdf5_internal(
             CosmologyMode::EdS => 1,
             CosmologyMode::ClosedLoopBuchert => 2,
             CosmologyMode::Backreaction => 3,
+            CosmologyMode::FlatLcdm => 4,
         };
         write_attr_u64(hdr.id, "cosmology_mode", mode_code)?;
         write_attr_u64(hdr.id, "apsd_enabled", if sim.apsd.enabled { 1 } else { 0 })?;
@@ -1465,6 +1502,7 @@ pub fn load_hdf5_snapshot(
         1 => CosmologyMode::EdS,
         2 => CosmologyMode::ClosedLoopBuchert,
         3 => CosmologyMode::Backreaction,
+        4 => CosmologyMode::FlatLcdm,
         _ => CosmologyMode::ClosedLoopBuchert,
     };
     let apsd = if apsd_en {
@@ -1544,6 +1582,480 @@ pub fn load_hdf5_snapshot(
         z_switch,
         first_sc,
     })
+}
+
+/// Writes a compact, high-cadence 2D morphological mid-plane slab HDF5 file (`f32`, ~8-14 MiB at 512^3)
+/// for cosmic-web evolution movies and spatial morphology analysis across XY (z = L/2) and XZ (y = L/2).
+///
+/// Computes exact 3D physical velocity gradients (using +/-1 guard planes normal to each slab) so
+/// expansion scalar `\theta_pec / (3 H_eff)`, expansion variance `(2/3 \theta_pec^2) / (6 H_eff^2)`,
+/// shear `(2 \sigma^2) / (6 H_eff^2)`, and local kinematical backreaction `\Omega_{Q,loc}` are 3D-exact,
+/// alongside Eulerian-projected watershed basin fields (`omega_r_basin`, `h_basin_kmsmpc`, `omega_q_basin`, `void_mask`).
+#[allow(clippy::too_many_arguments)]
+pub fn write_hdf5_morph_slice(
+    path: &Path,
+    sim: &TetPmSimulation,
+    z_eff: f64,
+    a_eff: f64,
+    h_eff_kmsmpc: f64,
+    om_m_eff: f64,
+    om_r_eff: f64,
+    om_q_eff: f64,
+    f_void: f64,
+    ws_tracker: Option<&DomainTracker>,
+    watershed_basin_id: Option<&[usize]>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let n = sim.n_grid;
+    if n < 4 {
+        return Ok(());
+    }
+    let slab_cells = (n / 128).clamp(1, 4);
+    let dx_com_mpc = sim.box_size / (n as f64);
+    let dx_phys_mpc = (sim.a_d * dx_com_mpc).max(1e-12);
+    let h5 = Hdf5File::create(path)?;
+
+    let hdr = h5.create_group("Header")?;
+    write_attr_u64(hdr.id, "step", sim.step_count as u64)?;
+    write_attr_f64(hdr.id, "t_cosmic_gyr", sim.t_cosmic_gyr)?;
+    write_attr_f64(hdr.id, "z_eff", z_eff)?;
+    write_attr_f64(hdr.id, "a_eff", a_eff)?;
+    write_attr_f64(hdr.id, "a_box", sim.a_d)?;
+    write_attr_f64(hdr.id, "h_eff_kmsmpc", h_eff_kmsmpc)?;
+    write_attr_f64(hdr.id, "om_m_eff", om_m_eff)?;
+    write_attr_f64(hdr.id, "om_r_eff", om_r_eff)?;
+    write_attr_f64(hdr.id, "om_q_eff", om_q_eff)?;
+    write_attr_f64(hdr.id, "f_void", f_void)?;
+    write_attr_f64(hdr.id, "box_size_mpc", sim.box_size)?;
+    write_attr_u64(hdr.id, "n_grid", n as u64)?;
+    write_attr_u64(hdr.id, "slab_cells", slab_cells as u64)?;
+    write_attr_f64(hdr.id, "slab_thickness_mpc", (slab_cells as f64) * dx_com_mpc)?;
+
+    let total_cells = n * n * n;
+    let mean_rho = if sim.last_rho_grid.len() == total_cells {
+        (sim.last_rho_grid.iter().sum::<f64>() / (total_cells as f64)).max(1e-30)
+    } else {
+        1.0
+    };
+
+    for &(grp_name, normal_axis) in &[("SlicesXY", 2usize), ("SlicesXZ", 1usize)] {
+        let grp = h5.create_group(grp_name)?;
+        write_single_morph_slab(
+            grp.id,
+            sim,
+            normal_axis,
+            slab_cells,
+            dx_com_mpc,
+            dx_phys_mpc,
+            mean_rho,
+            h_eff_kmsmpc,
+            ws_tracker,
+            watershed_basin_id,
+        )?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_single_morph_slab(
+    grp_id: HidT,
+    sim: &TetPmSimulation,
+    normal_axis: usize,
+    slab_cells: usize,
+    dx_com_mpc: f64,
+    dx_phys_mpc: f64,
+    mean_rho: f64,
+    h_eff_kmsmpc: f64,
+    ws_tracker: Option<&DomainTracker>,
+    watershed_basin_id: Option<&[usize]>,
+) -> Result<(), String> {
+    let n = sim.n_grid;
+    let total_cells = n * n * n;
+    let k_start = (n / 2).saturating_sub(slab_cells / 2);
+    let k_ext_start = (k_start + n - 1) % n;
+    let slab_ext = slab_cells + 2; // s = 0 (-1 guard), s = 1..=slab_cells (interior), s = slab_cells+1 (+1 guard)
+    let n2 = n * n;
+    let ext_len = n2 * slab_ext;
+    let inv_slab = 1.0 / (slab_cells as f64);
+
+    // 1. Slab-averaged Eulerian density contrast delta and potential phi directly from TetPM grids
+    let mut delta_2d = vec![0.0_f32; n2];
+    let mut phi_2d = vec![0.0_f32; n2];
+    if sim.last_rho_grid.len() == total_cells {
+        let inv_mean = 1.0 / mean_rho;
+        for u in 0..n {
+            for v in 0..n {
+                let mut rho_sum = 0.0_f64;
+                let mut phi_sum = 0.0_f64;
+                for s in 0..slab_cells {
+                    let w_idx = (k_start + s) % n;
+                    let idx3 = if normal_axis == 2 {
+                        (u * n + v) * n + w_idx
+                    } else {
+                        (u * n + w_idx) * n + v
+                    };
+                    rho_sum += sim.last_rho_grid[idx3];
+                    if sim.last_phi_grid.len() == total_cells {
+                        phi_sum += sim.last_phi_grid[idx3];
+                    }
+                }
+                delta_2d[u * n + v] = ((rho_sum * inv_slab) * inv_mean - 1.0) as f32;
+                phi_2d[u * n + v] = (phi_sum * inv_slab) as f32;
+            }
+        }
+    }
+    write_dataset_f32(grp_id, "delta", &[n as u64, n as u64], &delta_2d)?;
+    write_dataset_f32(grp_id, "phi", &[n as u64, n as u64], &phi_2d)?;
+
+    // 2. Parallel-filter particles touching the extended (slab_cells + 2) planes, then scatter CIC
+    let inv_dx = 1.0 / dx_com_mpc;
+    let v_kms_scale = KMS_PER_MPCGYR / sim.a_d.max(1e-8);
+    let hits: Vec<usize> = (0..sim.pos.len())
+        .into_par_iter()
+        .filter(|&p_idx| {
+            let pw = sim.pos[p_idx][normal_axis].rem_euclid(sim.box_size) * inv_dx;
+            let w0 = (pw.floor() as usize) % n;
+            let w1 = (w0 + 1) % n;
+            let d0 = (w0 + n - k_ext_start) % n;
+            let d1 = (w1 + n - k_ext_start) % n;
+            d0 < slab_ext || d1 < slab_ext
+        })
+        .collect();
+
+    let has_ws = match (ws_tracker, watershed_basin_id) {
+        (Some(ws), Some(bids)) => bids.len() == sim.pos.len() && !ws.omega_r_sub.is_empty(),
+        _ => false,
+    };
+
+    let mut w_cic = vec![0.0_f64; ext_len];
+    // Velocity components ordered along (u_axis, v_axis, normal_axis) so 3D derivatives are uniform
+    let mut vu_ext = vec![0.0_f64; ext_len];
+    let mut vv_ext = vec![0.0_f64; ext_len];
+    let mut vw_ext = vec![0.0_f64; ext_len];
+
+    let mut omr_ext = if has_ws { vec![0.0_f64; ext_len] } else { Vec::new() };
+    let mut hb_ext = if has_ws { vec![0.0_f64; ext_len] } else { Vec::new() };
+    let mut omq_ext = if has_ws { vec![0.0_f64; ext_len] } else { Vec::new() };
+    let mut void_ext = if has_ws { vec![0.0_f64; ext_len] } else { Vec::new() };
+
+    let h_eff_inv_gyr = (h_eff_kmsmpc / KMS_PER_MPCGYR).max(1e-8);
+    let inv_6h2_gyr = 1.0 / (6.0 * h_eff_inv_gyr * h_eff_inv_gyr);
+
+    for &p_idx in &hits {
+        let p = sim.pos[p_idx];
+        let vel = sim.vel[p_idx];
+        let (pu, pv, pw, vu_p, vv_p, vw_p) = if normal_axis == 2 {
+            (
+                p[0],
+                p[1],
+                p[2],
+                vel[0] * v_kms_scale,
+                vel[1] * v_kms_scale,
+                vel[2] * v_kms_scale,
+            )
+        } else {
+            (
+                p[0],
+                p[2],
+                p[1],
+                vel[0] * v_kms_scale,
+                vel[2] * v_kms_scale,
+                vel[1] * v_kms_scale,
+            )
+        };
+
+        let gu = pu.rem_euclid(sim.box_size) * inv_dx;
+        let gv = pv.rem_euclid(sim.box_size) * inv_dx;
+        let gw = pw.rem_euclid(sim.box_size) * inv_dx;
+
+        let u0 = (gu.floor() as usize) % n;
+        let v0 = (gv.floor() as usize) % n;
+        let w0 = (gw.floor() as usize) % n;
+        let u1 = (u0 + 1) % n;
+        let v1 = (v0 + 1) % n;
+        let w1 = (w0 + 1) % n;
+
+        let fu = gu - gu.floor();
+        let fv = gv - gv.floor();
+        let fw = gw - gw.floor();
+
+        let (b_omr, b_h, b_omq, b_void) = if has_ws {
+            let ws = ws_tracker.unwrap();
+            let bid = watershed_basin_id.unwrap()[p_idx];
+            if bid < ws.omega_r_sub.len() {
+                (
+                    ws.omega_r_sub[bid],
+                    ws.h_sub_kmsmpc[bid],
+                    -ws.q_sub_gyr2[bid] * inv_6h2_gyr,
+                    if ws.boundary_mesh.is_void[bid] { 1.0 } else { 0.0 },
+                )
+            } else {
+                (0.0, h_eff_kmsmpc, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+
+        for &(wn, ww) in &[(w0, 1.0 - fw), (w1, fw)] {
+            let s = (wn + n - k_ext_start) % n;
+            if s >= slab_ext {
+                continue;
+            }
+            for &(un, wu) in &[(u0, 1.0 - fu), (u1, fu)] {
+                for &(vn, wv) in &[(v0, 1.0 - fv), (v1, fv)] {
+                    let wt = wu * wv * ww;
+                    let idx_s = (s * n + un) * n + vn;
+                    w_cic[idx_s] += wt;
+                    vu_ext[idx_s] += wt * vu_p;
+                    vv_ext[idx_s] += wt * vv_p;
+                    vw_ext[idx_s] += wt * vw_p;
+                    if has_ws {
+                        omr_ext[idx_s] += wt * b_omr;
+                        hb_ext[idx_s] += wt * b_h;
+                        omq_ext[idx_s] += wt * b_omq;
+                        void_ext[idx_s] += wt * b_void;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut occupied = vec![false; ext_len];
+    for idx_s in 0..ext_len {
+        if w_cic[idx_s] > 1e-12 {
+            let inv_w = 1.0 / w_cic[idx_s];
+            vu_ext[idx_s] *= inv_w;
+            vv_ext[idx_s] *= inv_w;
+            vw_ext[idx_s] *= inv_w;
+            if has_ws {
+                omr_ext[idx_s] *= inv_w;
+                hb_ext[idx_s] *= inv_w;
+                omq_ext[idx_s] *= inv_w;
+                void_ext[idx_s] *= inv_w;
+            }
+            occupied[idx_s] = true;
+        }
+    }
+
+    // Fill any isolated empty CIC cells inside deep expanded voids via 4 passes of neighbor averaging
+    for _pass in 0..4 {
+        let mut newly_filled: Vec<(usize, [f64; 7])> = Vec::new();
+        for s in 0..slab_ext {
+            for u in 0..n {
+                let um = (u + n - 1) % n;
+                let up = (u + 1) % n;
+                for v in 0..n {
+                    let idx_s = (s * n + u) * n + v;
+                    if occupied[idx_s] {
+                        continue;
+                    }
+                    let vm = (v + n - 1) % n;
+                    let vp = (v + 1) % n;
+                    let mut cnt = 0.0_f64;
+                    let mut acc = [0.0_f64; 7];
+                    let mut add_nb = |nb_idx: usize| {
+                        if occupied[nb_idx] {
+                            cnt += 1.0;
+                            acc[0] += vu_ext[nb_idx];
+                            acc[1] += vv_ext[nb_idx];
+                            acc[2] += vw_ext[nb_idx];
+                            if has_ws {
+                                acc[3] += omr_ext[nb_idx];
+                                acc[4] += hb_ext[nb_idx];
+                                acc[5] += omq_ext[nb_idx];
+                                acc[6] += void_ext[nb_idx];
+                            }
+                        }
+                    };
+                    add_nb((s * n + um) * n + v);
+                    add_nb((s * n + up) * n + v);
+                    add_nb((s * n + u) * n + vm);
+                    add_nb((s * n + u) * n + vp);
+                    if s > 0 {
+                        add_nb(((s - 1) * n + u) * n + v);
+                    }
+                    if s + 1 < slab_ext {
+                        add_nb(((s + 1) * n + u) * n + v);
+                    }
+                    if cnt > 0.0 {
+                        for val in &mut acc {
+                            *val /= cnt;
+                        }
+                        newly_filled.push((idx_s, acc));
+                    }
+                }
+            }
+        }
+        if newly_filled.is_empty() {
+            break;
+        }
+        for (idx_s, acc) in newly_filled {
+            vu_ext[idx_s] = acc[0];
+            vv_ext[idx_s] = acc[1];
+            vw_ext[idx_s] = acc[2];
+            if has_ws {
+                omr_ext[idx_s] = acc[3];
+                hb_ext[idx_s] = acc[4];
+                omq_ext[idx_s] = acc[5];
+                void_ext[idx_s] = acc[6];
+            }
+            occupied[idx_s] = true;
+        }
+    }
+
+    // 3. Exact 3D central finite differences across interior planes s = 1..=slab_cells
+    let inv_2dr = 0.5 / dx_phys_mpc;
+    let h_safe = h_eff_kmsmpc.max(1e-6);
+    let inv_3h = 1.0 / (3.0 * h_safe);
+    let inv_6h2 = 1.0 / (6.0 * h_safe * h_safe);
+
+    let mut vel_2d = vec![0.0_f32; n2 * 3];
+    let mut theta_over_3h_2d = vec![0.0_f32; n2];
+    let mut exp_var_2d = vec![0.0_f32; n2];
+    let mut shear2_2d = vec![0.0_f32; n2];
+    let mut omq_kin_2d = vec![0.0_f32; n2];
+
+    for u in 0..n {
+        let um = (u + n - 1) % n;
+        let up = (u + 1) % n;
+        for v in 0..n {
+            let vm = (v + n - 1) % n;
+            let vp = (v + 1) % n;
+
+            let mut vx_sum = 0.0_f64;
+            let mut vy_sum = 0.0_f64;
+            let mut vz_sum = 0.0_f64;
+            let mut th_sum = 0.0_f64;
+            let mut ev_sum = 0.0_f64;
+            let mut sh_sum = 0.0_f64;
+
+            for s in 1..=slab_cells {
+                let idx_c = (s * n + u) * n + v;
+                let idx_um = (s * n + um) * n + v;
+                let idx_up = (s * n + up) * n + v;
+                let idx_vm = (s * n + u) * n + vm;
+                let idx_vp = (s * n + u) * n + vp;
+                let idx_sm = ((s - 1) * n + u) * n + v;
+                let idx_sp = ((s + 1) * n + u) * n + v;
+
+                if normal_axis == 2 {
+                    vx_sum += vu_ext[idx_c];
+                    vy_sum += vv_ext[idx_c];
+                    vz_sum += vw_ext[idx_c];
+                } else {
+                    vx_sum += vu_ext[idx_c];
+                    vy_sum += vw_ext[idx_c];
+                    vz_sum += vv_ext[idx_c];
+                }
+
+                // 3D physical velocity gradient tensor d_a v_b [km/s/Mpc]
+                let du_vu = (vu_ext[idx_up] - vu_ext[idx_um]) * inv_2dr;
+                let du_vv = (vv_ext[idx_up] - vv_ext[idx_um]) * inv_2dr;
+                let du_vw = (vw_ext[idx_up] - vw_ext[idx_um]) * inv_2dr;
+
+                let dv_vu = (vu_ext[idx_vp] - vu_ext[idx_vm]) * inv_2dr;
+                let dv_vv = (vv_ext[idx_vp] - vv_ext[idx_vm]) * inv_2dr;
+                let dv_vw = (vw_ext[idx_vp] - vw_ext[idx_vm]) * inv_2dr;
+
+                let dw_vu = (vu_ext[idx_sp] - vu_ext[idx_sm]) * inv_2dr;
+                let dw_vv = (vv_ext[idx_sp] - vv_ext[idx_sm]) * inv_2dr;
+                let dw_vw = (vw_ext[idx_sp] - vw_ext[idx_sm]) * inv_2dr;
+
+                let theta_pec = du_vu + dv_vv + dw_vw;
+                let third_th = theta_pec / 3.0;
+                let s_uu = du_vu - third_th;
+                let s_vv = dv_vv - third_th;
+                let s_ww = dw_vw - third_th;
+                let s_uv = 0.5 * (du_vv + dv_vu);
+                let s_uw = 0.5 * (du_vw + dw_vu);
+                let s_vw = 0.5 * (dv_vw + dw_vv);
+
+                // 2 * \sigma^2 = \sigma_{ab} \sigma^{ab} (since 2\sigma^2 \equiv \sigma_{ab}\sigma^{ab} in Buchert convention: Q_D = 2/3 Var(\theta) - 2\sigma^2, where 2\sigma^2 = \sum_{a,b} \sigma_{ab}^2!)
+                let two_sigma2 = s_uu * s_uu
+                    + s_vv * s_vv
+                    + s_ww * s_ww
+                    + 2.0 * (s_uv * s_uv + s_uw * s_uw + s_vw * s_vw);
+                let two_thirds_theta2 = (2.0 / 3.0) * theta_pec * theta_pec;
+
+                th_sum += theta_pec * inv_3h;
+                ev_sum += two_thirds_theta2 * inv_6h2;
+                sh_sum += two_sigma2 * inv_6h2;
+            }
+
+            let out2 = u * n + v;
+            vel_2d[3 * out2] = (vx_sum * inv_slab) as f32;
+            vel_2d[3 * out2 + 1] = (vy_sum * inv_slab) as f32;
+            vel_2d[3 * out2 + 2] = (vz_sum * inv_slab) as f32;
+            theta_over_3h_2d[out2] = (th_sum * inv_slab) as f32;
+            let ev_val = ev_sum * inv_slab;
+            let sh_val = sh_sum * inv_slab;
+            exp_var_2d[out2] = ev_val as f32;
+            shear2_2d[out2] = sh_val as f32;
+            omq_kin_2d[out2] = (sh_val - ev_val) as f32;
+        }
+    }
+
+    write_dataset_f32(grp_id, "vel_kms", &[n as u64, n as u64, 3], &vel_2d)?;
+    write_dataset_f32(
+        grp_id,
+        "theta_pec_over_3h",
+        &[n as u64, n as u64],
+        &theta_over_3h_2d,
+    )?;
+    write_dataset_f32(
+        grp_id,
+        "exp_var_over_6h2",
+        &[n as u64, n as u64],
+        &exp_var_2d,
+    )?;
+    write_dataset_f32(
+        grp_id,
+        "shear2_over_6h2",
+        &[n as u64, n as u64],
+        &shear2_2d,
+    )?;
+    write_dataset_f32(
+        grp_id,
+        "omega_q_kin_loc",
+        &[n as u64, n as u64],
+        &omq_kin_2d,
+    )?;
+
+    if has_ws {
+        let mut omr_2d = vec![0.0_f32; n2];
+        let mut hb_2d = vec![0.0_f32; n2];
+        let mut omq_b_2d = vec![0.0_f32; n2];
+        let mut void_2d = vec![0.0_f32; n2];
+        for u in 0..n {
+            for v in 0..n {
+                let mut r_s = 0.0_f64;
+                let mut h_s = 0.0_f64;
+                let mut q_s = 0.0_f64;
+                let mut v_s = 0.0_f64;
+                for s in 1..=slab_cells {
+                    let idx_c = (s * n + u) * n + v;
+                    r_s += omr_ext[idx_c];
+                    h_s += hb_ext[idx_c];
+                    q_s += omq_ext[idx_c];
+                    v_s += void_ext[idx_c];
+                }
+                let out2 = u * n + v;
+                omr_2d[out2] = (r_s * inv_slab) as f32;
+                hb_2d[out2] = (h_s * inv_slab) as f32;
+                omq_b_2d[out2] = (q_s * inv_slab) as f32;
+                void_2d[out2] = (v_s * inv_slab) as f32;
+            }
+        }
+        write_dataset_f32(grp_id, "omega_r_basin", &[n as u64, n as u64], &omr_2d)?;
+        write_dataset_f32(grp_id, "h_basin_kmsmpc", &[n as u64, n as u64], &hb_2d)?;
+        write_dataset_f32(grp_id, "omega_q_basin", &[n as u64, n as u64], &omq_b_2d)?;
+        write_dataset_f32(grp_id, "void_mask", &[n as u64, n as u64], &void_2d)?;
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

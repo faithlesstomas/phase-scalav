@@ -68,8 +68,10 @@ pub struct StepDiagnostics {
 pub enum CosmologyMode {
     /// Static / comoving box: a_D = 1.0, dt = dtau (for 1D plane wave and isolated tests)
     Static,
-    /// Standard Einstein-de Sitter background: a(t) = (t/t_0)^(2/3)
+    /// Standard Einstein-de Sitter (or open FLRW if omega_m < 1) background
     EdS,
+    /// Standard spatially flat Lambda-CDM background: H^2(a) = H_0^2 * (Omega_m0 a^-3 + 1 - Omega_m0)
+    FlatLcdm,
     /// Periodic T^3 Buchert closure using global Gauss-Stokes Q_{T^3} (vanishes identically on T^3)
     ClosedLoopBuchert,
     /// Effective scalar-backreaction-coupled cosmology driven by a chosen domain partition (TWD or CLD)
@@ -204,17 +206,26 @@ impl TetPmSimulation {
             * (self.omega_m / a.powi(3) + (1.0 - self.omega_m) / a.powi(2))
     }
 
+    #[inline]
+    fn h_lcdm_sq(&self, a: f64) -> f64 {
+        let a = a.max(1e-12);
+        self.h0_inv_gyr
+            * self.h0_inv_gyr
+            * (self.omega_m / a.powi(3) + (1.0 - self.omega_m))
+    }
+
     /// Evaluates the instantaneous Hubble expansion rate H_D(a) in Gyr^-1.
     ///
     /// Uses `H_bg^2 = H_0^2 * (omega_m / a^3 + (1 - omega_m) / a^2)` (identical to pure
-    /// Einstein-de Sitter `H_0 / a^{3/2}` when `omega_m == 1.0`), plus the integrated
-    /// Buchert backreaction history `(1 / 3 a^2) \int Q_D d(a_D^2)` in `ClosedLoopBuchert`
-    /// and `Backreaction` modes (BOB26 Eq. 38).
+    /// Einstein-de Sitter `H_0 / a^{3/2}` when `omega_m == 1.0`), `H_lcdm^2` in `FlatLcdm`,
+    /// or the integrated Buchert backreaction history `(1 / 3 a^2) \int Q_D d(a_D^2)` in
+    /// `ClosedLoopBuchert` and `Backreaction` modes (BOB26 Eq. 38).
     #[inline]
     pub fn hubble_at(&self, a: f64) -> f64 {
         match self.cosmology_mode {
             CosmologyMode::Static => 1.0,
             CosmologyMode::EdS => self.h_bg_sq(a).max(1e-12).sqrt(),
+            CosmologyMode::FlatLcdm => self.h_lcdm_sq(a).max(1e-12).sqrt(),
             CosmologyMode::ClosedLoopBuchert | CosmologyMode::Backreaction => {
                 let a = a.max(1e-12);
                 let curv_backreaction_term = self.q_a2_integral / (3.0 * a * a);
@@ -233,7 +244,11 @@ impl TetPmSimulation {
             (self.h0_inv_gyr * self.h0_inv_gyr * self.omega_m) / (self.a_d.powi(3) * h_sq)
         };
         let om_q = -q_backreaction / (6.0 * h_sq);
-        let om_r = 1.0 - om_m - om_q;
+        let om_r = if matches!(self.cosmology_mode, CosmologyMode::FlatLcdm) {
+            0.0
+        } else {
+            1.0 - om_m - om_q
+        };
         (om_m, om_r, om_q)
     }
 
@@ -539,12 +554,16 @@ impl TetPmSimulation {
                 self.tau_supercomoving += dtau;
                 dtau
             }
-            CosmologyMode::EdS | CosmologyMode::ClosedLoopBuchert | CosmologyMode::Backreaction => {
+            CosmologyMode::EdS
+            | CosmologyMode::FlatLcdm
+            | CosmologyMode::ClosedLoopBuchert
+            | CosmologyMode::Backreaction => {
                 let h_start = self.hubble_at(self.a_d_prev);
                 let d_ln_a_half = (0.5 * self.a_d_prev * self.a_d_prev * h_start * dtau).min(0.1);
                 let a_mid = self.a_d_prev * d_ln_a_half.exp();
                 let h_mid = match self.cosmology_mode {
                     CosmologyMode::EdS => self.h_bg_sq(a_mid).max(1e-12).sqrt(),
+                    CosmologyMode::FlatLcdm => self.h_lcdm_sq(a_mid).max(1e-12).sqrt(),
                     CosmologyMode::ClosedLoopBuchert | CosmologyMode::Backreaction => {
                         let q_step_pred = if self.cosmology_mode == CosmologyMode::Backreaction {
                             self.q_feedback_gyr2
