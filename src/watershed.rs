@@ -13,8 +13,10 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 
 /// Returns a Gaussian-coarse-grained copy of `sheet` at physical comoving scale `r_smooth_mpc`
-/// (W_G(k) = exp(-0.5 * k^2 * R_G^2)) for UV-convergent TWD watershed partitioning and RZA2
-/// subdomain invariant initialization. The original `sheet` used by 3D TetPM N-body is untouched.
+/// (`W_G(k) = exp(-0.5 * k^2 * R_G^2)`) used exclusively to evaluate the smooth trace `I_{R_G}(q)`
+/// for UV-convergent TWD watershed basin boundary identification. Both the 3D `TetPM` N-body sheet
+/// and all initial RZA2 basin invariants (`<I>_{B_k}, <II>_{B_k}, <III>_{B_k}`) are evaluated on
+/// the original unsmoothed `sheet`.
 pub fn smooth_sheet_gaussian(sheet: &PhaseSpaceSheet, r_smooth_mpc: f64) -> PhaseSpaceSheet {
     let n = sheet.n_grid;
     let box_size = sheet.box_size;
@@ -229,6 +231,78 @@ pub fn compute_cell_quantities(sheet: &PhaseSpaceSheet, unit_scale: f64) -> Vec<
         .collect()
 }
 
+/// Computes only the cell-averaged dimensionless velocity divergence `I` across the 6 Kuhn
+/// tetrahedra per cell (`8 B/cell = 1.07 GiB` at `512^3`), allowing the Gaussian-smoothed
+/// topological sheet to be freed before allocating full unsmoothed `CellQuantities`.
+pub fn compute_cell_trace_i(sheet: &PhaseSpaceSheet, unit_scale: f64) -> Vec<f64> {
+    let n = sheet.n_grid;
+    let n_total = n * n * n;
+    let inv_box = 1.0 / sheet.box_size;
+
+    (0..n_total)
+        .into_par_iter()
+        .map(|idx| {
+            let ci = idx / (n * n);
+            let cj = (idx / n) % n;
+            let ck = idx % n;
+
+            let ci_next = (ci + 1) % n;
+            let cj_next = (cj + 1) % n;
+            let ck_next = (ck + 1) % n;
+
+            let corners = [
+                [
+                    [sheet.idx(ci, cj, ck), sheet.idx(ci, cj, ck_next)],
+                    [sheet.idx(ci, cj_next, ck), sheet.idx(ci, cj_next, ck_next)],
+                ],
+                [
+                    [sheet.idx(ci_next, cj, ck), sheet.idx(ci_next, cj, ck_next)],
+                    [
+                        sheet.idx(ci_next, cj_next, ck),
+                        sheet.idx(ci_next, cj_next, ck_next),
+                    ],
+                ],
+            ];
+
+            let mut vol_sum = 0.0_f64;
+            let mut i_sum = 0.0_f64;
+
+            for tet in &KUHN_TETS {
+                let v = [
+                    corners[tet[0].0][tet[0].1][tet[0].2],
+                    corners[tet[1].0][tet[1].1][tet[1].2],
+                    corners[tet[2].0][tet[2].1][tet[2].2],
+                    corners[tet[3].0][tet[3].1][tet[3].2],
+                ];
+
+                let pos = [
+                    [sheet.x[v[0]], sheet.y[v[0]], sheet.z[v[0]]],
+                    [sheet.x[v[1]], sheet.y[v[1]], sheet.z[v[1]]],
+                    [sheet.x[v[2]], sheet.y[v[2]], sheet.z[v[2]]],
+                    [sheet.x[v[3]], sheet.y[v[3]], sheet.z[v[3]]],
+                ];
+
+                let vel = [
+                    [sheet.vx[v[0]], sheet.vy[v[0]], sheet.vz[v[0]]],
+                    [sheet.vx[v[1]], sheet.vy[v[1]], sheet.vz[v[1]]],
+                    [sheet.vx[v[2]], sheet.vy[v[2]], sheet.vz[v[2]]],
+                    [sheet.vx[v[3]], sheet.vy[v[3]], sheet.vz[v[3]]],
+                ];
+
+                let (vol_signed, inv_i, _, _) =
+                    eval_tetrahedron(&pos, &vel, sheet.box_size, inv_box);
+
+                let w = vol_signed.abs();
+                vol_sum += w;
+                i_sum += w * inv_i;
+            }
+
+            let inv_vol = if vol_sum > 1e-30 { 1.0 / vol_sum } else { 0.0 };
+            (i_sum * inv_vol) * unit_scale
+        })
+        .collect()
+}
+
 /// Morphological bi-scale partition: divides the universe strictly into
 /// expanding void domains (I > 0) and collapsing halo domains (I <= 0).
 #[derive(Debug, Clone)]
@@ -383,16 +457,20 @@ fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
     x
 }
 
-/// Performs volume-conserving 3D gradient-flow watershed segmentation on cell-centered I
-/// with sign-preserving topological saddle-ridge persistence merging for basins smaller
-/// than `min_basin_cells`.
-pub fn compute_watershed_partition_full(
-    sheet: &PhaseSpaceSheet,
-    cells: &[CellQuantities],
+/// Performs volume-conserving 3D gradient-flow watershed segmentation using the topological
+/// scalar trace `trace_i_topo` (e.g. `I_{R_G}` smoothed at radius `R_G`) to define basin boundaries
+/// `B_k`, while integrating all basin volumes, velocities, and RZA2 invariants (`<I>_{B_k}`,
+/// `<II>_{B_k}`, `<III>_{B_k}`) strictly from the physical kinematic cell array `cells_kin`
+/// (evaluated on the 100% unsmoothed initial phase-space sheet).
+pub fn compute_watershed_partition_from_trace_and_cells(
+    n: usize,
+    trace_i_topo: &[f64],
+    cells_kin: &[CellQuantities],
     min_basin_cells: usize,
 ) -> WatershedPartition {
-    let n = sheet.n_grid;
     let n_total = n * n * n;
+    assert_eq!(trace_i_topo.len(), n_total, "trace_i_topo length mismatch");
+    assert_eq!(cells_kin.len(), n_total, "cells_kin length mismatch");
 
     // Step 1: Steepest gradient flow in periodic 26-neighborhood (strictly sign-preserving)
     let next_cell: Vec<usize> = (0..n_total)
@@ -402,7 +480,7 @@ pub fn compute_watershed_partition_full(
             let cj = (idx / n) % n;
             let ck = idx % n;
 
-            let val = cells[idx].i;
+            let val = trace_i_topo[idx];
             let is_void = val > 0.0;
 
             let mut best_target = idx;
@@ -418,7 +496,7 @@ pub fn compute_watershed_partition_full(
                         }
                         let nk = ((ck as isize + dk).rem_euclid(n as isize)) as usize;
                         let n_idx = (ni * n + nj) * n + nk;
-                        let n_val = cells[n_idx].i;
+                        let n_val = trace_i_topo[n_idx];
 
                         // Sign purity is automatic: if val > 0 and n_val > val then n_val > 0;
                         // if val <= 0 and n_val < val then n_val < 0.
@@ -502,7 +580,7 @@ pub fn compute_watershed_partition_full(
                 if root_b != b || comp_members[root_b].len() >= min_basin_cells {
                     continue;
                 }
-                let is_void = cells[attractors[root_b]].i > 0.0;
+                let is_void = trace_i_topo[attractors[root_b]] > 0.0;
 
                 // Search 26-neighbors of all cells in root_b for same-sign neighboring basins
                 let mut best_neighbor_root = usize::MAX;
@@ -512,7 +590,7 @@ pub fn compute_watershed_partition_full(
                     let ci = c_idx / (n * n);
                     let cj = (c_idx / n) % n;
                     let ck = c_idx % n;
-                    let c_val = cells[c_idx].i;
+                    let c_val = trace_i_topo[c_idx];
 
                     for di in [-1isize, 0, 1] {
                         let ni = ((ci as isize + di).rem_euclid(n as isize)) as usize;
@@ -524,7 +602,7 @@ pub fn compute_watershed_partition_full(
                                 }
                                 let nk = ((ck as isize + dk).rem_euclid(n as isize)) as usize;
                                 let n_idx = (ni * n + nj) * n + nk;
-                                let n_val = cells[n_idx].i;
+                                let n_val = trace_i_topo[n_idx];
                                 let n_is_void = n_val > 0.0;
                                 if n_is_void != is_void {
                                     continue;
@@ -570,13 +648,12 @@ pub fn compute_watershed_partition_full(
         final_groups.entry(root).or_default().push(cell_idx);
     }
 
-    let total_box_vol: f64 = cells.iter().map(|c| c.volume).sum();
+    let total_box_vol: f64 = cells_kin.iter().map(|c| c.volume).sum();
     let four_pi_thirds = 4.0 * std::f64::consts::PI / 3.0;
 
     let mut basins_with_members: Vec<(WatershedBasin, Vec<usize>)> = final_groups
         .into_iter()
         .map(|(_root, member_indices)| {
-            let is_void = cells[member_indices[0]].i > 0.0;
             let mut vol_sum = 0.0_f64;
             let mut i_sum = 0.0_f64;
             let mut ii_sum = 0.0_f64;
@@ -588,7 +665,7 @@ pub fn compute_watershed_partition_full(
             let mut v2_sum = 0.0_f64;
 
             for &c_idx in &member_indices {
-                let c = &cells[c_idx];
+                let c = &cells_kin[c_idx];
                 let w = c.volume;
                 vol_sum += w;
                 i_sum += w * c.i;
@@ -605,6 +682,7 @@ pub fn compute_watershed_partition_full(
             let i_av = i_sum * inv_vol;
             let ii_av = ii_sum * inv_vol;
             let iii_av = iii_sum * inv_vol;
+            let is_void = i_av > 0.0;
             let q_backreaction = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
 
             let vx_mean = vx_sum * inv_vol;
@@ -661,6 +739,45 @@ pub fn compute_watershed_partition_full(
         total_volume: total_box_vol,
         stokes_i_sum,
         stokes_ii_sum,
+    }
+}
+
+/// Performs volume-conserving 3D gradient-flow watershed segmentation on cell-centered `I`
+/// with sign-preserving topological saddle-ridge persistence merging for basins smaller
+/// than `min_basin_cells`.
+pub fn compute_watershed_partition_full(
+    sheet: &PhaseSpaceSheet,
+    cells: &[CellQuantities],
+    min_basin_cells: usize,
+) -> WatershedPartition {
+    let trace_i: Vec<f64> = cells.iter().map(|c| c.i).collect();
+    compute_watershed_partition_from_trace_and_cells(sheet.n_grid, &trace_i, cells, min_basin_cells)
+}
+
+/// Computes Topological Watershed Domains (TWD) using `r_smooth_mpc` (`R_G`) *exclusively*
+/// to define the topological basin boundaries `{B_k}` via steepest gradient flow on `I_{R_G}(q)`,
+/// while evaluating all basin RZA2 invariants (`<I>_{B_k}, <II>_{B_k}, <III>_{B_k}`), volumes,
+/// and velocity dispersions directly on the 100% unsmoothed `sheet_raw`.
+pub fn compute_watershed_partition_rg_topology_raw_invariants(
+    sheet_raw: &PhaseSpaceSheet,
+    unit_scale: f64,
+    r_smooth_mpc: f64,
+    min_basin_cells: usize,
+) -> WatershedPartition {
+    if r_smooth_mpc > 0.0 {
+        let sheet_topo = smooth_sheet_gaussian(sheet_raw, r_smooth_mpc);
+        let trace_i_topo = compute_cell_trace_i(&sheet_topo, unit_scale);
+        drop(sheet_topo);
+        let cells_raw = compute_cell_quantities(sheet_raw, unit_scale);
+        compute_watershed_partition_from_trace_and_cells(
+            sheet_raw.n_grid,
+            &trace_i_topo,
+            &cells_raw,
+            min_basin_cells,
+        )
+    } else {
+        let cells_raw = compute_cell_quantities(sheet_raw, unit_scale);
+        compute_watershed_partition_full(sheet_raw, &cells_raw, min_basin_cells)
     }
 }
 
@@ -792,6 +909,52 @@ mod tests {
             "Expected Gaussian smoothing to damp UV variance: raw={:e}, sm={:e}",
             var_raw,
             var_sm
+        );
+    }
+
+    #[test]
+    fn test_rg_topology_with_raw_invariants_preserves_stokes_and_unsmoothed_flux() {
+        let box_size = 32.0;
+        let mut s = PhaseSpaceSheet::new_unperturbed(16, box_size);
+        let k0 = 2.0 * std::f64::consts::PI / box_size;
+        // Macroscopic wave defining two large basins + aligned high-k harmonic adding boundary flux
+        s.apply_sinusoidal_wave(k0, 0.0, 0.0, 0.02);
+        s.apply_sinusoidal_wave(3.0 * k0, 0.0, 0.0, 0.008);
+
+        let r_g = 2.5;
+        let part_decoupled = compute_watershed_partition_rg_topology_raw_invariants(&s, 1.0, r_g, 8);
+        let s_sm = smooth_sheet_gaussian(&s, r_g);
+        let cells_sm = compute_cell_quantities(&s_sm, 1.0);
+        let part_double_sm = compute_watershed_partition_full(&s_sm, &cells_sm, 8);
+
+        // Identical basin topology (same basin count and identical cell equivalence classes, up to volume-sort ID permutation)
+        assert_eq!(part_decoupled.basins.len(), part_double_sm.basins.len());
+        let mut counts_dec: Vec<usize> = part_decoupled.basins.iter().map(|b| b.cell_count).collect();
+        let mut counts_sm: Vec<usize> = part_double_sm.basins.iter().map(|b| b.cell_count).collect();
+        counts_dec.sort_unstable();
+        counts_sm.sort_unstable();
+        assert_eq!(counts_dec, counts_sm);
+        for i in 1..part_decoupled.cell_basin_id.len() {
+            assert_eq!(
+                part_decoupled.cell_basin_id[i] == part_decoupled.cell_basin_id[i - 1],
+                part_double_sm.cell_basin_id[i] == part_double_sm.cell_basin_id[i - 1]
+            );
+        }
+
+        // Exact Stokes closure on the unsmoothed invariants
+        let w_tot: f64 = part_decoupled.basins.iter().map(|b| b.w_lagrangian).sum();
+        assert!((w_tot - 1.0).abs() < 1e-14);
+        assert!(part_decoupled.stokes_i_sum.abs() < 1e-15);
+        assert!(part_decoupled.stokes_ii_sum.abs() < 1e-15);
+
+        // Unsmoothed basin invariants retain the full physical harmonic flux rather than damped smoothed flux
+        let max_i_raw = part_decoupled.basins.iter().map(|b| b.i_av.abs()).fold(0.0_f64, f64::max);
+        let max_i_sm = part_double_sm.basins.iter().map(|b| b.i_av.abs()).fold(0.0_f64, f64::max);
+        assert!(
+            max_i_raw > max_i_sm * 1.02,
+            "Expected unsmoothed invariants ({:e}) to preserve full flux above double-smoothed ({:e})",
+            max_i_raw,
+            max_i_sm
         );
     }
 }

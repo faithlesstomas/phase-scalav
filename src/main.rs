@@ -1547,8 +1547,8 @@ struct SnapCliArgs {
     #[arg(long = "twd-min-cells", value_name = "CELLS")]
     twd_min_cells: Option<usize>,
 
-    /// Physical comoving Gaussian coarse-graining radius R_G [Mpc] applied exclusively to the
-    /// initial TWD/RZA2 domain partitioning & invariants (0 = disabled; 3D TetPM N-body ICs untouched)
+    /// Physical comoving Gaussian topological filter radius R_G [Mpc] applied exclusively to define
+    /// TWD watershed basin boundaries (0 = disabled; both 3D TetPM ICs and RZA2 invariants remain unsmoothed)
     #[arg(long = "twd-smooth-mpc", default_value_t = 0.0, value_name = "MPC")]
     twd_smooth_mpc: f64,
 

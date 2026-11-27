@@ -22,7 +22,7 @@ use crate::vqza_native::{
     COSM_H_0_INV_GYR, DELTA_VIRIAL_EDS, KMS_PER_MPCGYR,
 };
 use crate::watershed::{
-    compute_cell_quantities, compute_watershed_partition_full, twd_min_cells_from_physical_scale,
+    compute_watershed_partition_rg_topology_raw_invariants, twd_min_cells_from_physical_scale,
     DEFAULT_TWD_MIN_SCALE_MPC, H_EFF_REF,
 };
 
@@ -232,9 +232,10 @@ pub struct HybridSnapConfig {
     pub twd_min_scale_mpc: f64,
     /// Optional explicit grid cell count override for TWD minimum basin size (if `Some`, overrides `twd_min_scale_mpc`).
     pub twd_min_cells_override: Option<usize>,
-    /// Optional physical Gaussian coarse-graining radius R_G [Mpc] applied exclusively to the
-    /// initial field used for TWD watershed partitioning and RZA2 subdomain invariants (0.0 = disabled).
-    /// 3D TetPM N-body initial conditions remain completely unsmoothed.
+    /// Optional physical Gaussian topological filter radius R_G [Mpc] applied exclusively to the
+    /// initial trace field `I_{R_G}(q)` to define TWD watershed basin boundaries `{B_k}` (0.0 = disabled).
+    /// Both 3D `TetPM` N-body initial conditions and initial RZA2 basin invariants (`<I>, <II>, <III>`)
+    /// are evaluated on the 100% unsmoothed initial phase-space sheet.
     pub twd_smooth_mpc: f64,
     /// Background cosmology mode for Phase 2 `TetPM` integration.
     /// Default: `CosmologyMode::EdS`.
@@ -1808,27 +1809,22 @@ pub fn run_hybrid_simulation_with_snapshots(
         .collect();
 
     let (ws_part, mut ws_tracker) = if enable_twd {
-        let sheet_twd_opt = if snap_cfg.twd_smooth_mpc > 0.0 {
+        if snap_cfg.twd_smooth_mpc > 0.0 {
             println!(
-                "  [TWD COARSE-GRAINING] Gaussian pre-smoothing R_G = {:.3} Mpc ({:.3} Mpc/h_eff) applied to initial TWD/RZA2 domain field (3D TetPM N-body ICs remain unsmoothed)",
+                "  [TWD TOPOLOGICAL PARTITION] Gaussian filter R_G = {:.4} Mpc ({:.4} Mpc/h_eff) applied EXCLUSIVELY to watershed basin topology (both 3D TetPM N-body ICs and RZA2 basin invariants remain 100% unsmoothed)",
                 snap_cfg.twd_smooth_mpc,
                 snap_cfg.twd_smooth_mpc * H_EFF_REF
             );
-            Some(crate::watershed::smooth_sheet_gaussian(
-                &sheet,
-                snap_cfg.twd_smooth_mpc,
-            ))
-        } else {
-            None
-        };
-        let sheet_for_twd = sheet_twd_opt.as_ref().unwrap_or(&sheet);
-        let cells_init = compute_cell_quantities(sheet_for_twd, unit_scale_init);
+        }
         let min_cells = snap_cfg.twd_min_cells_override.unwrap_or_else(|| {
             twd_min_cells_from_physical_scale(box_size, n_grid, snap_cfg.twd_min_scale_mpc)
         });
-        let ws_p = compute_watershed_partition_full(sheet_for_twd, &cells_init, min_cells);
-        drop(cells_init);
-        drop(sheet_twd_opt);
+        let ws_p = compute_watershed_partition_rg_topology_raw_invariants(
+            &sheet,
+            unit_scale_init,
+            snap_cfg.twd_smooth_mpc,
+            min_cells,
+        );
         let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
         let n_cells_tot = (n_grid * n_grid * n_grid) as f64;
         let ws_inputs: Vec<DomainInput> = ws_p
@@ -3675,8 +3671,8 @@ mod tests {
         }
 
         let unit_scale_init = a_start.sqrt() / h0_kmsmpc;
-        let cells_init = compute_cell_quantities(&sheet, unit_scale_init);
-        let ws_p = compute_watershed_partition_full(&sheet, &cells_init, 8);
+        let cells_init = crate::watershed::compute_cell_quantities(&sheet, unit_scale_init);
+        let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells_init, 8);
         let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
         let n_cells_tot = (n_grid * n_grid * n_grid) as f64;
         let ws_inputs: Vec<DomainInput> = ws_p
