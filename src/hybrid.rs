@@ -1827,6 +1827,8 @@ pub fn run_hybrid_simulation_with_snapshots(
             twd_min_cells_from_physical_scale(box_size, n_grid, snap_cfg.twd_min_scale_mpc)
         });
         let ws_p = compute_watershed_partition_full(sheet_for_twd, &cells_init, min_cells);
+        drop(cells_init);
+        drop(sheet_twd_opt);
         let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
         let n_cells_tot = (n_grid * n_grid * n_grid) as f64;
         let ws_inputs: Vec<DomainInput> = ws_p
@@ -1890,7 +1892,11 @@ pub fn run_hybrid_simulation_with_snapshots(
             snap_cfg.twd_min_scale_mpc,
             min_cells
         );
-        (Some(ws_p), Some(ws_tr))
+        let keep_ws_part = !snap_cfg.z_snap_targets.is_empty()
+            || snap_cfg.z_snap_interval > 0
+            || snap_cfg.morph_slice_interval > 0;
+        let ws_part_ret = if keep_ws_part { Some(ws_p) } else { None };
+        (ws_part_ret, Some(ws_tr))
     } else {
         println!(
             "  Skipped TWD tracker (Backreaction source: {})",
@@ -1903,6 +1909,8 @@ pub fn run_hybrid_simulation_with_snapshots(
     let mut z_snap_done = vec![false; snap_cfg.z_snap_targets.len()];
 
     let (mut sim, mut first_sc, start_step) = if let Some(ref ckpt_path) = snap_cfg.restart_from {
+        // Free initial PhaseSpaceSheet (72 B/cell = 9.7 GiB at 512^3) before loading HDF5 snapshot!
+        drop(sheet);
         println!(
             "\n[RESTART] Restoring simulation state and BOB26 trackers from {:?}...",
             ckpt_path
