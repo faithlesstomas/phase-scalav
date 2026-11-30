@@ -1,4 +1,9 @@
-//! Phase space sheet in Structure of Arrays (SoA) layout with domain averaging.
+//! Lagrangian phase-space sheet in Structure of Arrays (SoA) layout.
+//!
+//! Array index is a material label on the regular reference grid; `x/y/z` and `vx/vy/vz` store
+//! its mapped position and velocity. The labels stay attached to the same Kuhn connectivity as
+//! the sheet stretches and folds. `from_grafic_dir` applies the initial displacement, so the
+//! mapped input positions need not equal the unperturbed reference coordinates.
 
 use crate::grafic::read_grafic_cube;
 use crate::kuhn::{eval_tetrahedron_fluxes, KUHN_TETS};
@@ -29,6 +34,7 @@ pub struct BoxTotals {
     pub total_inverted_fraction: f64,
 }
 
+/// Discrete six-dimensional sheet `q -> (x(q), v(q))` on a periodic cubic domain.
 pub struct PhaseSpaceSheet {
     pub n_grid: usize,
     pub box_size: f64,
@@ -702,4 +708,3 @@ mod tests {
         assert!(est1.recommended_a_switch <= a_start * 1.05);
     }
 }
-

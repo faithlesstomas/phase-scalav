@@ -1,3 +1,11 @@
+//! Command-line interface and orchestration for `phase-scalav`.
+//!
+//! `hybrid` connects initial-condition ingestion, the selected subdomain tracker, and the
+//! symplectic TetPM phase-space solver. Other subcommands expose watershed/VQZA analyses and
+//! validation benchmarks. Scientific modes and their correspondence to the paper are described
+//! in `docs/theory-and-code-map.md`.
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use phase_scalav::benchmarks::{
     run_benchmark_momentum_layzer_irvine, run_benchmark_ramses_compare,
     run_benchmark_rza2_integrability, run_benchmark_stokes_hamilton, run_benchmark_tophat,
@@ -10,18 +18,17 @@ use phase_scalav::hybrid::{
 use phase_scalav::inhomog::run_vqza;
 use phase_scalav::integrator::{CosmologyMode, TetPmSimulation};
 use phase_scalav::observables::{
-    compute_dressed_lightcone, compute_dressed_lightcone_at_tbare, compute_sachs_lightcone,
-    LightConeObservables,
+    LightConeObservables, compute_dressed_lightcone, compute_dressed_lightcone_at_tbare,
+    compute_sachs_lightcone,
 };
 use phase_scalav::sheet::PhaseSpaceSheet;
 use phase_scalav::vqza_native::{
-    solve_vqza_native, solve_vqza_native_with_tmax, DomainInput, NativeVqzaHistory, VqzaMode,
-    COSM_H_0_INV_GYR, KMS_PER_MPCGYR,
+    COSM_H_0_INV_GYR, DomainInput, KMS_PER_MPCGYR, NativeVqzaHistory, VqzaMode, solve_vqza_native,
+    solve_vqza_native_with_tmax,
 };
-use clap::{Args, Parser, Subcommand, ValueEnum};
 use phase_scalav::watershed::{
-    compute_cell_quantities, compute_watershed_partition_full, twd_min_cells_from_physical_scale,
-    MorphologicalBiscale, DEFAULT_TWD_MIN_SCALE_MPC, H_EFF_REF,
+    DEFAULT_TWD_MIN_SCALE_MPC, H_EFF_REF, MorphologicalBiscale, compute_cell_quantities,
+    compute_watershed_partition_full, twd_min_cells_from_physical_scale,
 };
 use std::env;
 use std::fs::{self, File};
@@ -91,14 +98,23 @@ fn test_stokes() {
             .iter()
             .map(|d| d.q_backreaction)
             .fold(f64::NEG_INFINITY, f64::max);
-        println!("  Domain <I>_D range      : [{:+.5e}, {:+.5e}]", min_i, max_i);
-        println!("  Domain Q_D range        : [{:+.5e}, {:+.5e}]", min_q, max_q);
+        println!(
+            "  Domain <I>_D range      : [{:+.5e}, {:+.5e}]",
+            min_i, max_i
+        );
+        println!(
+            "  Domain Q_D range        : [{:+.5e}, {:+.5e}]",
+            min_q, max_q
+        );
 
         assert!(
             (box_totals.total_volume - 1.0).abs() < 1e-12,
             "Volume conservation failed"
         );
-        assert!(box_totals.mean_i.abs() < 1e-12, "Stokes theorem for I failed");
+        assert!(
+            box_totals.mean_i.abs() < 1e-12,
+            "Stokes theorem for I failed"
+        );
         assert!(
             box_totals.mean_ii.abs() < 1e-12,
             "Stokes theorem for II failed"
@@ -130,9 +146,11 @@ fn run_stokes_csv(out_csv: &Path) {
             let x = sheet.x[idx];
             let y = sheet.y[idx];
             let z = sheet.z[idx];
-            sheet.vx[idx] = 0.02 * (two_pi * x + two_pi * y).sin() + 0.01 * (2.0 * two_pi * z).cos();
+            sheet.vx[idx] =
+                0.02 * (two_pi * x + two_pi * y).sin() + 0.01 * (2.0 * two_pi * z).cos();
             sheet.vy[idx] = 0.015 * (two_pi * y + two_pi * z).cos() - 0.01 * (two_pi * x).sin();
-            sheet.vz[idx] = 0.018 * (two_pi * z - two_pi * x).sin() + 0.012 * (2.0 * two_pi * y).sin();
+            sheet.vz[idx] =
+                0.018 * (two_pi * z - two_pi * x).sin() + 0.012 * (2.0 * two_pi * y).sin();
         }
 
         let t0 = Instant::now();
@@ -169,8 +187,8 @@ fn run_stokes_csv(out_csv: &Path) {
 fn test_vir128(file_path: &Path) {
     println!("Loading 128^3 binary velocity file: {:?}", file_path);
     let t0 = Instant::now();
-    let sheet =
-        PhaseSpaceSheet::from_flat_vel_file(file_path, 128, 1.0).expect("Failed to load binary velocity file");
+    let sheet = PhaseSpaceSheet::from_flat_vel_file(file_path, 128, 1.0)
+        .expect("Failed to load binary velocity file");
     println!(
         "Loaded in {:.2} s. Running Kuhn domain averaging for 8^3 domains...",
         t0.elapsed().as_secs_f64()
@@ -178,7 +196,10 @@ fn test_vir128(file_path: &Path) {
 
     let t1 = Instant::now();
     let (domains, box_totals) = sheet.compute_domain_averages(8, 1.0);
-    println!("Averaging completed in {:.2} s.", t1.elapsed().as_secs_f64());
+    println!(
+        "Averaging completed in {:.2} s.",
+        t1.elapsed().as_secs_f64()
+    );
 
     println!("Box Totals:");
     println!("  Total Volume           : {:.8}", box_totals.total_volume);
@@ -246,7 +267,10 @@ fn test_vqza_mock() {
         .map(|(&ac, er)| (ac - er.a_eff).abs() / ac.max(1e-12))
         .fold(0.0_f64, f64::max);
 
-    println!("VQZA cross-validation succeeded! n_t = {}", res_c.t_gyr.len());
+    println!(
+        "VQZA cross-validation succeeded! n_t = {}",
+        res_c.t_gyr.len()
+    );
     println!(
         "  libinhomog final a_eff : {:.8} | native Rust RKF45 : {:.8} | max rel diff = {:.3e}",
         res_c.a_d_rza[n_t - 1],
@@ -293,7 +317,10 @@ fn run_grafic(dir: &Path) {
     );
 }
 
-fn read_dtfe_invariants_from_log(log_path: &Path, expected_n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) {
+fn read_dtfe_invariants_from_log(
+    log_path: &Path,
+    expected_n: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) {
     let file = File::open(log_path).expect("Failed to open RAMSES log file");
     let reader = BufReader::new(file);
     let mut dtfe_i = Vec::with_capacity(expected_n);
@@ -317,7 +344,13 @@ fn read_dtfe_invariants_from_log(log_path: &Path, expected_n: usize) -> (Vec<f64
             }
         }
     }
-    assert_eq!(dtfe_i.len(), expected_n, "Expected {} DTFE domains in {:?}", expected_n, log_path);
+    assert_eq!(
+        dtfe_i.len(),
+        expected_n,
+        "Expected {} DTFE domains in {:?}",
+        expected_n,
+        log_path
+    );
     (dtfe_i, dtfe_ii, dtfe_iii, a_init)
 }
 
@@ -348,8 +381,16 @@ fn compare_dtfe_kuhn(grafic_dir: &Path, log_path: &Path) {
 
     let mean_kuhn_i = kuhn_i.iter().sum::<f64>() / 512.0;
     let mean_dtfe_i = dtfe_i.iter().sum::<f64>() / 512.0;
-    let var_kuhn_i = kuhn_i.iter().map(|x| (x - mean_kuhn_i).powi(2)).sum::<f64>() / 512.0;
-    let var_dtfe_i = dtfe_i.iter().map(|x| (x - mean_dtfe_i).powi(2)).sum::<f64>() / 512.0;
+    let var_kuhn_i = kuhn_i
+        .iter()
+        .map(|x| (x - mean_kuhn_i).powi(2))
+        .sum::<f64>()
+        / 512.0;
+    let var_dtfe_i = dtfe_i
+        .iter()
+        .map(|x| (x - mean_dtfe_i).powi(2))
+        .sum::<f64>()
+        / 512.0;
     let covar = kuhn_i
         .iter()
         .zip(&dtfe_i)
@@ -431,15 +472,15 @@ fn run_watershed(dir: &Path, min_cells_opt: Option<usize>, twd_min_scale_mpc: f6
 
     let n_voids = basins.iter().filter(|b| b.is_void).count();
     let n_halos = basins.iter().filter(|b| !b.is_void).count();
-    let sum_w: f64 = basins.iter().map(|b| b.w_lagrangian).sum();
+    let sum_w_lagrangian: f64 = basins.iter().map(|b| b.w_lagrangian).sum();
     println!(
-        "TWD Watershed (min_cells={}, min_L={:.2} Mpc): {} basins ({} voids, {} halos), sum_w = {:.12}, Stokes <I> = {:+.4e}",
+        "TWD Watershed (min_cells={}, min_L={:.2} Mpc): {} basins ({} voids, {} halos), sum_w_lagrangian = {:.12}, Stokes <I> = {:+.4e}",
         min_cells,
         twd_min_scale_mpc,
         basins.len(),
         n_voids,
         n_halos,
-        sum_w,
+        sum_w_lagrangian,
         part.stokes_i_sum
     );
 
@@ -451,7 +492,7 @@ fn run_watershed(dir: &Path, min_cells_opt: Option<usize>, twd_min_scale_mpc: f6
             ii_av: b.ii_av,
             iii_av: b.iii_av,
             sigma_v_kms: b.sigma_v,
-            l_eff_mpc: b.volume.cbrt(),
+            l_eff_mpc: b.l_eff_mpch / H_EFF_REF,
         })
         .collect();
 
@@ -580,9 +621,8 @@ fn run_paper_suite(
     let l_box_mpc = sheet.box_size;
     let l_box_mpch = l_box_mpc * H_EFF_REF;
 
-    let min_cells = min_cells_opt.unwrap_or_else(|| {
-        twd_min_cells_from_physical_scale(l_box_mpc, n_grid, twd_min_scale_mpc)
-    });
+    let min_cells = min_cells_opt
+        .unwrap_or_else(|| twd_min_cells_from_physical_scale(l_box_mpc, n_grid, twd_min_scale_mpc));
 
     // 1. Cubic 8^3 Kuhn domain averages + Stokes benchmark
     let t_kuhn0 = Instant::now();
@@ -736,18 +776,21 @@ fn run_paper_suite(
             BufWriter::new(File::create(out_dir.join(format!("{}_basins.csv", tag))).unwrap());
         writeln!(
             w_b,
-            "id,is_void,cell_count,w_lagrangian,l_eff_mpch,r_eff_mpch,i_av,ii_av,iii_av,q_backreaction,sigma_v_kms"
+            "id,is_void,cell_count,volume_initial_spatial_mpc3,w_lagrangian,w_spatial_initial,l_eff_lagrangian_mpch,l_eff_spatial_initial_mpch,r_eff_spatial_initial_mpch,i_av,ii_av,iii_av,q_backreaction,sigma_v_kms"
         )
         .unwrap();
         for b in basins {
             writeln!(
                 w_b,
-                "{},{},{},{:.10e},{:.6},{:.6},{:+.8e},{:+.8e},{:+.8e},{:+.8e},{:.4}",
+                "{},{},{},{:.10e},{:.10e},{:.10e},{:.6},{:.6},{:.6},{:+.8e},{:+.8e},{:+.8e},{:+.8e},{:.4}",
                 b.id,
                 if b.is_void { 1 } else { 0 },
                 b.cell_count,
+                b.volume,
                 b.w_lagrangian,
+                b.w_spatial_initial,
                 b.l_eff_mpch,
+                b.l_spatial_initial_mpch,
                 b.r_eff_mpch,
                 b.i_av,
                 b.ii_av,
@@ -795,7 +838,7 @@ fn run_paper_suite(
             ii_av: b.ii_av,
             iii_av: b.iii_av,
             sigma_v_kms: b.sigma_v,
-            l_eff_mpc: b.volume.cbrt(),
+            l_eff_mpc: b.l_eff_mpch / H_EFF_REF,
         })
         .collect();
 
@@ -889,51 +932,81 @@ fn run_paper_suite(
         &obs_cubic_dressed,
     );
 
-    // Basin morphological statistics (volume-weighted)
-    let w_void_tot: f64 = basins.iter().filter(|b| b.is_void).map(|b| b.w_lagrangian).sum();
-    let w_halo_tot: f64 = basins.iter().filter(|b| !b.is_void).map(|b| b.w_lagrangian).sum();
-    let mean_l_void: f64 = basins
+    // Keep material fractions separate from initial-slice spatial-volume statistics.
+    let w_void_lagrangian: f64 = basins
+        .iter()
+        .filter(|b| b.is_void)
+        .map(|b| b.w_lagrangian)
+        .sum();
+    let w_halo_lagrangian: f64 = basins
+        .iter()
+        .filter(|b| !b.is_void)
+        .map(|b| b.w_lagrangian)
+        .sum();
+    let w_void_spatial_initial: f64 = basins
+        .iter()
+        .filter(|b| b.is_void)
+        .map(|b| b.w_spatial_initial)
+        .sum();
+    let w_halo_spatial_initial: f64 = basins
+        .iter()
+        .filter(|b| !b.is_void)
+        .map(|b| b.w_spatial_initial)
+        .sum();
+    let mean_l_eff_lagrangian_void: f64 = basins
         .iter()
         .filter(|b| b.is_void)
         .map(|b| b.w_lagrangian * b.l_eff_mpch)
         .sum::<f64>()
-        / w_void_tot.max(1e-30);
-    let mean_r_void: f64 = basins
-        .iter()
-        .filter(|b| b.is_void)
-        .map(|b| b.w_lagrangian * b.r_eff_mpch)
-        .sum::<f64>()
-        / w_void_tot.max(1e-30);
-    let mean_l_halo: f64 = basins
+        / w_void_lagrangian.max(1e-30);
+    let mean_l_eff_lagrangian_halo: f64 = basins
         .iter()
         .filter(|b| !b.is_void)
         .map(|b| b.w_lagrangian * b.l_eff_mpch)
         .sum::<f64>()
-        / w_halo_tot.max(1e-30);
+        / w_halo_lagrangian.max(1e-30);
+    let mean_l_spatial_initial_void: f64 = basins
+        .iter()
+        .filter(|b| b.is_void)
+        .map(|b| b.w_spatial_initial * b.l_spatial_initial_mpch)
+        .sum::<f64>()
+        / w_void_spatial_initial.max(1e-30);
+    let mean_r_spatial_initial_void: f64 = basins
+        .iter()
+        .filter(|b| b.is_void)
+        .map(|b| b.w_spatial_initial * b.r_eff_mpch)
+        .sum::<f64>()
+        / w_void_spatial_initial.max(1e-30);
+    let mean_l_spatial_initial_halo: f64 = basins
+        .iter()
+        .filter(|b| !b.is_void)
+        .map(|b| b.w_spatial_initial * b.l_spatial_initial_mpch)
+        .sum::<f64>()
+        / w_halo_spatial_initial.max(1e-30);
     let mean_sig_void: f64 = basins
         .iter()
         .filter(|b| b.is_void)
-        .map(|b| b.w_lagrangian * b.sigma_v)
+        .map(|b| b.w_spatial_initial * b.sigma_v)
         .sum::<f64>()
-        / w_void_tot.max(1e-30);
+        / w_void_spatial_initial.max(1e-30);
     let mean_sig_halo: f64 = basins
         .iter()
         .filter(|b| !b.is_void)
-        .map(|b| b.w_lagrangian * b.sigma_v)
+        .map(|b| b.w_spatial_initial * b.sigma_v)
         .sum::<f64>()
-        / w_halo_tot.max(1e-30);
+        / w_halo_spatial_initial.max(1e-30);
     let frac_neg_q_void: f64 = basins
         .iter()
         .filter(|b| b.is_void && b.q_backreaction < 0.0)
-        .map(|b| b.w_lagrangian)
+        .map(|b| b.w_spatial_initial)
         .sum::<f64>()
-        / w_void_tot.max(1e-30);
+        / w_void_spatial_initial.max(1e-30);
     let frac_neg_q_halo: f64 = basins
         .iter()
         .filter(|b| !b.is_void && b.q_backreaction < 0.0)
-        .map(|b| b.w_lagrangian)
+        .map(|b| b.w_spatial_initial)
         .sum::<f64>()
-        / w_halo_tot.max(1e-30);
+        / w_halo_spatial_initial.max(1e-30);
 
     let e_cub_138 = hist_cubic.epochs.iter().find(|e| e.t_gyr >= 13.80).unwrap();
     let e_sc_138 = hist_ws_sc.epochs.iter().find(|e| e.t_gyr >= 13.80).unwrap();
@@ -942,7 +1015,11 @@ fn run_paper_suite(
         .iter()
         .find(|e| e.t_gyr >= 13.80)
         .unwrap();
-    let e_noq_138 = hist_ws_noq.epochs.iter().find(|e| e.t_gyr >= 13.80).unwrap();
+    let e_noq_138 = hist_ws_noq
+        .epochs
+        .iter()
+        .find(|e| e.t_gyr >= 13.80)
+        .unwrap();
 
     let t_aeff1_cubic = interp_t_at_aeff_one(&hist_cubic);
     let t_aeff1_ws_sc = interp_t_at_aeff_one(&hist_ws_sc);
@@ -969,15 +1046,22 @@ fn run_paper_suite(
     \"n_voids\": {},\n\
     \"n_halos\": {},\n\
     \"sum_w_lagrangian\": {:.15},\n\
+    \"sum_w_spatial_initial\": {:.15},\n\
+    \"f_void_lagrangian\": {:.8},\n\
+    \"f_halo_lagrangian\": {:.8},\n\
+    \"f_void_spatial_initial\": {:.8},\n\
+    \"f_halo_spatial_initial\": {:.8},\n\
     \"stokes_i\": {:+.6e},\n\
     \"stokes_ii\": {:+.6e},\n\
-    \"mean_l_eff_void_mpch\": {:.5},\n\
-    \"mean_r_eff_void_mpch\": {:.5},\n\
-    \"mean_l_eff_halo_mpch\": {:.5},\n\
-    \"mean_sigma_v_void_kms\": {:.4},\n\
-    \"mean_sigma_v_halo_kms\": {:.4},\n\
-    \"frac_neg_q_void\": {:.5},\n\
-    \"frac_neg_q_halo\": {:.5}\n\
+    \"mean_l_eff_lagrangian_void_mpch\": {:.5},\n\
+    \"mean_r_eff_spatial_initial_void_mpch\": {:.5},\n\
+    \"mean_l_eff_lagrangian_halo_mpch\": {:.5},\n\
+    \"mean_l_spatial_initial_void_mpch\": {:.5},\n\
+    \"mean_l_spatial_initial_halo_mpch\": {:.5},\n\
+    \"mean_sigma_v_spatial_initial_void_kms\": {:.4},\n\
+    \"mean_sigma_v_spatial_initial_halo_kms\": {:.4},\n\
+    \"frac_neg_q_void_spatial_initial\": {:.5},\n\
+    \"frac_neg_q_halo_spatial_initial\": {:.5}\n\
   }},\n\
   \"at_bare_13p8Gyr\": {{\n\
     \"a_eds\": {:.6},\n\
@@ -1060,11 +1144,18 @@ fn run_paper_suite(
         basins.iter().filter(|b| b.is_void).count(),
         basins.iter().filter(|b| !b.is_void).count(),
         basins.iter().map(|b| b.w_lagrangian).sum::<f64>(),
+        basins.iter().map(|b| b.w_spatial_initial).sum::<f64>(),
+        w_void_lagrangian,
+        w_halo_lagrangian,
+        w_void_spatial_initial,
+        w_halo_spatial_initial,
         part.stokes_i_sum,
         part.stokes_ii_sum,
-        mean_l_void,
-        mean_r_void,
-        mean_l_halo,
+        mean_l_eff_lagrangian_void,
+        mean_r_spatial_initial_void,
+        mean_l_eff_lagrangian_halo,
+        mean_l_spatial_initial_void,
+        mean_l_spatial_initial_halo,
         mean_sig_void,
         mean_sig_halo,
         frac_neg_q_void,
@@ -1232,14 +1323,7 @@ fn run_tetpm_simulation(
         let total_mass = 1.0e12_f64;
 
         let mut sim_init = TetPmSimulation::new(
-            n_grid,
-            box_size,
-            total_mass,
-            pos,
-            vel,
-            tets,
-            h0_inv_gyr,
-            hdr.omegam,
+            n_grid, box_size, total_mass, pos, vel, tets, h0_inv_gyr, hdr.omegam,
         );
 
         sim_init.apsd = apsd;
@@ -1305,7 +1389,8 @@ fn run_tetpm_simulation(
                 .expect("Failed to open history CSV for append"),
         )
     } else {
-        let mut w = BufWriter::new(File::create(&history_path).expect("Failed to create history CSV"));
+        let mut w =
+            BufWriter::new(File::create(&history_path).expect("Failed to create history CSV"));
         writeln!(
             w,
             "step,t_cosmic_gyr,tau_supercomoving,dtau,dt_gyr,a_d,h_d_kmsmpc,om_m,om_r,max_vel_kms,max_accel,total_vol,apsd_refined_tets,apsd_sub_tets,apsd_max_depth"
@@ -1352,14 +1437,18 @@ fn run_tetpm_simulation(
                 diag.max_velocity_kms
             );
             if apsd.enabled && diag.apsd_refined_tets > 0 {
-                print!(" | APSD: {} ref (depth {})", diag.apsd_refined_tets, diag.apsd_max_depth);
+                print!(
+                    " | APSD: {} ref (depth {})",
+                    diag.apsd_refined_tets, diag.apsd_max_depth
+                );
             }
             println!();
         }
 
         let mut write_analysis_snap = false;
         for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
-            if !z_snap_done[idx] && ((z_prev >= zt && z_curr <= zt + 1e-4) || (is_final && zt <= 1e-3))
+            if !z_snap_done[idx]
+                && ((z_prev >= zt && z_curr <= zt + 1e-4) || (is_final && zt <= 1e-3))
             {
                 write_analysis_snap = true;
                 z_snap_done[idx] = true;
@@ -1382,7 +1471,10 @@ fn run_tetpm_simulation(
                 true,
             )
             .expect("Failed to write TetPM HDF5 analysis snapshot");
-            println!("  [HDF5 ANALYSIS SNAPSHOT] Step {:04} saved to {:?}", step, snap_path);
+            println!(
+                "  [HDF5 ANALYSIS SNAPSHOT] Step {:04} saved to {:?}",
+                step, snap_path
+            );
         }
 
         if snap_cfg.save_interval > 0 && (step % snap_cfg.save_interval == 0 || is_final) {
@@ -1397,18 +1489,28 @@ fn run_tetpm_simulation(
                 None,
             )
             .expect("Failed to write TetPM HDF5 checkpoint");
-            println!("  [HDF5 CHECKPOINT] Step {:04} saved to {:?}", step, ckpt_path);
+            println!(
+                "  [HDF5 CHECKPOINT] Step {:04} saved to {:?}",
+                step, ckpt_path
+            );
         }
 
         if diag.a_d >= 1.05 {
-            println!("==> Reached present epoch (a_D = {:.4} >= 1.05) at step {}. Stopping simulation.", diag.a_d, step);
+            println!(
+                "==> Reached present epoch (a_D = {:.4} >= 1.05) at step {}. Stopping simulation.",
+                diag.a_d, step
+            );
             break;
         }
     }
 
     let elapsed = t_start.elapsed().as_secs_f64();
     println!("==================================================================");
-    println!(" TetPM Simulation completed in {:.2} s ({:.3} s/step)", elapsed, elapsed / n_steps.max(1) as f64);
+    println!(
+        " TetPM Simulation completed in {:.2} s ({:.3} s/step)",
+        elapsed,
+        elapsed / n_steps.max(1) as f64
+    );
     println!(" History saved to: {:?}", history_path);
     println!("==================================================================");
 }
@@ -1535,7 +1637,7 @@ struct SnapCliArgs {
     #[arg(long = "restart", value_name = "FILE.h5")]
     restart: Option<PathBuf>,
 
-    /// Physical comoving minimum basin scale L_min [Mpc] for Topological Watershed Domains (TWD)
+    /// Physical comoving cube-equivalent cleanup scale L_min [Mpc] for TWD same-sign merging
     #[arg(
         long = "twd-min-scale-mpc",
         default_value_t = DEFAULT_TWD_MIN_SCALE_MPC,
@@ -1557,7 +1659,11 @@ struct SnapCliArgs {
     cosmology: CliCosmologyMode,
 
     /// Domain partition feeding Q_D when --cosmology backreaction is active ('twd' or 'cld:<D>')
-    #[arg(long = "backreaction-source", default_value = "twd", value_name = "SOURCE")]
+    #[arg(
+        long = "backreaction-source",
+        default_value = "twd",
+        value_name = "SOURCE"
+    )]
     backreaction_source: BackreactionSource,
 
     /// Backreaction estimator fed back into global H_box when --cosmology backreaction is active
@@ -1640,7 +1746,9 @@ enum Commands {
         #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
         dir: PathBuf,
         /// Path to RAMSES-SCALAV log file
-        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")]
+        #[arg(
+            default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log"
+        )]
         log: PathBuf,
     },
 
@@ -1660,7 +1768,7 @@ enum Commands {
         dir: PathBuf,
         /// Optional legacy positional minimum cell threshold override
         min_cells: Option<usize>,
-        /// Physical comoving minimum basin scale L_min [Mpc]
+        /// Physical comoving cube-equivalent cleanup scale L_min [Mpc]
         #[arg(long = "twd-min-scale-mpc", default_value_t = DEFAULT_TWD_MIN_SCALE_MPC)]
         twd_min_scale_mpc: f64,
     },
@@ -1669,7 +1777,9 @@ enum Commands {
     #[command(name = "compare-log")]
     CompareLog {
         /// Path to RAMSES-SCALAV log file
-        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/logs_256/ramses_256_2p0.log")]
+        #[arg(
+            default_value = "/home/tomasz/scratch/silent-universe/reproduction/logs_256/ramses_256_2p0.log"
+        )]
         path: PathBuf,
     },
 
@@ -1686,7 +1796,7 @@ enum Commands {
         ramses_log: Option<PathBuf>,
         /// Optional legacy positional minimum TWD cell count override
         min_cells: Option<usize>,
-        /// Physical comoving minimum basin scale L_min [Mpc] for TWD
+        /// Physical comoving cube-equivalent cleanup scale L_min [Mpc] for TWD
         #[arg(long = "twd-min-scale-mpc", default_value_t = DEFAULT_TWD_MIN_SCALE_MPC)]
         twd_min_scale_mpc: f64,
     },
@@ -1759,7 +1869,9 @@ enum Commands {
         #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
         ic_dir: PathBuf,
         /// RAMSES log path for benchmark 4
-        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")]
+        #[arg(
+            default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log"
+        )]
         log_path: PathBuf,
     },
 
@@ -1815,7 +1927,9 @@ enum Commands {
         #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/test_ic_64")]
         ic_dir: PathBuf,
         /// RAMSES log path
-        #[arg(default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log")]
+        #[arg(
+            default_value = "/home/tomasz/scratch/silent-universe/reproduction/smoke_64_ramses.log"
+        )]
         log_path: PathBuf,
         /// Number of N-body steps
         #[arg(default_value_t = 60)]
@@ -1947,9 +2061,7 @@ where
                     out.push("--apsd-thresh".to_string());
                     out.push(cleaned.to_string());
                     i += 1;
-                    if i < raw.len()
-                        && !raw[i].starts_with('-')
-                        && raw[i].parse::<usize>().is_ok()
+                    if i < raw.len() && !raw[i].starts_with('-') && raw[i].parse::<usize>().is_ok()
                     {
                         out.push("--apsd-depth".to_string());
                         out.push(raw[i].clone());
@@ -1994,7 +2106,14 @@ fn main() {
             twd_min_scale_mpc,
         } => {
             let log_opt = ramses_log.as_deref().filter(|p| p.as_os_str() != "none");
-            run_paper_suite(&ic_dir, &out_dir, &tag, log_opt, min_cells, twd_min_scale_mpc);
+            run_paper_suite(
+                &ic_dir,
+                &out_dir,
+                &tag,
+                log_opt,
+                min_cells,
+                twd_min_scale_mpc,
+            );
         }
         Commands::Tetpm {
             ic_dir,
@@ -2011,7 +2130,9 @@ fn main() {
             let custom_box_size = box_size_opt.or(box_size_pos);
             let snap_cfg = snap.to_config();
             if snap_cfg.cosmology_mode == CosmologyMode::Backreaction {
-                eprintln!("[ERROR] --cosmology backreaction requires domain trackers; use the 'hybrid' subcommand instead of 'tetpm'.");
+                eprintln!(
+                    "[ERROR] --cosmology backreaction requires domain trackers; use the 'hybrid' subcommand instead of 'tetpm'."
+                );
                 std::process::exit(1);
             }
             run_tetpm_simulation(
@@ -2242,13 +2363,22 @@ mod cli_tests {
             "--hier-domains",
             "4,8",
         ]);
-        assert!(res.is_err(), "--hier-domains should be rejected cleanly by clap");
+        assert!(
+            res.is_err(),
+            "--hier-domains should be rejected cleanly by clap"
+        );
     }
 
     #[test]
     fn test_twd_subcommand_alias() {
-        let cli = parse(&["phase-scalav", "twd", "/tmp/ic", "--twd-min-scale-mpc", "7.5"])
-            .expect("Expected twd subcommand alias to parse");
+        let cli = parse(&[
+            "phase-scalav",
+            "twd",
+            "/tmp/ic",
+            "--twd-min-scale-mpc",
+            "7.5",
+        ])
+        .expect("Expected twd subcommand alias to parse");
         match cli.command {
             Commands::Watershed {
                 dir,
@@ -2372,7 +2502,10 @@ mod cli_tests {
                 z_switch_opt,
                 ..
             } => {
-                assert_eq!(z_switch_opt.or(z_switch_pos).unwrap_or_default(), ZSwitchSpec::Auto);
+                assert_eq!(
+                    z_switch_opt.or(z_switch_pos).unwrap_or_default(),
+                    ZSwitchSpec::Auto
+                );
             }
             other => panic!("Expected Hybrid command, got {:?}", other),
         }

@@ -1,6 +1,6 @@
 //! Exact Lagrangian boundary surface integration on the Kuhn simplicial complex.
 //! Implements Gauss-Stokes boundary 2-form integrals from Buchert, Ostrowski & Bovon (2026, Eqs. B.2, B.21)
-//! to evaluate domain volumes V(D_k) and invariants <I>_k, <II>_k, <III>_k, Q_k
+//! to evaluate domain volumes `V(D_k)` and invariants `<I>_k`, `<II>_k`, `<III>_k`, `Q_k`
 //! without Eulerian grid projection, without branch-cut ambiguity on T^3, and without
 //! multi-stream |det(DX)| interior volume overcounting.
 
@@ -20,7 +20,11 @@ pub struct BoundaryFace {
     pub basin_in: usize,
 }
 
-/// Precomputed boundary mesh for any Lagrangian domain partition (watershed basins or d^3 cubes) on T^3.
+/// Precomputed material-boundary mesh for a Lagrangian partition on `T^3`.
+///
+/// The vertex connectivity and `w_lagrangian` stay fixed while vertex positions evolve. The
+/// `BasinBoundaryState` returned by evaluation contains the current mapped spatial volume and
+/// Gauss–Stokes kinematics for that same material domain.
 #[derive(Clone, Debug)]
 pub struct LagrangianBoundaryMesh {
     pub n_grid: usize,
@@ -30,9 +34,10 @@ pub struct LagrangianBoundaryMesh {
     pub q_lagrangian: Vec<[f64; 3]>,
     /// Shared interface triangles between distinct domains.
     pub faces: Vec<BoundaryFace>,
-    /// Initial Lagrangian volume fraction w_k = V_k(t_i) / V_box (sum_k w_k = 1).
+    /// Conserved Lagrangian mass/reference-volume fraction. For an equal-mass cell partition,
+    /// this is the fraction of assigned Lagrangian cells; it is independent of mapped IC volume.
     pub w_lagrangian: Vec<f64>,
-    /// Initial sign classification (true if expanding void <I>_k > 0).
+    /// Initial sign classification (true if expanding void `<I>_k > 0`).
     pub is_void: Vec<bool>,
     /// Vertex-to-basin lookup table for evaluating internal velocity dispersion Pi_k.
     pub vertex_basin_id: Vec<usize>,
@@ -51,7 +56,7 @@ pub struct BasinBoundaryState {
     pub iii_av: f64,
     /// Kinematical backreaction Q_D from boundary velocity gradients (BOB26 Eq. B.21).
     pub q_kin: f64,
-    /// Internal velocity dispersion scalar Pi_D = (1/3) (<v^2>_D - |<v>_D|^2).
+    /// Internal velocity dispersion scalar `Pi_D = (1/3) (<v^2>_D - |<v>_D|^2)`.
     pub pi_disp: f64,
     /// Full 3D physical peculiar velocity dispersion tensor Pi_ij [(Mpc/Gyr)^2]
     /// measured around the subdomain mean peculiar velocity: (<u_i u_j> - <u_i><u_j>) / a_box^2.
@@ -220,15 +225,13 @@ impl LagrangianBoundaryMesh {
     }
 
     /// Constructs the boundary mesh from a 3D topological watershed partition.
+    /// Builds the material boundary mesh from watershed labels and passes through the conserved
+    /// equal-mass weights. The initial mapped spatial-volume fractions in `part` are not used as
+    /// evolution weights.
     pub fn from_watershed(n_grid: usize, box_size: f64, part: &WatershedPartition) -> Self {
         let n_basins = part.basins.len();
-        let n_cells_tot = (n_grid * n_grid * n_grid) as f64;
-        // Exact unperturbed Lagrangian volume fraction of each basin (prior to initial displacement)
-        let w_lagrangian: Vec<f64> = part
-            .basins
-            .iter()
-            .map(|b| (b.cell_count as f64) / n_cells_tot)
-            .collect();
+        // `w_lagrangian` is defined from basin cell counts in the watershed partition.
+        let w_lagrangian: Vec<f64> = part.basins.iter().map(|b| b.w_lagrangian).collect();
         let is_void: Vec<bool> = part.basins.iter().map(|b| b.is_void).collect();
 
         Self::from_cell_partition(
@@ -276,7 +279,7 @@ impl LagrangianBoundaryMesh {
         )
     }
 
-    /// Evaluates exact domain volumes V(D_k) and kinematic invariants <I>_k, <II>_k, <III>_k, Q_k
+    /// Evaluates exact domain volumes `V(D_k)` and kinematic invariants `<I>_k`, `<II>_k`, `<III>_k`, `Q_k`
     /// purely from surface integrals over \partial D_k (BOB26 Eqs. B.2 & B.21), plus internal
     /// Lagrangian velocity dispersion Pi_k.
     pub fn evaluate_basins(
@@ -1063,4 +1066,3 @@ mod tests {
         );
     }
 }
-

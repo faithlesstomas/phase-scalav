@@ -834,7 +834,7 @@ pub struct Rza2IntegrabilityResults {
 
 /// Verifies relativistic RZA2 multi-domain evolution (`VqzaMode::SmoothVirial`) against
 /// Buchert's exact Hamiltonian closure, Raychaudhuri identity, and integrability condition:
-///   d/dt(a_D^6 Q_D) + a_D^4 d/dt(a_D^2 <R>_D) = 0.
+///   `d/dt(a_D^6 Q_D) + a_D^4 d/dt(a_D^2 <R>_D) = 0`.
 pub fn run_benchmark_rza2_integrability(out_dir: &Path) -> Rza2IntegrabilityResults {
     fs::create_dir_all(out_dir).expect("Failed to create out_dir");
     println!("------------------------------------------------------------");

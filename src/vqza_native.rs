@@ -3,7 +3,7 @@
 //!
 //! Resolves the unequal-volume post-collapse weighting bug in `libinhomog`'s
 //! `Omega_D_precalc.c` (lines 560-565) by weighting every basin A consistently
-//! by its exact Lagrangian volume fraction w_A = V_A(t_i) / V_box (sum_A w_A = 1),
+//! by its conserved Lagrangian mass/reference-volume fraction w_A (sum_A w_A = 1),
 //! and provides smooth C^2 violent-relaxation / kinetic-pressure regularisation.
 
 use rayon::prelude::*;
@@ -18,17 +18,18 @@ pub const DELTA_VIRIAL_EDS: f64 = 18.0 * std::f64::consts::PI * std::f64::consts
 /// Input descriptor for a single Lagrangian domain or morphological basin.
 #[derive(Clone, Copy, Debug)]
 pub struct DomainInput {
-    /// Exact initial Lagrangian volume fraction w_A = V_A(t_i) / V_box (sum_A w_A = 1).
+    /// Conserved Lagrangian mass/reference-volume fraction. For equal-mass watershed cells,
+    /// this is `cell_count / N^3`; the solver normalizes the supplied domain weights.
     pub w_lagrangian: f64,
-    /// Dimensionless 1st deformation invariant <I>_A at t_i.
+    /// Dimensionless 1st deformation invariant `<I>_A` at `t_i`.
     pub i_av: f64,
-    /// Dimensionless 2nd deformation invariant <II>_A at t_i.
+    /// Dimensionless 2nd deformation invariant `<II>_A` at `t_i`.
     pub ii_av: f64,
-    /// Dimensionless 3rd deformation invariant <III>_A at t_i.
+    /// Dimensionless 3rd deformation invariant `<III>_A` at `t_i`.
     pub iii_av: f64,
     /// Initial 3D internal velocity dispersion (km/s) for Buchert (2001) kinetic support.
     pub sigma_v_kms: f64,
-    /// Characteristic comoving scale L_eff in Mpc (used for primordial stream pressure).
+    /// Characteristic comoving Lagrangian scale L_eff in Mpc (used for primordial stream pressure).
     pub l_eff_mpc: f64,
 }
 
@@ -809,7 +810,8 @@ fn integrate_smooth_virial_domain(
     }
 }
 
-/// Solves multi-domain VQZA / Vlasov-Buchert evolution in parallel with exact Lagrangian volume weights.
+/// Solves multi-domain VQZA / Vlasov-Buchert evolution in parallel with conserved
+/// Lagrangian mass/reference-volume weights.
 pub fn solve_vqza_native(
     domains: &[DomainInput],
     a_init: f64,

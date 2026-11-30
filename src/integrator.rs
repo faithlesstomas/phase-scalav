@@ -7,7 +7,7 @@
 //!   satisfying the Buchert integrability condition (Buchert, Ostrowski & Bovon 2026 Eq. 38).
 //! - Supercomoving time stepping d\tilde{\tau} = dt / a_D^2(t).
 //! - Continuous TetPM mass deposition -> 3D FFT Poisson -> trilinear force interpolation.
-//! - Real-time tracking of Buchert scalars: a_D(t), H_D(t), Q_D(t), <R>_D(t), \Omega_i(t).
+//! - Real-time tracking of Buchert scalars: `a_D(t)`, `H_D(t)`, `Q_D(t)`, `<R>_D(t)`, `Omega_i(t)`.
 
 use rayon::prelude::*;
 use std::f64;

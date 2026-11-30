@@ -1,3 +1,9 @@
+//! Phase-space cosmology tools for the `phase-scalav` command-line application.
+//!
+//! The library follows material Kuhn simplices through a periodic 3-torus, computes
+//! Lagrangian-domain and Buchert scalars, and couples them to TetPM gravity and cosmological
+//! expansion. See `docs/theory-and-code-map.md` for the paper-to-code map and measure conventions.
+
 pub mod deposit;
 pub mod grafic;
 pub mod inhomog;

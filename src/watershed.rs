@@ -6,7 +6,7 @@
 //! via steepest gradient flow + sign-preserving saddle-ridge persistence merging,
 //! and evaluates the Buchert (2001) velocity dispersion tensor.
 
-use crate::kuhn::{eval_tetrahedron, KUHN_TETS};
+use crate::kuhn::{KUHN_TETS, eval_tetrahedron};
 use crate::poisson::{GravityUnits, PoissonSolver3D};
 use crate::sheet::PhaseSpaceSheet;
 use rayon::prelude::*;
@@ -41,9 +41,21 @@ pub fn smooth_sheet_gaussian(sheet: &PhaseSpaceSheet, r_smooth_mpc: f64) -> Phas
                 let mut d_x = sheet.x[idx] - qx;
                 let mut d_y = sheet.y[idx] - qy;
                 let mut d_z = sheet.z[idx] - qz;
-                if d_x > half_box { d_x -= box_size; } else if d_x < -half_box { d_x += box_size; }
-                if d_y > half_box { d_y -= box_size; } else if d_y < -half_box { d_y += box_size; }
-                if d_z > half_box { d_z -= box_size; } else if d_z < -half_box { d_z += box_size; }
+                if d_x > half_box {
+                    d_x -= box_size;
+                } else if d_x < -half_box {
+                    d_x += box_size;
+                }
+                if d_y > half_box {
+                    d_y -= box_size;
+                } else if d_y < -half_box {
+                    d_y += box_size;
+                }
+                if d_z > half_box {
+                    d_z -= box_size;
+                } else if d_z < -half_box {
+                    d_z += box_size;
+                }
                 disp_x[idx] = d_x;
                 disp_y[idx] = d_y;
                 disp_z[idx] = d_z;
@@ -94,8 +106,9 @@ pub fn smooth_sheet_gaussian(sheet: &PhaseSpaceSheet, r_smooth_mpc: f64) -> Phas
 /// used in Roukema (2018) to report comoving scales in Mpc / h_eff.
 pub const H_EFF_REF: f64 = 0.6774;
 
-/// Default physical comoving minimum basin scale L_min (in Mpc) for Topological
-/// Watershed Domains (TWD).
+/// Default physical comoving cube-equivalent cleanup scale L_min (in Mpc) for Topological
+/// Watershed Domains (TWD). It sets which basins are candidates for same-sign persistence
+/// merging; it does not guarantee a final geometric basin diameter of at least L_min.
 ///
 /// Why a minimum scale threshold is needed at all:
 /// Unsmoothed discrete gradient flow on GRAFIC Gaussian initial conditions follows
@@ -110,15 +123,14 @@ pub const H_EFF_REF: f64 = 0.6774;
 /// (and broke for N = 512^3). Fixing L_min in Mpc makes the UV cutoff invariant across
 /// both grid resolution N and box size L_box, while staying well below macro-void scales.
 ///
-/// Why 5.0 Mpc:
-/// Calibrated directly from the legacy `box128` baseline (`L_box = 128 Mpc, N = 64`):
-/// `(16 cells)^(1/3) * (128 / 64 Mpc) = 5.04 Mpc`, reproducing 16 / 125 / 1000 cells
-/// on 128 Mpc at 64^3 / 128^3 / 256^3 while enforcing the exact same UV floor everywhere.
-pub const DEFAULT_TWD_MIN_SCALE_MPC: f64 = 5.0;
+/// The current default is 2.0 Mpc. The corresponding cell-count cutoff depends on
+/// `dx = L_box / N`, so the same physical cutoff is applied across resolutions and box sizes.
+pub const DEFAULT_TWD_MIN_SCALE_MPC: f64 = 2.0;
 
-/// Converts a physical comoving minimum basin scale `min_scale_mpc` (in Mpc)
-/// into the equivalent Lagrangian cell-count threshold `N_min = round((L_min / dx)^3)`
-/// for a simulation box of size `box_size_mpc` at resolution `n_grid`.
+/// Converts a physical comoving cube-equivalent cleanup scale `min_scale_mpc` (in Mpc)
+/// into the Lagrangian cell-count threshold `N_min = round((L_min / dx)^3)` for a simulation
+/// box of size `box_size_mpc` at resolution `n_grid`. Sub-threshold basins are merge candidates,
+/// not guaranteed to disappear if no eligible same-sign neighbor exists.
 pub fn twd_min_cells_from_physical_scale(
     box_size_mpc: f64,
     n_grid: usize,
@@ -146,6 +158,13 @@ pub struct CellQuantities {
 }
 
 /// Computes cell-averaged kinematic scalars by summing over the 6 Kuhn tetrahedra.
+///
+/// `volume` is the sum of absolute tetrahedron volumes on the supplied sheet slice. In the
+/// watershed workflow that sheet is the initial GRAFIC slice, before the later TetPM evolution;
+/// this is therefore an initial mapped spatial measure, not a basin's later Eulerian volume.
+/// Signed Kuhn cofactors are used separately for the post-caustic boundary/Stokes evolution.
+/// `unit_scale` converts the input velocity-gradient invariants to the dimensionless initial
+/// deformation invariants; the EdS GRAFIC path passes `sqrt(a_start) / H0` for the growing mode.
 pub fn compute_cell_quantities(sheet: &PhaseSpaceSheet, unit_scale: f64) -> Vec<CellQuantities> {
     let n = sheet.n_grid;
     let n_total = n * n * n;
@@ -231,9 +250,10 @@ pub fn compute_cell_quantities(sheet: &PhaseSpaceSheet, unit_scale: f64) -> Vec<
         .collect()
 }
 
-/// Computes only the cell-averaged dimensionless velocity divergence `I` across the 6 Kuhn
+/// Computes only the cell-averaged dimensionless deformation trace `I` across the 6 Kuhn
 /// tetrahedra per cell (`8 B/cell = 1.07 GiB` at `512^3`), allowing the Gaussian-smoothed
 /// topological sheet to be freed before allocating full unsmoothed `CellQuantities`.
+/// `unit_scale` has the same initial growing-mode conversion as in `compute_cell_quantities`.
 pub fn compute_cell_trace_i(sheet: &PhaseSpaceSheet, unit_scale: f64) -> Vec<f64> {
     let n = sheet.n_grid;
     let n_total = n * n * n;
@@ -423,27 +443,52 @@ impl MorphologicalBiscale {
 #[derive(Debug, Clone)]
 pub struct WatershedBasin {
     pub id: usize,
+    /// True when the basin's unsmoothed, initial-slice spatial average `<I>_k` is positive.
+    /// Basin membership itself is set by the sign of the filtered topology trace `I_R_G(q)`;
+    /// these signs need not agree cell by cell or, after averaging, for every basin.
     pub is_void: bool,
+    /// Number of Lagrangian grid cells assigned to this material basin.
     pub cell_count: usize,
-    pub volume: f64,       // comoving volume in Mpc^3 (from GRAFIC dx)
-    pub w_lagrangian: f64, // exact Lagrangian volume fraction V_A / V_box (sums to 1.0)
+    /// Volume of the mapped basin on the initial spatial slice, in comoving Mpc^3.
+    /// This is integrated from the absolute Kuhn-tetrahedron volumes at the IC positions.
+    pub volume: f64,
+    /// Conserved Lagrangian mass/reference-volume fraction. For equal-mass IC cells this is
+    /// `cell_count / N^3`; it is the weight used to assemble evolving material domains.
+    pub w_lagrangian: f64,
+    /// Fraction of the total mapped spatial volume on the initial slice. Use this when
+    /// recombining the initial-slice volume averages below (for example, the Stokes checks).
+    pub w_spatial_initial: f64,
+    /// Initial-slice spatial-volume averages of the first three deformation invariants.
     pub i_av: f64,
     pub ii_av: f64,
     pub iii_av: f64,
+    /// Initial kinematical backreaction formed from `i_av` and `ii_av`.
     pub q_backreaction: f64,
-    pub sigma_v: f64,    // 3D internal velocity dispersion (km/s) at t_init
-    pub r_eff: f64,      // effective comoving spherical radius in Mpc
-    pub r_eff_mpch: f64, // effective spherical radius in Mpc / h_eff (h_eff = 0.6774)
-    pub l_eff_mpch: f64, // effective cubic scale V_A^(1/3) in Mpc / h_eff
+    /// Three-dimensional internal velocity dispersion, spatial-volume averaged at the IC slice (km/s).
+    pub sigma_v: f64,
+    /// Equivalent-sphere radius from the mapped initial spatial volume, in Mpc.
+    pub r_eff: f64,
+    /// The same initial-slice radius in the project's Mpc / h_eff reporting units.
+    pub r_eff_mpch: f64,
+    /// Effective Lagrangian cube scale `L_box * w_lagrangian^(1/3)`, in Mpc / h_eff.
+    /// This is the mass-weighted basin scale used in the paper's basin distribution.
+    pub l_eff_mpch: f64,
+    /// Cube-root of the mapped initial spatial volume, in Mpc / h_eff.
+    pub l_spatial_initial_mpch: f64,
 }
 
 /// Complete output of volume-conserving 3D watershed segmentation, including cell labels.
 #[derive(Debug, Clone)]
 pub struct WatershedPartition {
     pub basins: Vec<WatershedBasin>,
+    /// Basin ID for each cell index in the regular Lagrangian `N^3` grid.
     pub cell_basin_id: Vec<usize>,
+    /// Total mapped spatial volume on the initial slice, in comoving Mpc^3.
     pub total_volume: f64,
+    /// Initial-slice spatial-volume averages, recombined with `w_spatial_initial`.
+    /// Box average of `I` recombined with initial-slice spatial-volume weights.
     pub stokes_i_sum: f64,
+    /// Box average of `II` recombined with initial-slice spatial-volume weights.
     pub stokes_ii_sum: f64,
 }
 
@@ -459,11 +504,17 @@ fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
 
 /// Performs volume-conserving 3D gradient-flow watershed segmentation using the topological
 /// scalar trace `trace_i_topo` (e.g. `I_{R_G}` smoothed at radius `R_G`) to define basin boundaries
-/// `B_k`, while integrating all basin volumes, velocities, and RZA2 invariants (`<I>_{B_k}`,
-/// `<II>_{B_k}`, `<III>_{B_k}`) strictly from the physical kinematic cell array `cells_kin`
-/// (evaluated on the 100% unsmoothed initial phase-space sheet).
+/// `B_k`, while integrating basin volumes and initial-slice averages from `cells_kin` (evaluated
+/// on the unsmoothed sheet). Every grid cell stays assigned, so the material weights sum to one.
+/// `box_size` supplies the undeformed Lagrangian reference volume used to convert each basin's
+/// equal-mass cell count into its conserved material weight and scale.
+///
+/// `trace_i_topo` and `cells_kin` must each contain one entry per Lagrangian grid cell. `box_size`
+/// is the comoving side length in Mpc; `min_basin_cells` is the minimum material-cell count after
+/// same-sign persistence merging.
 pub fn compute_watershed_partition_from_trace_and_cells(
     n: usize,
+    box_size: f64,
     trace_i_topo: &[f64],
     cells_kin: &[CellQuantities],
     min_basin_cells: usize,
@@ -568,7 +619,11 @@ pub fn compute_watershed_partition_from_trace_and_cells(
             let mut merged_any = false;
             // Process smallest components first
             let mut order: Vec<usize> = (0..n_raw)
-                .filter(|&b| uf_parent[b] == b && !comp_members[b].is_empty() && comp_members[b].len() < min_basin_cells)
+                .filter(|&b| {
+                    uf_parent[b] == b
+                        && !comp_members[b].is_empty()
+                        && comp_members[b].len() < min_basin_cells
+                })
                 .collect();
             if order.is_empty() {
                 break;
@@ -648,13 +703,16 @@ pub fn compute_watershed_partition_from_trace_and_cells(
         final_groups.entry(root).or_default().push(cell_idx);
     }
 
-    let total_box_vol: f64 = cells_kin.iter().map(|c| c.volume).sum();
+    // This is the mapped spatial volume on the initial IC slice. It is deliberately kept
+    // separate from N^3 equal-mass Lagrangian cells and from the time-dependent basin volumes
+    // evaluated later on the evolving phase-space sheet.
+    let total_initial_spatial_volume: f64 = cells_kin.iter().map(|c| c.volume).sum();
     let four_pi_thirds = 4.0 * std::f64::consts::PI / 3.0;
 
     let mut basins_with_members: Vec<(WatershedBasin, Vec<usize>)> = final_groups
         .into_iter()
         .map(|(_root, member_indices)| {
-            let mut vol_sum = 0.0_f64;
+            let mut initial_spatial_volume = 0.0_f64;
             let mut i_sum = 0.0_f64;
             let mut ii_sum = 0.0_f64;
             let mut iii_sum = 0.0_f64;
@@ -666,22 +724,24 @@ pub fn compute_watershed_partition_from_trace_and_cells(
 
             for &c_idx in &member_indices {
                 let c = &cells_kin[c_idx];
-                let w = c.volume;
-                vol_sum += w;
-                i_sum += w * c.i;
-                ii_sum += w * c.ii;
-                iii_sum += w * c.iii;
+                let cell_spatial_volume = c.volume;
+                initial_spatial_volume += cell_spatial_volume;
+                i_sum += cell_spatial_volume * c.i;
+                ii_sum += cell_spatial_volume * c.ii;
+                iii_sum += cell_spatial_volume * c.iii;
 
-                vx_sum += w * c.vx;
-                vy_sum += w * c.vy;
-                vz_sum += w * c.vz;
-                v2_sum += w * (c.vx * c.vx + c.vy * c.vy + c.vz * c.vz);
+                vx_sum += cell_spatial_volume * c.vx;
+                vy_sum += cell_spatial_volume * c.vy;
+                vz_sum += cell_spatial_volume * c.vz;
+                v2_sum += cell_spatial_volume * (c.vx * c.vx + c.vy * c.vy + c.vz * c.vz);
             }
 
-            let inv_vol = 1.0 / vol_sum;
+            let inv_vol = 1.0 / initial_spatial_volume;
             let i_av = i_sum * inv_vol;
             let ii_av = ii_sum * inv_vol;
             let iii_av = iii_sum * inv_vol;
+            // Evolution/morphology statistics classify the basin by raw, unsmoothed <I>_k;
+            // the filtered trace sign was used above only to assign its topological membership.
             let is_void = i_av > 0.0;
             let q_backreaction = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
 
@@ -691,16 +751,21 @@ pub fn compute_watershed_partition_from_trace_and_cells(
             let sigma2 =
                 (v2_sum * inv_vol) - (vx_mean * vx_mean + vy_mean * vy_mean + vz_mean * vz_mean);
 
-            let r_eff = (vol_sum / four_pi_thirds).powf(1.0 / 3.0);
-            let l_eff = vol_sum.powf(1.0 / 3.0);
+            let r_eff = (initial_spatial_volume / four_pi_thirds).powf(1.0 / 3.0);
+            let cell_count = member_indices.len();
+            let w_lagrangian = cell_count as f64 / n_total as f64;
+            let w_spatial_initial = initial_spatial_volume / total_initial_spatial_volume;
+            let l_lagrangian = (w_lagrangian * box_size.powi(3)).cbrt();
+            let l_spatial_initial = initial_spatial_volume.powf(1.0 / 3.0);
 
             (
                 WatershedBasin {
                     id: 0,
                     is_void,
-                    cell_count: member_indices.len(),
-                    volume: vol_sum,
-                    w_lagrangian: vol_sum / total_box_vol,
+                    cell_count,
+                    volume: initial_spatial_volume,
+                    w_lagrangian,
+                    w_spatial_initial,
                     i_av,
                     ii_av,
                     iii_av,
@@ -708,14 +773,15 @@ pub fn compute_watershed_partition_from_trace_and_cells(
                     sigma_v: sigma2.max(0.0).sqrt(),
                     r_eff,
                     r_eff_mpch: r_eff * H_EFF_REF,
-                    l_eff_mpch: l_eff * H_EFF_REF,
+                    l_eff_mpch: l_lagrangian * H_EFF_REF,
+                    l_spatial_initial_mpch: l_spatial_initial * H_EFF_REF,
                 },
                 member_indices,
             )
         })
         .collect();
 
-    // Sort basins by volume descending and assign deterministic IDs
+    // Sort by mapped initial spatial volume and assign deterministic IDs.
     basins_with_members.sort_by(|a, b| b.0.volume.partial_cmp(&a.0.volume).unwrap());
 
     let mut cell_basin_id = vec![0usize; n_total];
@@ -728,15 +794,15 @@ pub fn compute_watershed_partition_from_trace_and_cells(
         for c_idx in members {
             cell_basin_id[c_idx] = new_id;
         }
-        stokes_i_sum += b.w_lagrangian * b.i_av;
-        stokes_ii_sum += b.w_lagrangian * b.ii_av;
+        stokes_i_sum += b.w_spatial_initial * b.i_av;
+        stokes_ii_sum += b.w_spatial_initial * b.ii_av;
         basins.push(b);
     }
 
     WatershedPartition {
         basins,
         cell_basin_id,
-        total_volume: total_box_vol,
+        total_volume: total_initial_spatial_volume,
         stokes_i_sum,
         stokes_ii_sum,
     }
@@ -751,7 +817,13 @@ pub fn compute_watershed_partition_full(
     min_basin_cells: usize,
 ) -> WatershedPartition {
     let trace_i: Vec<f64> = cells.iter().map(|c| c.i).collect();
-    compute_watershed_partition_from_trace_and_cells(sheet.n_grid, &trace_i, cells, min_basin_cells)
+    compute_watershed_partition_from_trace_and_cells(
+        sheet.n_grid,
+        sheet.box_size,
+        &trace_i,
+        cells,
+        min_basin_cells,
+    )
 }
 
 /// Computes Topological Watershed Domains (TWD) using `r_smooth_mpc` (`R_G`) *exclusively*
@@ -771,6 +843,7 @@ pub fn compute_watershed_partition_rg_topology_raw_invariants(
         let cells_raw = compute_cell_quantities(sheet_raw, unit_scale);
         compute_watershed_partition_from_trace_and_cells(
             sheet_raw.n_grid,
+            sheet_raw.box_size,
             &trace_i_topo,
             &cells_raw,
             min_basin_cells,
@@ -850,8 +923,16 @@ mod tests {
         assert!((w32 - 1.0).abs() < 1e-12);
         assert!((w64 - 1.0).abs() < 1e-12);
 
-        let l_tb_32: f64 = p32.basins.iter().map(|b| b.w_lagrangian * b.l_eff_mpch).sum();
-        let l_tb_64: f64 = p64.basins.iter().map(|b| b.w_lagrangian * b.l_eff_mpch).sum();
+        let l_tb_32: f64 = p32
+            .basins
+            .iter()
+            .map(|b| b.w_lagrangian * b.l_eff_mpch)
+            .sum();
+        let l_tb_64: f64 = p64
+            .basins
+            .iter()
+            .map(|b| b.w_lagrangian * b.l_eff_mpch)
+            .sum();
         let rel_diff = (l_tb_32 - l_tb_64).abs() / l_tb_64.max(1e-12);
         assert_eq!(p32.basins.len(), p64.basins.len());
         assert!(
@@ -902,7 +983,8 @@ mod tests {
             part_sm.stokes_i_sum
         );
 
-        let var_raw: f64 = cells_raw.iter().map(|c| c.i * c.i).sum::<f64>() / cells_raw.len() as f64;
+        let var_raw: f64 =
+            cells_raw.iter().map(|c| c.i * c.i).sum::<f64>() / cells_raw.len() as f64;
         let var_sm: f64 = cells_sm.iter().map(|c| c.i * c.i).sum::<f64>() / cells_sm.len() as f64;
         assert!(
             var_sm < 0.5 * var_raw && var_sm > 0.0,
@@ -922,15 +1004,18 @@ mod tests {
         s.apply_sinusoidal_wave(3.0 * k0, 0.0, 0.0, 0.008);
 
         let r_g = 2.5;
-        let part_decoupled = compute_watershed_partition_rg_topology_raw_invariants(&s, 1.0, r_g, 8);
+        let part_decoupled =
+            compute_watershed_partition_rg_topology_raw_invariants(&s, 1.0, r_g, 8);
         let s_sm = smooth_sheet_gaussian(&s, r_g);
         let cells_sm = compute_cell_quantities(&s_sm, 1.0);
         let part_double_sm = compute_watershed_partition_full(&s_sm, &cells_sm, 8);
 
         // Identical basin topology (same basin count and identical cell equivalence classes, up to volume-sort ID permutation)
         assert_eq!(part_decoupled.basins.len(), part_double_sm.basins.len());
-        let mut counts_dec: Vec<usize> = part_decoupled.basins.iter().map(|b| b.cell_count).collect();
-        let mut counts_sm: Vec<usize> = part_double_sm.basins.iter().map(|b| b.cell_count).collect();
+        let mut counts_dec: Vec<usize> =
+            part_decoupled.basins.iter().map(|b| b.cell_count).collect();
+        let mut counts_sm: Vec<usize> =
+            part_double_sm.basins.iter().map(|b| b.cell_count).collect();
         counts_dec.sort_unstable();
         counts_sm.sort_unstable();
         assert_eq!(counts_dec, counts_sm);
@@ -943,13 +1028,36 @@ mod tests {
 
         // Exact Stokes closure on the unsmoothed invariants
         let w_tot: f64 = part_decoupled.basins.iter().map(|b| b.w_lagrangian).sum();
+        let w_spatial_tot: f64 = part_decoupled
+            .basins
+            .iter()
+            .map(|b| b.w_spatial_initial)
+            .sum();
         assert!((w_tot - 1.0).abs() < 1e-14);
+        assert!((w_spatial_tot - 1.0).abs() < 1e-14);
+        for basin in &part_decoupled.basins {
+            assert!(
+                (basin.w_lagrangian - basin.cell_count as f64 / (16.0_f64.powi(3))).abs() < 1e-14
+            );
+            assert!(
+                (basin.w_spatial_initial - basin.volume / part_decoupled.total_volume).abs()
+                    < 1e-14
+            );
+        }
         assert!(part_decoupled.stokes_i_sum.abs() < 1e-15);
         assert!(part_decoupled.stokes_ii_sum.abs() < 1e-15);
 
         // Unsmoothed basin invariants retain the full physical harmonic flux rather than damped smoothed flux
-        let max_i_raw = part_decoupled.basins.iter().map(|b| b.i_av.abs()).fold(0.0_f64, f64::max);
-        let max_i_sm = part_double_sm.basins.iter().map(|b| b.i_av.abs()).fold(0.0_f64, f64::max);
+        let max_i_raw = part_decoupled
+            .basins
+            .iter()
+            .map(|b| b.i_av.abs())
+            .fold(0.0_f64, f64::max);
+        let max_i_sm = part_double_sm
+            .basins
+            .iter()
+            .map(|b| b.i_av.abs())
+            .fold(0.0_f64, f64::max);
         assert!(
             max_i_raw > max_i_sm * 1.02,
             "Expected unsmoothed invariants ({:e}) to preserve full flux above double-smoothed ({:e})",
