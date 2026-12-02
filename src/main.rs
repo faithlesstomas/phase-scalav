@@ -1673,6 +1673,14 @@ struct SnapCliArgs {
     /// Phase-2 subdomain evolution backend ('direct' = Gauss-Stokes boundary integrals, 'rza2' = analytic RZA2 ODE)
     #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
     evolution: CliEvolutionMode,
+
+    /// Export per-step subdomain virial-gate diagnostic CSV (`{tag}_virial_gate_diag.csv`)
+    #[arg(long = "virial-diag", default_value_t = false)]
+    virial_diag: bool,
+
+    /// Enable Stokes-preserving hierarchical domain merging + state-aware virial gate for z <= 4
+    #[arg(long = "hierarchical-merge", default_value_t = false)]
+    hierarchical_merge: bool,
 }
 
 impl SnapCliArgs {
@@ -1701,6 +1709,8 @@ impl SnapCliArgs {
             evolution_mode: self.evolution.into(),
             backreaction_source: self.backreaction_source,
             backreaction_estimator: self.backreaction_estimator.into(),
+            virial_diag: self.virial_diag,
+            hierarchical_merge: self.hierarchical_merge,
         }
     }
 }

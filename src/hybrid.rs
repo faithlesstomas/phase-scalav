@@ -249,6 +249,11 @@ pub struct HybridSnapConfig {
     pub backreaction_source: BackreactionSource,
     /// Backreaction estimator (`Total` Eq. 46 vs `Biscale` Eq. 55) used in `Backreaction` mode.
     pub backreaction_estimator: BackreactionEstimator,
+    /// When true, export `{tag}_virial_gate_diag.csv` with per-step subdomain virial diagnostics.
+    pub virial_diag: bool,
+    /// When true, enable Stokes-preserving hierarchical domain merging + state-aware virial gate
+    /// for late-time (z <= 4) cosmic-web assembly.
+    pub hierarchical_merge: bool,
 }
 
 impl Default for HybridSnapConfig {
@@ -266,6 +271,8 @@ impl Default for HybridSnapConfig {
             evolution_mode: DomainEvolutionMode::TetpmDirect,
             backreaction_source: BackreactionSource::Twd,
             backreaction_estimator: BackreactionEstimator::Total,
+            virial_diag: false,
+            hierarchical_merge: false,
         }
     }
 }
@@ -301,6 +308,15 @@ pub struct SubdomainRaychaudhuri {
     pub virial_ratio_2k_w: f64,
     pub phi_well_depth: f64,
     pub has_live_virial: bool,
+    pub potential_energy_spec: f64,
+    pub folded_area_frac: f64,
+    pub caustic_folded: bool,
+    pub r_gyr_init: f64,
+    pub r_gyr_curr: f64,
+    pub prev_bound_state: i8,
+    pub bound_flip_count: u32,
+    pub use_live_gate: bool,
+    pub s_vir_live: f64,
 }
 
 /// Tracks boundary volume and BOB26 scalar averaging history for a given domain partition.
@@ -333,6 +349,8 @@ pub struct DomainTracker {
     pub a_d_curr: f64,
     pub h_d_prev_inv_gyr: f64,
     pub prev_t_gyr: f64,
+    pub hierarchical_merge: bool,
+    pub cumulative_merges: usize,
     pub history: Vec<HybridStepRecord>,
 }
 
@@ -449,6 +467,15 @@ impl DomainTracker {
                     virial_ratio_2k_w: 2.0,
                     phi_well_depth: 0.0,
                     has_live_virial: false,
+                    potential_energy_spec: 0.0,
+                    folded_area_frac: 0.0,
+                    caustic_folded: false,
+                    r_gyr_init: 0.0,
+                    r_gyr_curr: 0.0,
+                    prev_bound_state: 0,
+                    bound_flip_count: 0,
+                    use_live_gate: false,
+                    s_vir_live: 0.0,
                 };
                 (sub, a_init, adot_0, addot_0, kin_q_i, curv_r_i)
             })
@@ -521,8 +548,307 @@ impl DomainTracker {
             a_d_curr: a_init,
             h_d_prev_inv_gyr: h_i,
             prev_t_gyr: t_init,
+            hierarchical_merge: false,
+            cumulative_merges: 0,
             history: Vec::new(),
         }
+    }
+
+    /// Applies a Stokes-preserving hierarchical domain merge map `old_to_new[k] -> new_id`,
+    /// conserving total Lagrangian mass (`sum w_k`), total Eulerian volume (`sum w_k a_k^3`),
+    /// and global Buchert Hubble rate (`H_D`) identically across the merge event.
+    pub fn apply_hierarchical_merge(
+        &mut self,
+        old_to_new: &[usize],
+        new_n: usize,
+        t_curr: f64,
+        evolution_mode: DomainEvolutionMode,
+    ) {
+        let old_n = self.subdomains.len();
+        assert_eq!(old_to_new.len(), old_n);
+        assert!(new_n > 0 && new_n <= old_n);
+        if new_n == old_n {
+            return;
+        }
+
+        self.boundary_mesh.merge_basins(old_to_new, new_n);
+
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); new_n];
+        for (old_k, &new_c) in old_to_new.iter().enumerate() {
+            groups[new_c].push(old_k);
+        }
+
+        let box_vol = self.boundary_mesh.box_size.powi(3);
+        let a_init = self.a_init;
+        let a_const_lag = self.a_const_lag;
+
+        let mut new_subdomains = Vec::with_capacity(new_n);
+        let mut new_a_sub = Vec::with_capacity(new_n);
+        let mut new_adot_sub = Vec::with_capacity(new_n);
+        let mut new_addot_sub = Vec::with_capacity(new_n);
+        let mut new_h_sub = Vec::with_capacity(new_n);
+        let mut new_q_sub = Vec::with_capacity(new_n);
+        let mut new_r_curv_sub = Vec::with_capacity(new_n);
+        let mut new_omega_r_sub = Vec::with_capacity(new_n);
+        let mut new_rho_ratio_sub = Vec::with_capacity(new_n);
+        let mut new_l_eff_sub = Vec::with_capacity(new_n);
+        let mut new_min_vol_halo = Vec::with_capacity(new_n);
+        let mut new_is_vir = Vec::with_capacity(new_n);
+
+        let mut l_eff_weighted_mpch = 0.0_f64;
+
+        for members in &groups {
+            if members.len() == 1 {
+                let k = members[0];
+                let sub = self.subdomains[k];
+                l_eff_weighted_mpch += sub.w_lag * sub.l_eff_mpch;
+                new_subdomains.push(sub);
+                new_a_sub.push(self.a_sub[k]);
+                new_adot_sub.push(self.adot_sub[k]);
+                new_addot_sub.push(self.addot_sub[k]);
+                new_h_sub.push(self.h_sub_kmsmpc[k]);
+                new_q_sub.push(self.q_sub_gyr2[k]);
+                new_r_curv_sub.push(self.r_curv_sub_gyr2[k]);
+                new_omega_r_sub.push(self.omega_r_sub[k]);
+                new_rho_ratio_sub.push(self.rho_ratio_sub[k]);
+                new_l_eff_sub.push(self.l_eff_sub_mpch[k]);
+                new_min_vol_halo.push(self.min_vol_halo[k]);
+                new_is_vir.push(self.is_virialised[k]);
+                continue;
+            }
+
+            let mut w_c = 0.0_f64;
+            let mut v_rel_c = 0.0_f64;
+            let mut vh_sum = 0.0_f64;
+            let mut vq_sum = 0.0_f64;
+            let mut vr_sum = 0.0_f64;
+            let mut wa_turn_sum = 0.0_f64;
+            let mut w_turn_weight = 0.0_f64;
+            let mut w_invi = 0.0_f64;
+            let mut w_invii = 0.0_f64;
+            let mut w_inviii = 0.0_f64;
+            let mut w_aconst = 0.0_f64;
+            let mut v_svir_sum = 0.0_f64;
+            let mut addot_num = 0.0_f64;
+            let mut any_vir = false;
+            let mut all_vir = true;
+            let mut any_coll = false;
+            let mut min_vol_sum = 0.0_f64;
+
+            for &k in members {
+                let s = &self.subdomains[k];
+                let wk = s.w_lag;
+                let ak = self.a_sub[k].max(0.5 * a_init);
+                let vk = wk * ak * ak * ak;
+                let hk = self.adot_sub[k] / ak;
+                w_c += wk;
+                v_rel_c += vk;
+                vh_sum += vk * hk;
+                vq_sum += vk * self.q_sub_gyr2[k];
+                vr_sum += vk * self.r_curv_sub_gyr2[k];
+                addot_num += wk * ak * ak * self.addot_sub[k];
+                w_invi += wk * s.inv_i;
+                w_invii += wk * s.inv_ii;
+                w_inviii += wk * s.inv_iii;
+                w_aconst += wk * s.a_const;
+                v_svir_sum += vk * s.s_vir_live;
+                if s.will_collapse {
+                    any_coll = true;
+                    wa_turn_sum += wk * s.a_turn;
+                    w_turn_weight += wk;
+                }
+                if self.is_virialised[k] {
+                    any_vir = true;
+                } else {
+                    all_vir = false;
+                }
+                min_vol_sum += self.min_vol_halo[k];
+            }
+
+            let inv_wc = 1.0 / w_c.max(1e-30);
+            let a_c = (v_rel_c * inv_wc).cbrt().max(0.5 * a_init);
+            let h_c = vh_sum / v_rel_c.max(1e-30);
+            let adot_c = a_c * h_c;
+            let addot_c = addot_num / (w_c * a_c * a_c).max(1e-30);
+
+            // Exact Buchert-Carfora multiscale identity: inter-child expansion variance
+            // moves into the merged parent domain's internal kinematical backreaction Q_c.
+            let mut v_shear_sum = 0.0_f64;
+            for &k in members {
+                let wk = self.subdomains[k].w_lag;
+                let ak = self.a_sub[k].max(0.5 * a_init);
+                let vk = wk * ak * ak * ak;
+                let hk = self.adot_sub[k] / ak;
+                let dh = hk - h_c;
+                v_shear_sum += vk * 6.0 * dh * dh;
+            }
+            let q_c = (vq_sum + v_shear_sum) / v_rel_c.max(1e-30);
+            let r_curv_c = vr_sum / v_rel_c.max(1e-30);
+
+            let inv_i = w_invi * inv_wc;
+            let inv_ii = w_invii * inv_wc;
+            let inv_iii = w_inviii * inv_wc;
+            let two_thirds = 2.0 / 3.0;
+            let gamma_1 = 2.0 * inv_ii - two_thirds * inv_i * inv_i;
+            let gamma_2 = 6.0 * inv_iii - two_thirds * inv_i * inv_ii;
+            let gamma_3 = 2.0 * inv_i * inv_iii - two_thirds * inv_ii * inv_ii;
+            let a_const = w_aconst * inv_wc;
+            let l_eff_mpc = (w_c * box_vol).cbrt();
+            let l_eff_mpch = l_eff_mpc * H_EFF_REF;
+
+            let will_collapse = any_coll || any_vir || h_c < 0.0 || inv_i < 0.0;
+            let a_turn_mean = if w_turn_weight > 0.0 {
+                wa_turn_sum / w_turn_weight
+            } else {
+                a_c * 1.05
+            };
+            let a_turn = a_turn_mean.max(a_c).max(0.6 * a_init);
+            let a_vir_base = (0.5 * a_turn).max(0.5 * a_init);
+            // Keep merged parent equilibrium compact (0.5 * a_turn) rather than freezing at bloated a_c:
+            let a_vir_safe = a_vir_base.clamp(0.35 * a_init, 0.85 * a_turn);
+            let a_const_eff = match evolution_mode {
+                DomainEvolutionMode::TetpmDirect => a_const_lag,
+                DomainEvolutionMode::Rza2 => a_const,
+            };
+            let omega_vir = ((2.0 * a_const_eff) / (3.0 * a_vir_safe.powi(3))).sqrt();
+            let gate_w = (0.5 / omega_vir.max(0.25)).clamp(0.15, 1.2);
+            let s_vir_live = if all_vir {
+                (v_svir_sum / v_rel_c.max(1e-30)).clamp(0.5, 1.0)
+            } else {
+                (v_svir_sum / v_rel_c.max(1e-30)).clamp(0.0, 0.5)
+            };
+
+            let sub_c = SubdomainRaychaudhuri {
+                w_lag: w_c,
+                inv_i,
+                inv_ii,
+                inv_iii,
+                l_eff_mpc,
+                l_eff_mpch,
+                gamma_1,
+                gamma_2,
+                gamma_3,
+                a_const,
+                xi_sc: None,
+                will_collapse,
+                t_coll_exact: if all_vir { t_curr } else { t_curr + 0.5 * gate_w },
+                t_turn: t_curr,
+                a_turn,
+                a_vir_base,
+                a_vir_safe,
+                omega_vir,
+                t_gate: t_curr,
+                gate_w,
+                pi_trace_pec: 0.0,
+                pi_aniso: 0.0,
+                virial_ratio_2k_w: 1.0,
+                phi_well_depth: 0.0,
+                has_live_virial: false,
+                potential_energy_spec: 0.0,
+                folded_area_frac: 0.0,
+                caustic_folded: false,
+                r_gyr_init: 0.0,
+                r_gyr_curr: 0.0,
+                prev_bound_state: 0,
+                bound_flip_count: 0,
+                use_live_gate: self.hierarchical_merge,
+                s_vir_live,
+            };
+
+            l_eff_weighted_mpch += w_c * l_eff_mpch;
+            new_subdomains.push(sub_c);
+            new_a_sub.push(a_c);
+            new_adot_sub.push(adot_c);
+            new_addot_sub.push(addot_c);
+            new_h_sub.push(h_c * KMS_PER_MPCGYR);
+            new_q_sub.push(q_c);
+            new_r_curv_sub.push(r_curv_c);
+            new_omega_r_sub.push(-r_curv_c / (6.0 * self.h_d_prev_inv_gyr.powi(2)).max(1e-30));
+            new_rho_ratio_sub.push((1.0 - inv_i).max(0.02) * (self.a_d_curr / a_c).powi(3));
+            new_l_eff_sub.push(l_eff_mpch);
+            new_min_vol_halo.push(min_vol_sum);
+            // Only mark merged parent already virialized if all merged constituents were virialized;
+            // core + infalling-envelope merges continue contracting as a group until parent virialization.
+            new_is_vir.push(all_vir);
+        }
+
+        self.cumulative_merges += old_n - new_n;
+        self.l_eff_weighted_mpch = l_eff_weighted_mpch;
+        self.subdomains = new_subdomains;
+        self.a_sub = new_a_sub;
+        self.adot_sub = new_adot_sub;
+        self.addot_sub = new_addot_sub;
+        self.h_sub_kmsmpc = new_h_sub;
+        self.q_sub_gyr2 = new_q_sub;
+        self.r_curv_sub_gyr2 = new_r_curv_sub;
+        self.omega_r_sub = new_omega_r_sub;
+        self.rho_ratio_sub = new_rho_ratio_sub;
+        self.l_eff_sub_mpch = new_l_eff_sub;
+        self.min_vol_halo = new_min_vol_halo;
+        self.is_virialised = new_is_vir;
+    }
+
+    /// Evaluates live 3D `TetPM` hierarchical merging eligibility and contracts bound non-void
+    /// neighbor pairs into parent domains while strictly protecting expanding cosmological voids.
+    /// Returns the number of merged domain pairs (`0` if none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_hierarchical_merge(
+        &mut self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: &[[f64; 3]],
+        phi_grid: &[f64],
+        poisson: &crate::poisson::PoissonSolver3D,
+        a_box: f64,
+        h_box_inv_gyr: f64,
+        h0_inv_gyr: f64,
+        omega_m: f64,
+        t_curr: f64,
+        evolution_mode: DomainEvolutionMode,
+    ) -> usize {
+        let nb = self.subdomains.len();
+        if nb <= 2 {
+            return 0;
+        }
+        let _h_box_kms = h_box_inv_gyr * KMS_PER_MPCGYR;
+        // Strictly protect cosmological voids from merging into bound halos/groups:
+        // only initial overdensities (inv_i < 0 / !is_void) or deeply compressed caustic-folded
+        // patches may participate in hierarchical halo/group assembly.
+        let eligible: Vec<bool> = (0..nb)
+            .map(|k| {
+                let s = &self.subdomains[k];
+                let is_protected_void = self.boundary_mesh.is_void[k]
+                    && !s.caustic_folded
+                    && self.rho_ratio_sub[k] < 2.0;
+                if is_protected_void {
+                    return false;
+                }
+                self.is_virialised[k]
+                    || s.will_collapse
+                    || s.inv_i < 0.0
+                    || s.caustic_folded
+            })
+            .collect();
+
+        let Some((old_to_new, new_n, n_merges)) = self.boundary_mesh.compute_hierarchical_merge_map(
+            pos,
+            vel,
+            forces,
+            phi_grid,
+            poisson,
+            a_box,
+            h_box_inv_gyr,
+            h0_inv_gyr,
+            omega_m,
+            &eligible,
+            2.0,  // exact two-body bound threshold 2K_{A U B}/|W_{A U B}| <= 2.0
+            0.05, // anti-percolation ceiling: max 5% of box mass per cluster
+        ) else {
+            return 0;
+        };
+
+        self.apply_hierarchical_merge(&old_to_new, new_n, t_curr, evolution_mode);
+        n_merges
     }
 }
 
@@ -793,6 +1119,236 @@ fn export_box_buchert_audit_csv(path: &Path, rows: &[BoxBuchertAuditRecord]) -> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct VirialGateDiagRecord {
+    step: usize,
+    t_gyr: f64,
+    z: f64,
+    a_box: f64,
+    a_eff: f64,
+    h_eff_kmsmpc: f64,
+    om_q_eff: f64,
+    om_r_eff: f64,
+    n_total: usize,
+    n_vir: usize,
+    w_vir: f64,
+    frac_vir_bound_cold: f64,
+    frac_vir_bound_eq: f64,
+    frac_vir_bound_hot: f64,
+    frac_vir_unbound_kin: f64,
+    frac_vir_pos_w: f64,
+    frac_vir_phi_well_pos: f64,
+    frac_vir_caustic_folded: f64,
+    mean_vir_folded_area: f64,
+    q_vir_p10: f64,
+    q_vir_p25: f64,
+    q_vir_p50: f64,
+    q_vir_p75: f64,
+    q_vir_p90: f64,
+    frac_vir_flipped_ge1: f64,
+    frac_vir_flipped_ge2: f64,
+    mean_vir_flips: f64,
+    ratio_agyr_aode_p10: f64,
+    ratio_agyr_aode_p50: f64,
+    ratio_agyr_aode_p90: f64,
+    n_nonvir_bound_folded: usize,
+    w_nonvir_bound_folded: f64,
+    l_tb_mpch: f64,
+    cum_merges: usize,
+}
+
+fn quantile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return f64::NAN;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn summarize_virial_gate_diag(
+    tracker: &DomainTracker,
+    step: usize,
+    t_gyr: f64,
+    z: f64,
+    a_box: f64,
+) -> VirialGateDiagRecord {
+    let rec = tracker.history.last();
+    let a_eff = rec.map_or(f64::NAN, |r| r.a_eff);
+    let h_eff_kmsmpc = rec.map_or(f64::NAN, |r| r.h_eff_kmsmpc);
+    let om_q_eff = rec.map_or(f64::NAN, |r| r.om_q_eff);
+    let om_r_eff = rec.map_or(f64::NAN, |r| r.om_r_eff);
+
+    let n_total = tracker.subdomains.len();
+    let mut n_vir = 0usize;
+    let mut w_vir = 0.0_f64;
+    let mut c_cold = 0usize;
+    let mut c_eq = 0usize;
+    let mut c_hot = 0usize;
+    let mut c_ub_kin = 0usize;
+    let mut c_pos_w = 0usize;
+    let mut c_phi_pos = 0usize;
+    let mut c_folded = 0usize;
+    let mut fold_area_sum = 0.0_f64;
+    let mut c_flip1 = 0usize;
+    let mut c_flip2 = 0usize;
+    let mut flip_sum = 0.0_f64;
+    let mut q_vals: Vec<f64> = Vec::new();
+    let mut ratio_vals: Vec<f64> = Vec::new();
+    let mut n_nonvir_bound_folded = 0usize;
+    let mut w_nonvir_bound_folded = 0.0_f64;
+
+    for (k, sub) in tracker.subdomains.iter().enumerate() {
+        if tracker.is_virialised[k] {
+            n_vir += 1;
+            w_vir += sub.w_lag;
+            if sub.has_live_virial {
+                let q = sub.virial_ratio_2k_w;
+                q_vals.push(q);
+                if sub.potential_energy_spec >= -1e-24 {
+                    c_pos_w += 1;
+                } else if q < 0.5 {
+                    c_cold += 1;
+                } else if q <= 1.5 {
+                    c_eq += 1;
+                } else if q <= 2.0 {
+                    c_hot += 1;
+                } else {
+                    c_ub_kin += 1;
+                }
+                if sub.phi_well_depth >= 0.0 {
+                    c_phi_pos += 1;
+                }
+            }
+            if sub.caustic_folded {
+                c_folded += 1;
+            }
+            fold_area_sum += sub.folded_area_frac;
+            if sub.bound_flip_count >= 1 {
+                c_flip1 += 1;
+            }
+            if sub.bound_flip_count >= 2 {
+                c_flip2 += 1;
+            }
+            flip_sum += sub.bound_flip_count as f64;
+            if sub.r_gyr_init > 0.0 && sub.r_gyr_curr > 0.0 && tracker.a_sub[k] > 1e-8 {
+                let a_gyr = a_box * (sub.r_gyr_curr / sub.r_gyr_init);
+                ratio_vals.push(a_gyr / tracker.a_sub[k]);
+            }
+        } else if sub.has_live_virial
+            && (sub.caustic_folded
+                || (sub.potential_energy_spec < -1e-24
+                    && sub.virial_ratio_2k_w <= 2.0
+                    && sub.folded_area_frac >= 0.25))
+        {
+            n_nonvir_bound_folded += 1;
+            w_nonvir_bound_folded += sub.w_lag;
+        }
+    }
+
+    q_vals.sort_by(|a, b| a.total_cmp(b));
+    ratio_vals.sort_by(|a, b| a.total_cmp(b));
+    let inv_nv = if n_vir > 0 { 1.0 / (n_vir as f64) } else { 0.0 };
+    let inv_nq = if !q_vals.is_empty() {
+        1.0 / (q_vals.len() as f64)
+    } else {
+        0.0
+    };
+
+    VirialGateDiagRecord {
+        step,
+        t_gyr,
+        z,
+        a_box,
+        a_eff,
+        h_eff_kmsmpc,
+        om_q_eff,
+        om_r_eff,
+        n_total,
+        n_vir,
+        w_vir,
+        frac_vir_bound_cold: (c_cold as f64) * inv_nq,
+        frac_vir_bound_eq: (c_eq as f64) * inv_nq,
+        frac_vir_bound_hot: (c_hot as f64) * inv_nq,
+        frac_vir_unbound_kin: (c_ub_kin as f64) * inv_nq,
+        frac_vir_pos_w: (c_pos_w as f64) * inv_nq,
+        frac_vir_phi_well_pos: (c_phi_pos as f64) * inv_nq,
+        frac_vir_caustic_folded: (c_folded as f64) * inv_nv,
+        mean_vir_folded_area: fold_area_sum * inv_nv,
+        q_vir_p10: quantile_sorted(&q_vals, 0.10),
+        q_vir_p25: quantile_sorted(&q_vals, 0.25),
+        q_vir_p50: quantile_sorted(&q_vals, 0.50),
+        q_vir_p75: quantile_sorted(&q_vals, 0.75),
+        q_vir_p90: quantile_sorted(&q_vals, 0.90),
+        frac_vir_flipped_ge1: (c_flip1 as f64) * inv_nv,
+        frac_vir_flipped_ge2: (c_flip2 as f64) * inv_nv,
+        mean_vir_flips: flip_sum * inv_nv,
+        ratio_agyr_aode_p10: quantile_sorted(&ratio_vals, 0.10),
+        ratio_agyr_aode_p50: quantile_sorted(&ratio_vals, 0.50),
+        ratio_agyr_aode_p90: quantile_sorted(&ratio_vals, 0.90),
+        n_nonvir_bound_folded,
+        w_nonvir_bound_folded,
+        l_tb_mpch: tracker.l_eff_weighted_mpch,
+        cum_merges: tracker.cumulative_merges,
+    }
+}
+
+fn export_virial_gate_diag_csv(
+    path: &Path,
+    rows: &[VirialGateDiagRecord],
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut w = BufWriter::new(File::create(path).map_err(|e| e.to_string())?);
+    writeln!(
+        w,
+        "step,t_gyr,z,a_box,a_eff,h_eff_kmsmpc,om_q_eff,om_r_eff,n_total,n_vir,w_vir,frac_vir_bound_cold,frac_vir_bound_eq,frac_vir_bound_hot,frac_vir_unbound_kin,frac_vir_pos_w,frac_vir_phi_well_pos,frac_vir_caustic_folded,mean_vir_folded_area,q_vir_p10,q_vir_p25,q_vir_p50,q_vir_p75,q_vir_p90,frac_vir_flipped_ge1,frac_vir_flipped_ge2,mean_vir_flips,ratio_agyr_aode_p10,ratio_agyr_aode_p50,ratio_agyr_aode_p90,n_nonvir_bound_folded,w_nonvir_bound_folded,l_tb_mpch,cum_merges"
+    )
+    .map_err(|e| e.to_string())?;
+    for r in rows {
+        writeln!(
+            w,
+            "{},{:.6e},{:.4},{:.6e},{:.6e},{:.4},{:.5},{:.5},{},{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4},{:.4},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4},{},{:.5},{:.4},{}",
+            r.step,
+            r.t_gyr,
+            r.z,
+            r.a_box,
+            r.a_eff,
+            r.h_eff_kmsmpc,
+            r.om_q_eff,
+            r.om_r_eff,
+            r.n_total,
+            r.n_vir,
+            r.w_vir,
+            r.frac_vir_bound_cold,
+            r.frac_vir_bound_eq,
+            r.frac_vir_bound_hot,
+            r.frac_vir_unbound_kin,
+            r.frac_vir_pos_w,
+            r.frac_vir_phi_well_pos,
+            r.frac_vir_caustic_folded,
+            r.mean_vir_folded_area,
+            r.q_vir_p10,
+            r.q_vir_p25,
+            r.q_vir_p50,
+            r.q_vir_p75,
+            r.q_vir_p90,
+            r.frac_vir_flipped_ge1,
+            r.frac_vir_flipped_ge2,
+            r.mean_vir_flips,
+            r.ratio_agyr_aode_p10,
+            r.ratio_agyr_aode_p50,
+            r.ratio_agyr_aode_p90,
+            r.n_nonvir_bound_folded,
+            r.w_nonvir_bound_folded,
+            r.l_tb_mpch,
+            r.cum_merges,
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// Advances all subdomains $\mathcal{F}_k$ in `tracker` from `tracker.prev_t_gyr` to `t_gyr`
 /// via the multi-scale Vlasov-Buchert / BOB26 Raychaudhuri equation coupled to the Gauss-Stokes
 /// boundary states `b_states` (when available), and evaluates BOB26 Eqs. (46, 49a-c, 67).
@@ -839,14 +1395,21 @@ fn evolve_subdomain_ode(
                     sub.gamma_3,
                     sub.xi_sc,
                 );
-                if sub.will_collapse && t > sub.t_turn {
-                    let u = ((t - sub.t_turn) / sub.gate_w).clamp(0.0, 1.0);
-                    let s_vir = u * u * (3.0 - 2.0 * u);
+                if sub.will_collapse && (t > sub.t_turn || (sub.use_live_gate && sub.s_vir_live > 1e-6)) {
+                    let s_vir = if sub.use_live_gate {
+                        sub.s_vir_live.clamp(0.0, 1.0)
+                    } else {
+                        let u = ((t - sub.t_turn) / sub.gate_w).clamp(0.0, 1.0);
+                        u * u * (3.0 - 2.0 * u)
+                    };
                     let a_val = y[0].max(0.5 * sub.a_vir_safe);
                     let q_macro = (1.0 - s_vir) * q_rza;
                     let p_disp_term =
                         s_vir * sub.a_const * (sub.a_vir_safe * sub.a_vir_safe) / a_val.powi(4);
-                    let damping = 2.0 * s_vir * sub.omega_vir * y[1];
+                    // Underdamped violent relaxation (zeta = 0.5) in live-gate mode preserves splashback;
+                    // baseline v0.9.9 uses critical damping (zeta = 1.0).
+                    let damp_coeff = if sub.use_live_gate { 1.0 } else { 2.0 };
+                    let damping = damp_coeff * s_vir * sub.omega_vir * y[1];
                     // Paper Eq. (20): RZA2 kinematical backreaction fades through S_vir;
                     // the a^-4 term is the dispersion support and the final term damps relaxation.
                     let addot = (1.0 / 3.0)
@@ -860,12 +1423,17 @@ fn evolve_subdomain_ode(
                 }
             }
             SubdomainOdeKind::DirectPostCollapseVirial { a_const_lag } => {
-                let u = ((t - sub.t_gate) / sub.gate_w.max(0.05)).clamp(0.0, 1.0);
-                let s_vir = u * u * (3.0 - 2.0 * u);
+                let s_vir = if sub.use_live_gate {
+                    sub.s_vir_live.clamp(0.0, 1.0)
+                } else {
+                    let u = ((t - sub.t_gate) / sub.gate_w.max(0.05)).clamp(0.0, 1.0);
+                    u * u * (3.0 - 2.0 * u)
+                };
                 let a_val = y[0].max(0.2 * sub.a_vir_safe).max(1e-6);
                 let p_disp_term =
                     s_vir * a_const_lag * (sub.a_vir_safe * sub.a_vir_safe) / a_val.powi(4);
-                let damping = 2.0 * s_vir * sub.omega_vir * y[1];
+                let damp_coeff = if sub.use_live_gate { 1.0 } else { 2.0 };
+                let damping = damp_coeff * s_vir * sub.omega_vir * y[1];
                 let addot = (1.0 / 3.0) * (-a_const_lag / (a_val * a_val) + p_disp_term) - damping;
                 [y[1], addot]
             }
@@ -939,7 +1507,26 @@ fn prepare_virial_and_triggers(
             if st.potential_energy_spec.abs() > 0.0 || st.kinetic_energy_spec > 0.0 {
                 sub.virial_ratio_2k_w = st.virial_ratio_2k_w;
                 sub.phi_well_depth = st.phi_well_depth;
+                sub.potential_energy_spec = st.potential_energy_spec;
                 sub.has_live_virial = true;
+                let curr_bound: i8 =
+                    if st.potential_energy_spec < 0.0 && st.virial_ratio_2k_w <= 2.0 {
+                        1
+                    } else {
+                        -1
+                    };
+                if sub.prev_bound_state != 0 && sub.prev_bound_state != curr_bound {
+                    sub.bound_flip_count = sub.bound_flip_count.saturating_add(1);
+                }
+                sub.prev_bound_state = curr_bound;
+            }
+            sub.folded_area_frac = st.folded_area_frac;
+            sub.caustic_folded = st.caustic_folded;
+            if st.r_gyr_comoving > 0.0 {
+                if sub.r_gyr_init <= 0.0 {
+                    sub.r_gyr_init = st.r_gyr_comoving * (a_box / tracker.a_sub[k].max(1e-8));
+                }
+                sub.r_gyr_curr = st.r_gyr_comoving;
             }
 
             // In TetpmDirect, V_lag is unperturbed Lagrangian volume carrying uniform cell mass,
@@ -953,22 +1540,38 @@ fn prepare_virial_and_triggers(
 
             let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
                 let is_compressed = st.v_raw_signed < 0.5 * v_lag;
-                let bound_and_collapsing = if sub.has_live_virial {
-                    // Energy-negative criterion 2K/|W| <= 1.75 (bound even before strict 1.0)
-                    // paired with overdensity backup for PM-softened inner halo cores.
-                    (st.phi_well_depth < 0.0
-                        && st.potential_energy_spec < 0.0
-                        && st.virial_ratio_2k_w <= 1.75)
-                        || rho_ratio_live >= 0.35 * DELTA_VIRIAL_EDS
+                if tracker.hierarchical_merge {
+                    // Require genuine post-caustic folding or virial overdensity so cold turnaround
+                    // patches follow exact 3D Gauss-Stokes boundary volume until shell crossing.
+                    st.caustic_folded
+                        || (is_compressed
+                            && (st.folded_area_frac >= 0.15
+                                || rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS))
                 } else {
-                    rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
-                };
-                st.caustic_folded
-                    || (is_compressed && (bound_and_collapsing || st.folded_area_frac >= 0.25))
+                    let bound_and_collapsing = if sub.has_live_virial {
+                        // Energy-negative criterion 2K/|W| <= 1.75 (bound even before strict 1.0)
+                        // paired with overdensity backup for PM-softened inner halo cores.
+                        (st.phi_well_depth < 0.0
+                            && st.potential_energy_spec < 0.0
+                            && st.virial_ratio_2k_w <= 1.75)
+                            || rho_ratio_live >= 0.35 * DELTA_VIRIAL_EDS
+                    } else {
+                        rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
+                    };
+                    st.caustic_folded
+                        || (is_compressed && (bound_and_collapsing || st.folded_area_frac >= 0.25))
+                }
             } else {
                 false
             };
-            use_virial_direct[k] = was_vir || collapse_trigger;
+            let release_to_direct = tracker.hierarchical_merge
+                && evolution_mode == DomainEvolutionMode::TetpmDirect
+                && was_vir
+                && !st.caustic_folded
+                && st.folded_area_frac < 0.10
+                && sub.has_live_virial
+                && (st.potential_energy_spec >= 0.0 || st.virial_ratio_2k_w > 2.2);
+            use_virial_direct[k] = (was_vir && !release_to_direct) || collapse_trigger;
 
             let entered_virial_now =
                 evolution_mode == DomainEvolutionMode::TetpmDirect && collapse_trigger && !was_vir;
@@ -1023,11 +1626,16 @@ fn prepare_virial_and_triggers(
                     // Stage 4 physical virial equilibrium (shared by TetpmDirect and Rza2):
                     // Combine live Clausius virial ratio (2K/|W|) with triaxial dispersion isotropy
                     // f_iso = 1 - beta_aniso^2 / 3 (in [2/3, 1]).
-                    let q_vir = st.virial_ratio_2k_w.clamp(0.25, 2.0);
+                    let q_max = if tracker.hierarchical_merge { 2.5 } else { 2.0 };
+                    let q_vir = st.virial_ratio_2k_w.clamp(0.25, q_max);
                     let f_iso = (1.0 - (st.pi_aniso * st.pi_aniso) / 3.0).clamp(2.0 / 3.0, 1.0);
                     // Paper Eq. (19): a_vir = (1/2) a_turn (1/2 + q_vir/2) f_iso.
                     // `a_vir_base` is an isolated-collapse fallback, not the live turnaround scale.
-                    let a_vir = live_virial_scale_from_eq19(sub.a_turn, q_vir, f_iso);
+                    let a_vir = if tracker.hierarchical_merge {
+                        0.5 * sub.a_turn * (0.5 + 0.5 * q_vir) * f_iso
+                    } else {
+                        live_virial_scale_from_eq19(sub.a_turn, q_vir, f_iso)
+                    };
                     sub.a_vir_safe =
                         a_vir.clamp(0.35 * a_init, 1.25 * sub.a_turn.max(sub.a_vir_base * 1.5));
                     sub.omega_vir = ((2.0 * a_const_eff) / (3.0 * sub.a_vir_safe.powi(3))).sqrt();
@@ -1045,6 +1653,33 @@ fn prepare_virial_and_triggers(
 
                 if entered_virial_now {
                     sub.gate_w = (0.5 / sub.omega_vir.max(0.25)).clamp(0.15, 1.2);
+                }
+            }
+
+            // State-modulated reversible virial gate relaxation when hierarchical_merge is active:
+            if tracker.hierarchical_merge {
+                sub.use_live_gate = true;
+                let dt_step = (t_gyr - t_start_step).max(0.0);
+                let tau_dyn = (1.0 / sub.omega_vir.max(0.25)).clamp(0.15, 1.5);
+                let is_bound_live =
+                    sub.has_live_virial && st.potential_energy_spec < 0.0 && st.virial_ratio_2k_w <= 2.0;
+                let is_folded_live = st.caustic_folded || st.folded_area_frac >= 0.25;
+                let past_turn = match evolution_mode {
+                    DomainEvolutionMode::Rza2 => sub.will_collapse && t_gyr > sub.t_turn,
+                    DomainEvolutionMode::TetpmDirect => use_virial_direct[k],
+                };
+                let s_target = if !past_turn {
+                    0.0
+                } else if is_bound_live || is_folded_live {
+                    // Keep kinetic dispersion support active for bound or multi-stream folded halos
+                    // (avoiding unphysical re-collapse when merger heating raises 2K/|W| > 2).
+                    1.0
+                } else {
+                    0.0
+                };
+                if dt_step > 0.0 {
+                    let alpha = 1.0 - (-dt_step / tau_dyn).exp();
+                    sub.s_vir_live = (sub.s_vir_live + (s_target - sub.s_vir_live) * alpha).clamp(0.0, 1.0);
                 }
             }
         }
@@ -2238,6 +2873,16 @@ pub fn run_hybrid_simulation_with_snapshots(
     }
 
     let mut box_audit_rows: Vec<BoxBuchertAuditRecord> = Vec::new();
+    let mut virial_diag_rows: Vec<VirialGateDiagRecord> = Vec::new();
+    if snap_cfg.hierarchical_merge {
+        if let Some(ws) = ws_tracker.as_mut() {
+            ws.hierarchical_merge = true;
+            for sub in &mut ws.subdomains {
+                sub.use_live_gate = true;
+            }
+        }
+    }
+    let mut last_merge_a_box = 0.0_f64;
 
     for step in start_step..=max_steps {
         let (a_stop_prev, h_stop_prev) = if use_aeff_stop {
@@ -2629,6 +3274,20 @@ pub fn run_hybrid_simulation_with_snapshots(
             src_mean_virial_2k_w,
             src_mean_pi_aniso,
         });
+        if snap_cfg.virial_diag {
+            if let Some(tr) = src_tracker_opt
+                .or(ws_tracker.as_ref())
+                .or_else(|| trackers.first())
+            {
+                virial_diag_rows.push(summarize_virial_gate_diag(
+                    tr,
+                    step,
+                    diag.t_cosmic_gyr,
+                    z_curr,
+                    diag.a_d,
+                ));
+            }
+        }
 
         let a_stop_curr = if use_aeff_stop {
             src_rec_opt.map_or(diag.a_d, |r| r.a_eff)
@@ -2816,11 +3475,48 @@ pub fn run_hybrid_simulation_with_snapshots(
             );
             break;
         }
+
+        if snap_cfg.hierarchical_merge
+            && z_curr <= 4.0
+            && (last_merge_a_box <= 0.0 || (diag.a_d / last_merge_a_box).ln() >= 0.04)
+        {
+            if let Some(ws) = ws_tracker.as_mut() {
+                let n_merged = ws.try_hierarchical_merge(
+                    &sim.pos,
+                    &sim.vel,
+                    &sim.forces,
+                    &sim.last_phi_grid,
+                    &sim.poisson,
+                    diag.a_d,
+                    h_box_eff_inv_gyr,
+                    sim.h0_inv_gyr,
+                    sim.omega_m,
+                    diag.t_cosmic_gyr,
+                    snap_cfg.evolution_mode,
+                );
+                if n_merged > 0 {
+                    println!(
+                        "  [HIERARCHICAL MERGE] Step {:4} (z = {:.2}) | merged {} pairs -> {} domains (L_TB = {:.2} Mpc/h, cum={})",
+                        step,
+                        z_curr,
+                        n_merged,
+                        ws.subdomains.len(),
+                        ws.l_eff_weighted_mpch,
+                        ws.cumulative_merges
+                    );
+                }
+            }
+            last_merge_a_box = diag.a_d;
+        }
     }
 
     write_hybrid_csv_outputs(out_dir, tag, box_size, &trackers, ws_tracker.as_ref())?;
     let audit_path = out_dir.join(format!("{}_box_buchert_audit.csv", tag));
     export_box_buchert_audit_csv(&audit_path, &box_audit_rows)?;
+    if snap_cfg.virial_diag && !virial_diag_rows.is_empty() {
+        let vdiag_path = out_dir.join(format!("{}_virial_gate_diag.csv", tag));
+        export_virial_gate_diag_csv(&vdiag_path, &virial_diag_rows)?;
+    }
 
     println!("\n---------------- TWD vs CLD Summary (Final Epoch) ----------------");
     println!(
@@ -3890,5 +4586,81 @@ mod tests {
                 h_sum
             );
         }
+    }
+
+    #[test]
+    fn test_apply_hierarchical_merge_preserves_buchert_ad_hd_and_qd() {
+        let n = 8usize;
+        let box_size = 16.0_f64;
+        let n_tot = n * n * n;
+        let mut cell_basin_id = vec![0usize; n_tot];
+        // 4 domains along x (2 slices each)
+        for ix in 0..n {
+            let b = ix / 2;
+            for iy in 0..n {
+                for iz in 0..n {
+                    cell_basin_id[(ix * n + iy) * n + iz] = b;
+                }
+            }
+        }
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n,
+            box_size,
+            4,
+            cell_basin_id,
+            vec![0.25; 4],
+            vec![false, false, true, true],
+        );
+        let inputs = vec![
+            DomainInput { w_lagrangian: 0.25, i_av: -0.04, ii_av: 0.0005, iii_av: 0.0, sigma_v_kms: 10.0, l_eff_mpc: 4.0 },
+            DomainInput { w_lagrangian: 0.25, i_av: -0.02, ii_av: 0.0002, iii_av: 0.0, sigma_v_kms: 10.0, l_eff_mpc: 4.0 },
+            DomainInput { w_lagrangian: 0.25, i_av:  0.03, ii_av: 0.0003, iii_av: 0.0, sigma_v_kms: 10.0, l_eff_mpc: 4.0 },
+            DomainInput { w_lagrangian: 0.25, i_av:  0.03, ii_av: 0.0003, iii_av: 0.0, sigma_v_kms: 10.0, l_eff_mpc: 4.0 },
+        ];
+        let mut tracker = DomainTracker::new(
+            "merge_test".to_string(),
+            0,
+            bmesh,
+            &inputs,
+            0.02,
+            0.05,
+            box_size,
+        );
+        tracker.hierarchical_merge = true;
+        // Assign distinct late-time states
+        tracker.a_sub = vec![0.30, 0.45, 0.90, 0.95];
+        tracker.adot_sub = vec![-0.02, 0.03, 0.09, 0.11];
+        tracker.q_sub_gyr2 = vec![0.015, 0.008, -0.001, -0.002];
+        tracker.r_curv_sub_gyr2 = vec![0.05, 0.03, -0.04, -0.05];
+        tracker.is_virialised = vec![true, false, false, false];
+
+        let eval_global = |tr: &DomainTracker| -> (f64, f64, f64) {
+            let mut v_tot = 0.0;
+            let mut vh = 0.0;
+            for k in 0..tr.subdomains.len() {
+                let v = tr.subdomains[k].w_lag * tr.a_sub[k].powi(3);
+                v_tot += v;
+                vh += v * (tr.adot_sub[k] / tr.a_sub[k]);
+            }
+            let a_d = v_tot.cbrt();
+            let h_d = vh / v_tot;
+            let mut q_tot = 0.0;
+            for k in 0..tr.subdomains.len() {
+                let lam = tr.subdomains[k].w_lag * tr.a_sub[k].powi(3) / v_tot;
+                let hk = tr.adot_sub[k] / tr.a_sub[k];
+                q_tot += lam * tr.q_sub_gyr2[k] + 6.0 * lam * (hk - h_d).powi(2);
+            }
+            (a_d, h_d, q_tot)
+        };
+
+        let (a_before, h_before, q_before) = eval_global(&tracker);
+        tracker.apply_hierarchical_merge(&[0, 0, 1, 2], 3, 5.0, DomainEvolutionMode::Rza2);
+        let (a_after, h_after, q_after) = eval_global(&tracker);
+
+        assert!((a_after - a_before).abs() < 1e-14, "a_D jump: {} vs {}", a_before, a_after);
+        assert!((h_after - h_before).abs() < 1e-14, "H_D jump: {} vs {}", h_before, h_after);
+        assert!((q_after - q_before).abs() < 1e-14, "Q_D Buchert-Carfora jump: {} vs {}", q_before, q_after);
+        assert_eq!(tracker.subdomains.len(), 3);
+        assert_eq!(tracker.cumulative_merges, 1);
     }
 }

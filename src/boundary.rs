@@ -81,6 +81,8 @@ pub struct BasinBoundaryState {
     /// singular boundary-averaged invariants (`i_av`, `ii_av`, `iii_av`, `q_kin`) are zeroed
     /// while `pi_disp` and virial observables remain live for virial relaxation.
     pub caustic_folded: bool,
+    /// Comoving RMS gyration radius `sqrt(<|x - x_cm|^2>)` [Mpc] of domain vertices in 3D TetPM.
+    pub r_gyr_comoving: f64,
 }
 
 #[inline(always)]
@@ -475,6 +477,7 @@ impl LagrangianBoundaryMesh {
                     phi_well_depth: 0.0,
                     folded_area_frac,
                     caustic_folded,
+                    r_gyr_comoving: 0.0,
                 }
             })
             .collect()
@@ -648,6 +651,7 @@ impl LagrangianBoundaryMesh {
 
                 st.kinetic_energy_spec = k_spec;
                 st.potential_energy_spec = w_spec;
+                st.r_gyr_comoving = (x2_sum / n).sqrt();
                 st.virial_ratio_2k_w = if w_spec < -1e-24 {
                     (2.0 * k_spec / (-w_spec)).min(99.0)
                 } else {
@@ -656,6 +660,399 @@ impl LagrangianBoundaryMesh {
             });
 
         states
+    }
+
+    /// Contracts the boundary mesh according to a surjective basin remap `old_to_new[k] -> new_id`
+    /// in `0..new_n_basins`. Shared internal faces whose two sides map to the same parent domain
+    /// cancel identically in the Gauss-Stokes 2-form integral and are dropped, preserving exact
+    /// signed volume conservation to machine precision.
+    pub fn merge_basins(&mut self, old_to_new: &[usize], new_n_basins: usize) {
+        assert_eq!(old_to_new.len(), self.n_basins);
+        assert!(new_n_basins > 0 && new_n_basins <= self.n_basins);
+
+        let mut new_faces = Vec::with_capacity(self.faces.len());
+        for f in &self.faces {
+            let out_n = old_to_new[f.basin_out];
+            let in_n = old_to_new[f.basin_in];
+            if out_n != in_n {
+                new_faces.push(BoundaryFace {
+                    v: f.v,
+                    basin_out: out_n,
+                    basin_in: in_n,
+                });
+            }
+        }
+        self.faces = new_faces;
+
+        for b in &mut self.vertex_basin_id {
+            *b = old_to_new[*b];
+        }
+
+        let mut new_w = vec![0.0_f64; new_n_basins];
+        let mut new_is_void = vec![true; new_n_basins];
+        for (old_id, &new_id) in old_to_new.iter().enumerate() {
+            new_w[new_id] += self.w_lagrangian[old_id];
+            if !self.is_void[old_id] {
+                new_is_void[new_id] = false;
+            }
+        }
+        self.w_lagrangian = new_w;
+        self.is_void = new_is_void;
+        self.n_basins = new_n_basins;
+    }
+
+    /// Evaluates hierarchical domain merging candidates directly from live 3D `TetPM` gravity,
+    /// kinematics, and shared interface folding, using exact parallel-axis two-body virial
+    /// verification `(K_{A U B}, W_{A U B})` to prevent unbound filament percolation.
+    ///
+    /// Returns `Some((old_to_new, new_n_basins, n_merges))` when at least one bound merge occurs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_hierarchical_merge_map(
+        &self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: &[[f64; 3]],
+        phi_grid: &[f64],
+        poisson: &PoissonSolver3D,
+        a_box: f64,
+        h_box_inv_gyr: f64,
+        h0_inv_gyr: f64,
+        omega_m: f64,
+        eligible: &[bool],
+        q_merge_max: f64,
+        max_cluster_w_lag: f64,
+    ) -> Option<(Vec<usize>, usize, usize)> {
+        let nb = self.n_basins;
+        if nb <= 1
+            || pos.len() != vel.len()
+            || forces.len() != pos.len()
+            || phi_grid.is_empty()
+            || eligible.len() != nb
+        {
+            return None;
+        }
+
+        let l = self.box_size;
+        let inv_l = 1.0 / l;
+        let a_safe = a_box.abs().max(1e-8);
+        let a2 = a_safe * a_safe;
+        let h_a = h_box_inv_gyr * a_safe;
+        let h02_om_inv_a = (h0_inv_gyr * h0_inv_gyr) * omega_m / a_safe;
+
+        // 1. Collect interior vertices per basin (with face fallback for tiny <4-vertex basins)
+        let mut basin_verts = vec![Vec::<usize>::new(); nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            basin_verts[b_id].push(v_idx);
+        }
+        let need_face_fallback: Vec<bool> = basin_verts.iter().map(|v| v.len() < 4).collect();
+
+        let phi_vert: Vec<f64> = pos
+            .par_iter()
+            .map(|&p| poisson.interpolate_scalar_at(phi_grid, p))
+            .collect();
+
+        // 2. Build shared-interface adjacency stats between eligible neighboring basins
+        let mut adj: std::collections::HashMap<(usize, usize), [f64; 3]> =
+            std::collections::HashMap::new(); // [area_sum, folded_area_sum, phi_phys_area_sum]
+
+        for f in &self.faces {
+            let b_out = f.basin_out;
+            let b_in = f.basin_in;
+            if b_out < nb && need_face_fallback[b_out] {
+                basin_verts[b_out].extend_from_slice(&f.v);
+            }
+            if b_in < nb && need_face_fallback[b_in] {
+                basin_verts[b_in].extend_from_slice(&f.v);
+            }
+            if b_out >= nb || b_in >= nb || b_out == b_in || !eligible[b_out] || !eligible[b_in] {
+                continue;
+            }
+            let p0 = pos[f.v[0]];
+            let e1 = min_image_vec(p0, pos[f.v[1]], l, inv_l);
+            let e2 = min_image_vec(p0, pos[f.v[2]], l, inv_l);
+            let cr_x = cross(e1, e2);
+            let area_x = 0.5 * dot(cr_x, cr_x).sqrt().max(1e-18);
+
+            let q0 = self.q_lagrangian[f.v[0]];
+            let qe1 = min_image_vec(q0, self.q_lagrangian[f.v[1]], l, inv_l);
+            let qe2 = min_image_vec(q0, self.q_lagrangian[f.v[2]], l, inv_l);
+            let cr_q = cross(qe1, qe2);
+            let is_folded = dot(cr_x, cr_q) < 0.0;
+
+            let phi_face_phys =
+                ((phi_vert[f.v[0]] + phi_vert[f.v[1]] + phi_vert[f.v[2]]) / 3.0) / a2;
+
+            let key = if b_out < b_in {
+                (b_out, b_in)
+            } else {
+                (b_in, b_out)
+            };
+            let entry = adj.entry(key).or_insert([0.0; 3]);
+            entry[0] += area_x;
+            if is_folded {
+                entry[1] += area_x;
+            }
+            entry[2] += phi_face_phys * area_x;
+        }
+        if adj.is_empty() {
+            return None;
+        }
+        for (k, verts) in basin_verts.iter_mut().enumerate() {
+            if need_face_fallback[k] {
+                verts.sort_unstable();
+                verts.dedup();
+            }
+        }
+
+        // 3. Per-basin exact center-of-mass kinematics & Clausius virial moments in parallel
+        #[derive(Clone, Copy, Default)]
+        struct ClusterMoment {
+            n: f64,
+            w_lag: f64,
+            x_cm: [f64; 3],
+            u_cm: [f64; 3],
+            g_cm: [f64; 3],
+            phi_in: f64,
+            k_spec: f64,
+            w_spec: f64,
+        }
+
+        let mut moments: Vec<ClusterMoment> = (0..nb)
+            .into_par_iter()
+            .map(|k| {
+                let verts = &basin_verts[k];
+                if !eligible[k] || verts.is_empty() {
+                    return ClusterMoment {
+                        w_lag: self.w_lagrangian[k],
+                        ..Default::default()
+                    };
+                }
+                let n = verts.len() as f64;
+                let anchor = pos[verts[0]];
+                let mut dp_sum = [0.0_f64; 3];
+                let mut u_sum = [0.0_f64; 3];
+                let mut g_sum = [0.0_f64; 3];
+                let mut phi_sum = 0.0_f64;
+                for &v in verts {
+                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
+                    let u = vel[v];
+                    let g = forces[v];
+                    for d in 0..3 {
+                        dp_sum[d] += dp[d];
+                        u_sum[d] += u[d];
+                        g_sum[d] += g[d];
+                    }
+                    phi_sum += phi_vert[v];
+                }
+                let dp_cm = [dp_sum[0] / n, dp_sum[1] / n, dp_sum[2] / n];
+                let x_cm = [
+                    (anchor[0] + dp_cm[0]).rem_euclid(l),
+                    (anchor[1] + dp_cm[1]).rem_euclid(l),
+                    (anchor[2] + dp_cm[2]).rem_euclid(l),
+                ];
+                let u_cm = [u_sum[0] / n, u_sum[1] / n, u_sum[2] / n];
+                let g_cm = [g_sum[0] / n, g_sum[1] / n, g_sum[2] / n];
+                let phi_in = (phi_sum / n) / a2;
+
+                let mut k_sum = 0.0_f64;
+                let mut x_dot_g_sum = 0.0_f64;
+                let mut x2_sum = 0.0_f64;
+                for &v in verts {
+                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
+                    let dx_cm = [dp[0] - dp_cm[0], dp[1] - dp_cm[1], dp[2] - dp_cm[2]];
+                    let u = vel[v];
+                    let g = forces[v];
+                    let dv_phys = [
+                        h_a * dx_cm[0] + (u[0] - u_cm[0]) / a_safe,
+                        h_a * dx_cm[1] + (u[1] - u_cm[1]) / a_safe,
+                        h_a * dx_cm[2] + (u[2] - u_cm[2]) / a_safe,
+                    ];
+                    let dg = [g[0] - g_cm[0], g[1] - g_cm[1], g[2] - g_cm[2]];
+                    k_sum += 0.5 * dot(dv_phys, dv_phys);
+                    x_dot_g_sum += dot(dx_cm, dg);
+                    x2_sum += dot(dx_cm, dx_cm);
+                }
+                let k_spec = k_sum / n;
+                let w_pec = (x_dot_g_sum / n) / a2;
+                let w_bg = -0.5 * h02_om_inv_a * (x2_sum / n);
+                ClusterMoment {
+                    n,
+                    w_lag: self.w_lagrangian[k],
+                    x_cm,
+                    u_cm,
+                    g_cm,
+                    phi_in,
+                    k_spec,
+                    w_spec: w_pec + w_bg,
+                }
+            })
+            .collect();
+
+        // 4. Filter candidate edges by potential-well engulfment / shared-interface caustic folding
+        struct CandidateEdge {
+            a: usize,
+            b: usize,
+            phi_face: f64,
+            shared_folded: bool,
+        }
+        let mut candidates: Vec<CandidateEdge> = Vec::new();
+        for (&(a, b), &[area_sum, folded_sum, phi_area_sum]) in &adj {
+            if area_sum <= 1e-18 || moments[a].n < 1.0 || moments[b].n < 1.0 {
+                continue;
+            }
+            let phi_face = phi_area_sum / area_sum;
+            let folded_frac = folded_sum / area_sum;
+            let (lo, hi) = if moments[a].phi_in <= moments[b].phi_in {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let dx_hl = min_image_vec(moments[lo].x_cm, moments[hi].x_cm, l, inv_l);
+            let v_hl = [
+                h_a * dx_hl[0] + (moments[hi].u_cm[0] - moments[lo].u_cm[0]) / a_safe,
+                h_a * dx_hl[1] + (moments[hi].u_cm[1] - moments[lo].u_cm[1]) / a_safe,
+                h_a * dx_hl[2] + (moments[hi].u_cm[2] - moments[lo].u_cm[2]) / a_safe,
+            ];
+            let infalling = dot(dx_hl, v_hl) < 0.0;
+            let well_engulfed =
+                moments[hi].phi_in >= phi_face && moments[lo].phi_in < phi_face;
+            let shared_folded = folded_frac >= 0.25;
+
+            if (well_engulfed && (infalling || folded_frac >= 0.15)) || shared_folded {
+                candidates.push(CandidateEdge {
+                    a: lo,
+                    b: hi,
+                    phi_face,
+                    shared_folded,
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        // Merge deepest potential wells first
+        candidates.sort_by(|x, y| x.phi_face.total_cmp(&y.phi_face));
+
+        // 5. Union-Find with exact O(1) parallel-axis (K_{A U B}, W_{A U B}) binding verification
+        let mut parent: Vec<usize> = (0..nb).collect();
+        fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+
+        let max_sep_sq = (0.25 * l) * (0.25 * l);
+        let mut n_merges = 0usize;
+
+        for edge in candidates {
+            let ra = uf_find(&mut parent, edge.a);
+            let rb = uf_find(&mut parent, edge.b);
+            if ra == rb {
+                continue;
+            }
+            let ma = moments[ra];
+            let mb = moments[rb];
+            if ma.w_lag + mb.w_lag > max_cluster_w_lag {
+                continue;
+            }
+            let dx = min_image_vec(mb.x_cm, ma.x_cm, l, inv_l);
+            let dx2 = dot(dx, dx);
+            if dx2 > max_sep_sq {
+                continue;
+            }
+            let m_c = ma.n + mb.n;
+            if m_c <= 0.0 {
+                continue;
+            }
+            let mu = (ma.n * mb.n) / (m_c * m_c);
+            let v_rel = [
+                h_a * dx[0] + (ma.u_cm[0] - mb.u_cm[0]) / a_safe,
+                h_a * dx[1] + (ma.u_cm[1] - mb.u_cm[1]) / a_safe,
+                h_a * dx[2] + (ma.u_cm[2] - mb.u_cm[2]) / a_safe,
+            ];
+            let k_c = (ma.n * ma.k_spec + mb.n * mb.k_spec) / m_c + 0.5 * mu * dot(v_rel, v_rel);
+            let dg = [
+                ma.g_cm[0] - mb.g_cm[0],
+                ma.g_cm[1] - mb.g_cm[1],
+                ma.g_cm[2] - mb.g_cm[2],
+            ];
+            let w_pair = mu * (dot(dx, dg) / a2 - 0.5 * h02_om_inv_a * dx2);
+            let w_c = (ma.n * ma.w_spec + mb.n * mb.w_spec) / m_c + w_pair;
+
+            if w_c >= -1e-24 {
+                continue;
+            }
+            let q_c = 2.0 * k_c / (-w_c);
+            let q_a = if ma.w_spec < -1e-24 {
+                (2.0 * ma.k_spec / (-ma.w_spec)).min(99.0)
+            } else {
+                99.0
+            };
+            let q_b = if mb.w_spec < -1e-24 {
+                (2.0 * mb.k_spec / (-mb.w_spec)).min(99.0)
+            } else {
+                99.0
+            };
+            let bound_ok = q_c <= q_merge_max
+                || (edge.shared_folded && q_c <= 2.5 && q_c < q_a.max(q_b));
+            if !bound_ok {
+                continue;
+            }
+
+            // Accept merge: keep deeper potential well as representative
+            let (root, child) = if ma.phi_in <= mb.phi_in {
+                (ra, rb)
+            } else {
+                (rb, ra)
+            };
+            parent[child] = root;
+            let frac_a = ma.n / m_c;
+            let frac_b = mb.n / m_c;
+            let x_cm_c = [
+                (mb.x_cm[0] + frac_a * dx[0]).rem_euclid(l),
+                (mb.x_cm[1] + frac_a * dx[1]).rem_euclid(l),
+                (mb.x_cm[2] + frac_a * dx[2]).rem_euclid(l),
+            ];
+            moments[root] = ClusterMoment {
+                n: m_c,
+                w_lag: ma.w_lag + mb.w_lag,
+                x_cm: x_cm_c,
+                u_cm: [
+                    frac_a * ma.u_cm[0] + frac_b * mb.u_cm[0],
+                    frac_a * ma.u_cm[1] + frac_b * mb.u_cm[1],
+                    frac_a * ma.u_cm[2] + frac_b * mb.u_cm[2],
+                ],
+                g_cm: [
+                    frac_a * ma.g_cm[0] + frac_b * mb.g_cm[0],
+                    frac_a * ma.g_cm[1] + frac_b * mb.g_cm[1],
+                    frac_a * ma.g_cm[2] + frac_b * mb.g_cm[2],
+                ],
+                phi_in: frac_a * ma.phi_in + frac_b * mb.phi_in,
+                k_spec: k_c,
+                w_spec: w_c,
+            };
+            n_merges += 1;
+        }
+
+        if n_merges == 0 {
+            return None;
+        }
+
+        // 6. Compact cluster roots into contiguous 0..new_n_basins
+        let mut root_to_new = vec![usize::MAX; nb];
+        let mut new_n = 0usize;
+        let mut old_to_new = vec![0usize; nb];
+        for k in 0..nb {
+            let r = uf_find(&mut parent, k);
+            if root_to_new[r] == usize::MAX {
+                root_to_new[r] = new_n;
+                new_n += 1;
+            }
+            old_to_new[k] = root_to_new[r];
+        }
+        Some((old_to_new, new_n, n_merges))
     }
 }
 
@@ -1064,5 +1461,103 @@ mod tests {
             st_vir[1].pi_disp,
             st_vir[1].virial_ratio_2k_w
         );
+    }
+
+    #[test]
+    fn test_merge_basins_preserves_stokes_volume_to_machine_precision() {
+        let n_grid = 12usize;
+        let box_size = 10.0_f64;
+        let two_pi = 2.0 * PI / box_size;
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let n_tot = n_grid * n_grid * n_grid;
+        for idx in 0..n_tot {
+            let x = sheet.x[idx];
+            let y = sheet.y[idx];
+            let z = sheet.z[idx];
+            // Large nonlinear displacement with folded tetrahedra
+            let dx = 0.65 * (two_pi * x + two_pi * y).sin();
+            let dy = 0.55 * (two_pi * y - two_pi * z).cos();
+            let dz = 0.60 * (two_pi * z + two_pi * x).sin();
+            sheet.x[idx] = (x + dx).rem_euclid(box_size);
+            sheet.y[idx] = (y + dy).rem_euclid(box_size);
+            sheet.z[idx] = (z + dz).rem_euclid(box_size);
+            sheet.vx[idx] = 10.0 * (two_pi * x).sin();
+            sheet.vy[idx] = -8.0 * (two_pi * y).cos();
+            sheet.vz[idx] = 12.0 * (two_pi * z).sin();
+        }
+        let mut cell_basin_id = vec![0usize; n_tot];
+        let mut counts = vec![0usize; 8];
+        for ix in 0..n_grid {
+            let bx = if ix < n_grid / 2 { 0 } else { 1 };
+            for iy in 0..n_grid {
+                let by = if iy < n_grid / 2 { 0 } else { 1 };
+                for iz in 0..n_grid {
+                    let bz = if iz < n_grid / 2 { 0 } else { 1 };
+                    let b = bx * 4 + by * 2 + bz;
+                    cell_basin_id[idx3d(ix, iy, iz, n_grid)] = b;
+                    counts[b] += 1;
+                }
+            }
+        }
+        let w_lag: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+        let mut bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            8,
+            cell_basin_id,
+            w_lag,
+            vec![false, false, false, false, true, true, true, true],
+        );
+        let nb_old = bmesh.n_basins;
+        assert_eq!(nb_old, 8);
+
+        let pos: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.vx[i], sheet.vy[i], sheet.vz[i]]).collect();
+        let before = bmesh.evaluate_basins_tetpm(&pos, &vel, 1.0);
+
+        // Merge pairs (0,1) and (2,3) while keeping remaining basins distinct
+        let mut old_to_new = vec![0usize; nb_old];
+        let mut next_id = 0usize;
+        for k in 0..nb_old {
+            old_to_new[k] = match k {
+                0 | 1 => 0,
+                2 | 3 => 1,
+                _ => {
+                    if next_id < 2 {
+                        next_id = 2;
+                    }
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                }
+            };
+        }
+        let new_n = next_id.max(2);
+        let mut expected_v_raw = vec![0.0_f64; new_n];
+        for (k, st) in before.iter().enumerate() {
+            expected_v_raw[old_to_new[k]] += st.v_raw_signed;
+        }
+
+        bmesh.merge_basins(&old_to_new, new_n);
+        let after = bmesh.evaluate_basins_tetpm(&pos, &vel, 1.0);
+
+        let v_box = box_size.powi(3);
+        let sum_after: f64 = after.iter().map(|s| s.v_raw_signed).sum();
+        assert!(
+            ((sum_after - v_box) / v_box).abs() < 1e-13,
+            "Total torus Stokes volume drifted after merge: rel_err={}",
+            (sum_after - v_box) / v_box
+        );
+        for c in 0..new_n {
+            let err = (after[c].v_raw_signed - expected_v_raw[c]).abs() / v_box;
+            assert!(
+                err < 1e-13,
+                "Merged basin {} Stokes volume mismatch: after={} expected={}",
+                c,
+                after[c].v_raw_signed,
+                expected_v_raw[c]
+            );
+        }
     }
 }
