@@ -678,7 +678,7 @@ impl DomainTracker {
             for &k in members {
                 let s = &self.subdomains[k];
                 let wk = s.w_lag;
-                let ak = self.a_sub[k].max(0.5 * a_init);
+                let ak = self.a_sub[k].max(1e-8);
                 let vk = wk * ak * ak * ak;
                 let hk = self.adot_sub[k] / ak;
                 w_c += wk;
@@ -716,7 +716,7 @@ impl DomainTracker {
             }
 
             let inv_wc = 1.0 / w_c.max(1e-30);
-            let a_c = (v_rel_c * inv_wc).cbrt().max(0.5 * a_init);
+            let a_c = (v_rel_c * inv_wc).cbrt().max(1e-8);
             let h_c = vh_sum / v_rel_c.max(1e-30);
             let adot_c = a_c * h_c;
 
@@ -726,7 +726,7 @@ impl DomainTracker {
             let mut v_shear_sum = 0.0_f64;
             for &k in members {
                 let wk = self.subdomains[k].w_lag;
-                let ak = self.a_sub[k].max(0.5 * a_init);
+                let ak = self.a_sub[k].max(1e-8);
                 let vk = wk * ak * ak * ak;
                 let hk = self.adot_sub[k] / ak;
                 let dh = hk - h_c;
@@ -1646,12 +1646,26 @@ fn evolve_subdomain_ode(
         let mut h_step = ((t_end - t_start) * 0.25).max(1e-5);
         let rtol = 1e-8;
         let atol = 1e-11;
+        const MAX_SUBSTEPS: usize = 4096;
+        let mut n_substeps = 0usize;
 
-        while t_c < t_end {
+        while t_c < t_end && n_substeps < MAX_SUBSTEPS {
+            n_substeps += 1;
             if t_c + h_step > t_end {
                 h_step = t_end - t_c;
             }
             let (y_next, err) = rkf45_step(t_c, y_curr, h_step, &rhs);
+            let finite_ok = y_next[0].is_finite()
+                && y_next[1].is_finite()
+                && err[0].is_finite()
+                && err[1].is_finite();
+            if !finite_ok {
+                h_step *= 0.25;
+                if !h_step.is_finite() || h_step <= 1e-10 {
+                    break;
+                }
+                continue;
+            }
             let scale0 = atol + rtol * y_curr[0].abs().max(y_next[0].abs());
             let scale1 = atol + rtol * y_curr[1].abs().max(y_next[1].abs());
             let err_norm = (err[0] / scale0).max(err[1] / scale1);
@@ -1882,11 +1896,12 @@ fn prepare_virial_and_triggers(
                     DomainEvolutionMode::Rza2 => sub.will_collapse && t_gyr > sub.t_turn,
                     DomainEvolutionMode::TetpmDirect => use_virial_direct[k],
                 };
+                let is_compressed_core = tracker.a_sub[k] <= 0.85 * sub.a_vir_safe;
                 let s_target = if !past_turn {
                     0.0
-                } else if is_bound_live || is_folded_live {
-                    // Keep kinetic dispersion support active for bound or multi-stream folded halos
-                    // (avoiding unphysical re-collapse when merger heating raises 2K/|W| > 2).
+                } else if is_bound_live || is_folded_live || is_compressed_core {
+                    // Keep kinetic dispersion support active for bound, caustic-folded, or already-compressed
+                    // halo cores so tidal W > 0 perturbations cannot collapse the ODE down to the 1e-8 floor.
                     1.0
                 } else {
                     0.0
