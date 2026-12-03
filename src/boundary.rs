@@ -116,6 +116,48 @@ fn dot(u: [f64; 3], v: [f64; 3]) -> f64 {
     u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
 }
 
+/// Exact periodic center of mass on T^3 via Bai & Breen (2008) circular mean
+/// followed by one minimum-image linear refinement pass so that `sum_v (x_v - x_cm) = 0`
+/// to machine precision (preserving exact Steiner parallel-axis identities without anchor-edge wrap bias).
+#[inline]
+fn periodic_mean_point(verts: &[usize], coords: &[[f64; 3]], l: f64) -> [f64; 3] {
+    if verts.is_empty() {
+        return [0.0; 3];
+    }
+    let inv_l = 1.0 / l;
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let to_rad = two_pi * inv_l;
+    let to_mpc = l / two_pi;
+    let mut cos_sum = [0.0_f64; 3];
+    let mut sin_sum = [0.0_f64; 3];
+    for &v in verts {
+        let p = coords[v];
+        for d in 0..3 {
+            let (s, c) = (p[d] * to_rad).sin_cos();
+            sin_sum[d] += s;
+            cos_sum[d] += c;
+        }
+    }
+    let mut cm_circ = [0.0_f64; 3];
+    for d in 0..3 {
+        let angle = sin_sum[d].atan2(cos_sum[d]).rem_euclid(two_pi);
+        cm_circ[d] = (angle * to_mpc).rem_euclid(l);
+    }
+    let mut dx_sum = [0.0_f64; 3];
+    for &v in verts {
+        let dp = min_image_vec(cm_circ, coords[v], l, inv_l);
+        for d in 0..3 {
+            dx_sum[d] += dp[d];
+        }
+    }
+    let inv_n = 1.0 / (verts.len() as f64);
+    [
+        (cm_circ[0] + dx_sum[0] * inv_n).rem_euclid(l),
+        (cm_circ[1] + dx_sum[1] * inv_n).rem_euclid(l),
+        (cm_circ[2] + dx_sum[2] * inv_n).rem_euclid(l),
+    ]
+}
+
 impl LagrangianBoundaryMesh {
     /// Builds the boundary mesh for an arbitrary cell-to-domain assignment `cell_basin_id`.
     pub fn from_cell_partition(
@@ -577,20 +619,17 @@ impl LagrangianBoundaryMesh {
                     return;
                 }
                 let n = verts.len() as f64;
-                let anchor = pos[verts[0]];
+                let x_cm = periodic_mean_point(verts, pos, l);
 
-                let mut dp_sum = [0.0_f64; 3];
                 let mut u_sum = [0.0_f64; 3];
                 let mut g_sum = [0.0_f64; 3];
                 let mut phi_sum = 0.0_f64;
                 let mut v_stat = [0.0_f64; 10];
 
                 for &v in verts {
-                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
                     for d in 0..3 {
-                        dp_sum[d] += dp[d];
                         u_sum[d] += u[d];
                         g_sum[d] += g[d];
                     }
@@ -607,7 +646,6 @@ impl LagrangianBoundaryMesh {
                     v_stat[9] += u[2] * u[2];
                 }
 
-                let dp_cm = [dp_sum[0] / n, dp_sum[1] / n, dp_sum[2] / n];
                 let u_cm = [u_sum[0] / n, u_sum[1] / n, u_sum[2] / n];
                 let g_cm = [g_sum[0] / n, g_sum[1] / n, g_sum[2] / n];
                 let phi_in_mean = phi_sum / n;
@@ -628,8 +666,7 @@ impl LagrangianBoundaryMesh {
                 let mut x2_sum = 0.0_f64;
 
                 for &v in verts {
-                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
-                    let dx_cm = [dp[0] - dp_cm[0], dp[1] - dp_cm[1], dp[2] - dp_cm[2]];
+                    let dx_cm = min_image_vec(x_cm, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
                     let dv_phys = [
@@ -699,6 +736,120 @@ impl LagrangianBoundaryMesh {
         self.w_lagrangian = new_w;
         self.is_void = new_is_void;
         self.n_basins = new_n_basins;
+    }
+
+    /// Computes exact initial comoving Lagrangian RMS gyration radius
+    /// `sqrt(<|q - q_cm|^2>)` [Mpc] for every current basin directly from `q_lagrangian`
+    /// (matching the vertex fallback for tiny `< 4`-vertex basins used in `evaluate_basins_tetpm_with_virial`),
+    /// using O(n_basins) auxiliary memory so it remains lightweight even on 512^3 grids.
+    /// Prevents `ratio_agyr_aode` from artificially resetting to 1.0 after hierarchical merges.
+    pub fn lagrangian_gyration_radii(&self) -> Vec<f64> {
+        let nb = self.n_basins;
+        if nb == 0 || self.q_lagrangian.is_empty() {
+            return vec![0.0; nb];
+        }
+        let l = self.box_size;
+        let inv_l = 1.0 / l;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let to_rad = two_pi * inv_l;
+        let to_mpc = l / two_pi;
+
+        // Pass 1: Bai & Breen circular mean in O(nb) memory
+        let mut counts = vec![0usize; nb];
+        let mut cos_sum = vec![[0.0_f64; 3]; nb];
+        let mut sin_sum = vec![[0.0_f64; 3]; nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            if b_id < nb {
+                counts[b_id] += 1;
+                let p = self.q_lagrangian[v_idx];
+                for d in 0..3 {
+                    let (s, c) = (p[d] * to_rad).sin_cos();
+                    sin_sum[b_id][d] += s;
+                    cos_sum[b_id][d] += c;
+                }
+            }
+        }
+        let mut cm_circ = vec![[0.0_f64; 3]; nb];
+        for k in 0..nb {
+            if counts[k] >= 4 {
+                for d in 0..3 {
+                    let angle = sin_sum[k][d].atan2(cos_sum[k][d]).rem_euclid(two_pi);
+                    cm_circ[k][d] = (angle * to_mpc).rem_euclid(l);
+                }
+            }
+        }
+
+        // Pass 2: exact minimum-image linear refinement around circular mean
+        let mut dx_sum = vec![[0.0_f64; 3]; nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            if b_id < nb && counts[b_id] >= 4 {
+                let dp = min_image_vec(cm_circ[b_id], self.q_lagrangian[v_idx], l, inv_l);
+                for d in 0..3 {
+                    dx_sum[b_id][d] += dp[d];
+                }
+            }
+        }
+        let mut q_cm = vec![[0.0_f64; 3]; nb];
+        for k in 0..nb {
+            if counts[k] >= 4 {
+                let inv_n = 1.0 / (counts[k] as f64);
+                for d in 0..3 {
+                    q_cm[k][d] = (cm_circ[k][d] + dx_sum[k][d] * inv_n).rem_euclid(l);
+                }
+            }
+        }
+
+        // Pass 3: exact RMS gyration radius around refined periodic CM
+        let mut q2_sum = vec![0.0_f64; nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            if b_id < nb && counts[b_id] >= 4 {
+                let dq = min_image_vec(q_cm[b_id], self.q_lagrangian[v_idx], l, inv_l);
+                q2_sum[b_id] += dot(dq, dq);
+            }
+        }
+        let mut radii = vec![0.0_f64; nb];
+        for k in 0..nb {
+            if counts[k] >= 4 {
+                radii[k] = (q2_sum[k] / (counts[k] as f64)).sqrt();
+            }
+        }
+
+        // Handle tiny (< 4-vertex) basins with the exact same face-vertex fallback as virial evaluation
+        let need_fallback: Vec<bool> = counts.iter().map(|&c| c < 4).collect();
+        if need_fallback.iter().any(|&f| f) {
+            let mut small_verts = vec![Vec::<usize>::new(); nb];
+            for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+                if b_id < nb && need_fallback[b_id] {
+                    small_verts[b_id].push(v_idx);
+                }
+            }
+            for f in &self.faces {
+                for b in [f.basin_out, f.basin_in] {
+                    if b < nb && need_fallback[b] {
+                        small_verts[b].extend_from_slice(&f.v);
+                    }
+                }
+            }
+            for k in 0..nb {
+                if !need_fallback[k] {
+                    continue;
+                }
+                let verts = &mut small_verts[k];
+                verts.sort_unstable();
+                verts.dedup();
+                if verts.len() < 2 {
+                    continue;
+                }
+                let cm = periodic_mean_point(verts, &self.q_lagrangian, l);
+                let mut sum_sq = 0.0_f64;
+                for &v in verts.iter() {
+                    let dq = min_image_vec(cm, self.q_lagrangian[v], l, inv_l);
+                    sum_sq += dot(dq, dq);
+                }
+                radii[k] = (sum_sq / (verts.len() as f64)).sqrt();
+            }
+        }
+        radii
     }
 
     /// Evaluates hierarchical domain merging candidates directly from live 3D `TetPM` gravity,
@@ -804,10 +955,10 @@ impl LagrangianBoundaryMesh {
             }
         }
 
-        // 3. Per-basin exact center-of-mass kinematics & Clausius virial moments in parallel
+        // 3. Per-basin exact periodic center-of-mass kinematics & Clausius virial moments in parallel
         #[derive(Clone, Copy, Default)]
         struct ClusterMoment {
-            n: f64,
+            has_verts: bool,
             w_lag: f64,
             x_cm: [f64; 3],
             u_cm: [f64; 3],
@@ -815,6 +966,7 @@ impl LagrangianBoundaryMesh {
             phi_in: f64,
             k_spec: f64,
             w_spec: f64,
+            r_gyr_sq: f64,
         }
 
         let mut moments: Vec<ClusterMoment> = (0..nb)
@@ -828,28 +980,20 @@ impl LagrangianBoundaryMesh {
                     };
                 }
                 let n = verts.len() as f64;
-                let anchor = pos[verts[0]];
-                let mut dp_sum = [0.0_f64; 3];
+                let x_cm = periodic_mean_point(verts, pos, l);
+
                 let mut u_sum = [0.0_f64; 3];
                 let mut g_sum = [0.0_f64; 3];
                 let mut phi_sum = 0.0_f64;
                 for &v in verts {
-                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
                     for d in 0..3 {
-                        dp_sum[d] += dp[d];
                         u_sum[d] += u[d];
                         g_sum[d] += g[d];
                     }
                     phi_sum += phi_vert[v];
                 }
-                let dp_cm = [dp_sum[0] / n, dp_sum[1] / n, dp_sum[2] / n];
-                let x_cm = [
-                    (anchor[0] + dp_cm[0]).rem_euclid(l),
-                    (anchor[1] + dp_cm[1]).rem_euclid(l),
-                    (anchor[2] + dp_cm[2]).rem_euclid(l),
-                ];
                 let u_cm = [u_sum[0] / n, u_sum[1] / n, u_sum[2] / n];
                 let g_cm = [g_sum[0] / n, g_sum[1] / n, g_sum[2] / n];
                 let phi_in = (phi_sum / n) / a2;
@@ -858,8 +1002,7 @@ impl LagrangianBoundaryMesh {
                 let mut x_dot_g_sum = 0.0_f64;
                 let mut x2_sum = 0.0_f64;
                 for &v in verts {
-                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
-                    let dx_cm = [dp[0] - dp_cm[0], dp[1] - dp_cm[1], dp[2] - dp_cm[2]];
+                    let dx_cm = min_image_vec(x_cm, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
                     let dv_phys = [
@@ -872,11 +1015,12 @@ impl LagrangianBoundaryMesh {
                     x_dot_g_sum += dot(dx_cm, dg);
                     x2_sum += dot(dx_cm, dx_cm);
                 }
+                let r_gyr_sq = x2_sum / n;
                 let k_spec = k_sum / n;
                 let w_pec = (x_dot_g_sum / n) / a2;
-                let w_bg = -0.5 * h02_om_inv_a * (x2_sum / n);
+                let w_bg = -0.5 * h02_om_inv_a * r_gyr_sq;
                 ClusterMoment {
-                    n,
+                    has_verts: true,
                     w_lag: self.w_lagrangian[k],
                     x_cm,
                     u_cm,
@@ -884,6 +1028,7 @@ impl LagrangianBoundaryMesh {
                     phi_in,
                     k_spec,
                     w_spec: w_pec + w_bg,
+                    r_gyr_sq,
                 }
             })
             .collect();
@@ -893,11 +1038,10 @@ impl LagrangianBoundaryMesh {
             a: usize,
             b: usize,
             phi_face: f64,
-            shared_folded: bool,
         }
         let mut candidates: Vec<CandidateEdge> = Vec::new();
         for (&(a, b), &[area_sum, folded_sum, phi_area_sum]) in &adj {
-            if area_sum <= 1e-18 || moments[a].n < 1.0 || moments[b].n < 1.0 {
+            if area_sum <= 1e-18 || !moments[a].has_verts || !moments[b].has_verts {
                 continue;
             }
             let phi_face = phi_area_sum / area_sum;
@@ -923,7 +1067,6 @@ impl LagrangianBoundaryMesh {
                     a: lo,
                     b: hi,
                     phi_face,
-                    shared_folded,
                 });
             }
         }
@@ -934,6 +1077,7 @@ impl LagrangianBoundaryMesh {
         candidates.sort_by(|x, y| x.phi_face.total_cmp(&y.phi_face));
 
         // 5. Union-Find with exact O(1) parallel-axis (K_{A U B}, W_{A U B}) binding verification
+        // weighted by exact conserved Lagrangian mass `w_lag` (eliminating boundary-vertex double counting)
         let mut parent: Vec<usize> = (0..nb).collect();
         fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
             while parent[x] != x {
@@ -944,6 +1088,8 @@ impl LagrangianBoundaryMesh {
         }
 
         let max_sep_sq = (0.25 * l) * (0.25 * l);
+        let max_rgyr_sq = (0.22 * l) * (0.22 * l); // prevents periodic self-wrapping on T^3
+        let q_bound_cap = q_merge_max.min(2.0); // strictly bound: E = K + W <= 0
         let mut n_merges = 0usize;
 
         for edge in candidates {
@@ -954,7 +1100,8 @@ impl LagrangianBoundaryMesh {
             }
             let ma = moments[ra];
             let mb = moments[rb];
-            if ma.w_lag + mb.w_lag > max_cluster_w_lag {
+            let m_c = ma.w_lag + mb.w_lag;
+            if m_c <= 0.0 || m_c > max_cluster_w_lag {
                 continue;
             }
             let dx = min_image_vec(mb.x_cm, ma.x_cm, l, inv_l);
@@ -962,42 +1109,35 @@ impl LagrangianBoundaryMesh {
             if dx2 > max_sep_sq {
                 continue;
             }
-            let m_c = ma.n + mb.n;
-            if m_c <= 0.0 {
+            let frac_a = ma.w_lag / m_c;
+            let frac_b = mb.w_lag / m_c;
+            let mu = frac_a * frac_b;
+
+            // Parallel-axis gyration radius check against periodic wrap-around
+            let r_gyr_sq_c = frac_a * ma.r_gyr_sq + frac_b * mb.r_gyr_sq + mu * dx2;
+            if r_gyr_sq_c > max_rgyr_sq {
                 continue;
             }
-            let mu = (ma.n * mb.n) / (m_c * m_c);
+
             let v_rel = [
                 h_a * dx[0] + (ma.u_cm[0] - mb.u_cm[0]) / a_safe,
                 h_a * dx[1] + (ma.u_cm[1] - mb.u_cm[1]) / a_safe,
                 h_a * dx[2] + (ma.u_cm[2] - mb.u_cm[2]) / a_safe,
             ];
-            let k_c = (ma.n * ma.k_spec + mb.n * mb.k_spec) / m_c + 0.5 * mu * dot(v_rel, v_rel);
+            let k_c = frac_a * ma.k_spec + frac_b * mb.k_spec + 0.5 * mu * dot(v_rel, v_rel);
             let dg = [
                 ma.g_cm[0] - mb.g_cm[0],
                 ma.g_cm[1] - mb.g_cm[1],
                 ma.g_cm[2] - mb.g_cm[2],
             ];
             let w_pair = mu * (dot(dx, dg) / a2 - 0.5 * h02_om_inv_a * dx2);
-            let w_c = (ma.n * ma.w_spec + mb.n * mb.w_spec) / m_c + w_pair;
+            let w_c = frac_a * ma.w_spec + frac_b * mb.w_spec + w_pair;
 
             if w_c >= -1e-24 {
                 continue;
             }
             let q_c = 2.0 * k_c / (-w_c);
-            let q_a = if ma.w_spec < -1e-24 {
-                (2.0 * ma.k_spec / (-ma.w_spec)).min(99.0)
-            } else {
-                99.0
-            };
-            let q_b = if mb.w_spec < -1e-24 {
-                (2.0 * mb.k_spec / (-mb.w_spec)).min(99.0)
-            } else {
-                99.0
-            };
-            let bound_ok = q_c <= q_merge_max
-                || (edge.shared_folded && q_c <= 2.5 && q_c < q_a.max(q_b));
-            if !bound_ok {
+            if q_c > q_bound_cap {
                 continue;
             }
 
@@ -1008,16 +1148,14 @@ impl LagrangianBoundaryMesh {
                 (rb, ra)
             };
             parent[child] = root;
-            let frac_a = ma.n / m_c;
-            let frac_b = mb.n / m_c;
             let x_cm_c = [
                 (mb.x_cm[0] + frac_a * dx[0]).rem_euclid(l),
                 (mb.x_cm[1] + frac_a * dx[1]).rem_euclid(l),
                 (mb.x_cm[2] + frac_a * dx[2]).rem_euclid(l),
             ];
             moments[root] = ClusterMoment {
-                n: m_c,
-                w_lag: ma.w_lag + mb.w_lag,
+                has_verts: true,
+                w_lag: m_c,
                 x_cm: x_cm_c,
                 u_cm: [
                     frac_a * ma.u_cm[0] + frac_b * mb.u_cm[0],
@@ -1032,6 +1170,7 @@ impl LagrangianBoundaryMesh {
                 phi_in: frac_a * ma.phi_in + frac_b * mb.phi_in,
                 k_spec: k_c,
                 w_spec: w_c,
+                r_gyr_sq: r_gyr_sq_c,
             };
             n_merges += 1;
         }
@@ -1559,5 +1698,23 @@ mod tests {
                 expected_v_raw[c]
             );
         }
+
+        // Verify periodic_mean_point & lagrangian_gyration_radii across T^3 boundary wrap
+        let wrapped_coords = vec![
+            [0.2, 5.0, 5.0],
+            [9.8, 5.0, 5.0],
+            [0.1, 5.2, 4.8],
+            [9.9, 4.8, 5.2],
+        ];
+        let cm = periodic_mean_point(&[0, 1, 2, 3], &wrapped_coords, box_size);
+        let err_x = min_image_vec([0.0, 5.0, 5.0], cm, box_size, 1.0 / box_size);
+        assert!(
+            dot(err_x, err_x).sqrt() < 1e-13,
+            "Periodic CM failed across T^3 wrap: got {:?}",
+            cm
+        );
+        let radii = bmesh.lagrangian_gyration_radii();
+        assert_eq!(radii.len(), new_n);
+        assert!(radii.iter().all(|&r| r > 0.0 && r < 0.5 * box_size));
     }
 }

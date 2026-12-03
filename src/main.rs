@@ -1678,9 +1678,21 @@ struct SnapCliArgs {
     #[arg(long = "virial-diag", default_value_t = false)]
     virial_diag: bool,
 
-    /// Enable Stokes-preserving hierarchical domain merging + state-aware virial gate for z <= 4
+    /// Enable Stokes-preserving hierarchical domain merging for z <= 4
     #[arg(long = "hierarchical-merge", default_value_t = false)]
     hierarchical_merge: bool,
+
+    /// Enable reversible state-modulated virial gate `s_vir_live`
+    #[arg(long = "live-virial-gate", default_value_t = false)]
+    live_virial_gate: bool,
+
+    /// Virial relaxation damping coefficient (2.0 = critical zeta=1.0, 1.0 = underdamped zeta=0.5)
+    #[arg(long = "virial-damp-coeff", default_value_t = 2.0)]
+    virial_damp_coeff: f64,
+
+    /// Upper clamp for live Clausius ratio 2K/|W| in Eq. (19)
+    #[arg(long = "virial-q-max", default_value_t = 2.0)]
+    virial_q_max: f64,
 }
 
 impl SnapCliArgs {
@@ -1711,6 +1723,9 @@ impl SnapCliArgs {
             backreaction_estimator: self.backreaction_estimator.into(),
             virial_diag: self.virial_diag,
             hierarchical_merge: self.hierarchical_merge,
+            live_virial_gate: self.live_virial_gate,
+            virial_damp_coeff: self.virial_damp_coeff,
+            virial_q_max: self.virial_q_max,
         }
     }
 }
