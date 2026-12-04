@@ -1623,12 +1623,20 @@ fn evolve_subdomain_ode(
                 }
             }
             SubdomainOdeKind::DirectPostCollapseVirial { a_const_lag } => {
-                let s_vir = if sub.use_live_gate {
+                let s_gate = if sub.use_live_gate {
                     sub.s_vir_live.clamp(0.0, 1.0)
                 } else {
                     let u = ((t - sub.t_gate) / sub.gate_w.max(0.05)).clamp(0.0, 1.0);
                     u * u * (3.0 - 2.0 * u)
                 };
+                // Ensure deeply compressed halo cores receive dispersion support immediately
+                // so a_k cannot plunge below the virial floor while gate_w ramps up.
+                let s_comp = if sub.a_vir_safe > 1e-8 {
+                    ((0.8 * sub.a_vir_safe - y[0]) / (0.4 * sub.a_vir_safe)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let s_vir = s_gate.max(s_comp);
                 let a_val = y[0].max(0.2 * sub.a_vir_safe).max(1e-6);
                 let p_disp_term =
                     s_vir * a_const_lag * (sub.a_vir_safe * sub.a_vir_safe) / a_val.powi(4);
@@ -1686,9 +1694,17 @@ fn evolve_subdomain_ode(
         }
     }
 
-    let a_k = y_curr[0].max(1e-8);
-    let adot_k = y_curr[1];
-    let addot_k = rhs(t_end, y_curr)[1];
+    let a_min_out = match kind {
+        SubdomainOdeKind::DirectPostCollapseVirial { .. } => (0.2 * sub.a_vir_safe).max(1e-6),
+        SubdomainOdeKind::Rza2WithVirialGate => 1e-8,
+    };
+    let a_k = y_curr[0].max(a_min_out);
+    let adot_k = if y_curr[0] <= a_min_out && y_curr[1] < 0.0 {
+        0.0
+    } else {
+        y_curr[1]
+    };
+    let addot_k = rhs(t_end, [a_k, adot_k])[1];
     (a_k, adot_k, addot_k)
 }
 
@@ -1774,6 +1790,7 @@ fn prepare_virial_and_triggers(
                         rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
                     };
                     st.caustic_folded
+                        || st.v_raw_signed <= 1e-2 * v_lag
                         || (is_compressed && (bound_and_collapsing || st.folded_area_frac >= 0.25))
                 }
             } else {
@@ -2813,6 +2830,23 @@ pub fn run_hybrid_simulation_with_snapshots(
                 loaded.sim.cosmology_mode, snap_cfg.cosmology_mode
             );
         }
+        if loaded.sim.cosmology_mode == CosmologyMode::Backreaction
+            && snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect
+        {
+            if let Some(src_tracker) = select_source_tracker(
+                &trackers,
+                ws_tracker.as_ref(),
+                loaded.sim.cosmology_mode,
+                snap_cfg.backreaction_source,
+            ) {
+                loaded.sim.update_local_curvature_fields(
+                    &src_tracker.boundary_mesh.vertex_basin_id,
+                    &src_tracker.a_sub,
+                    &src_tracker.r_curv_sub_gyr2,
+                );
+                loaded.sim.recompute_forces();
+            }
+        }
         let z_restored = ((1.0 / loaded.sim.a_d.max(1e-8)) - 1.0).max(0.0);
         for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
             if zt >= z_restored - 1e-4 {
@@ -3030,9 +3064,25 @@ pub fn run_hybrid_simulation_with_snapshots(
                     sim_init.q_a2_integral = q_a2_phase1;
                     sim_init.q_prev = q_last;
                     sim_init.q_feedback_gyr2 = q_last;
+                    if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
+                        sim_init.update_local_curvature_fields(
+                            &src_tracker.boundary_mesh.vertex_basin_id,
+                            &src_tracker.a_sub,
+                            &src_tracker.r_curv_sub_gyr2,
+                        );
+                        sim_init.recompute_forces();
+                    }
                     println!(
-                        "  [BACKREACTION HANDOVER] Seeded from {} ({:?}): I_Q(z_switch) = {:+.3e}, Q_fb = {:+.3e} Gyr^-2",
-                        src_tracker.label, snap_cfg.backreaction_estimator, q_a2_phase1, q_last
+                        "  [BACKREACTION HANDOVER] Seeded from {} ({:?}): I_Q(z_switch) = {:+.3e}, Q_fb = {:+.3e} Gyr^-2{}",
+                        src_tracker.label,
+                        snap_cfg.backreaction_estimator,
+                        q_a2_phase1,
+                        q_last,
+                        if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
+                            " | local domain curvature coupling ENABLED"
+                        } else {
+                            ""
+                        }
                     );
                 }
             }
@@ -3402,6 +3452,13 @@ pub fn run_hybrid_simulation_with_snapshots(
             let q_final = extract_backreaction_q(src_rec, snap_cfg.backreaction_estimator);
             let (h_ref, iq_ref, om_m_ref, om_r_ref, om_q_ref) =
                 sim.refine_backreaction_step(q_final);
+            if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
+                sim.update_local_curvature_fields(
+                    &src_tracker.boundary_mesh.vertex_basin_id,
+                    &src_tracker.a_sub,
+                    &src_tracker.r_curv_sub_gyr2,
+                );
+            }
             h_sync = h_ref;
             (h_sync, iq_ref, om_m_ref, om_r_ref, om_q_ref, q_final)
         } else {
@@ -5119,5 +5176,434 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_ltb_two_domain_local_curvature_void_and_overdensity() {
+        let n_grid = 16usize;
+        let box_size = 64.0_f64;
+        let h0 = 70.0 * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.05_f64;
+        let t_init = t_eds_from_a(a_init, t1_gyr);
+        let k = 2.0 * std::f64::consts::PI / box_size;
+        let half_l = 0.5 * box_size;
+
+        // 3D isotropic LTB-like periodic perturbation:
+        // center (L/2, L/2, L/2) is a spherical-core overdensity (I < 0),
+        // corners form the compensating underdense void (I > 0).
+        let psi_amp = 0.04_f64;
+        let dx_sheet = box_size / (n_grid as f64);
+        let n_tot = n_grid * n_grid * n_grid;
+
+        let mut pos_init = Vec::with_capacity(n_tot);
+        let mut vel_init = Vec::with_capacity(n_tot);
+        let mut cell_basin_id = vec![0usize; n_tot];
+        let mut over_count = 0usize;
+        let mut i_sum_over = 0.0_f64;
+        let mut i_sum_void = 0.0_f64;
+
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx_sheet;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx_sheet;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx_sheet;
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    let sx = (k * (qx - half_l)).sin();
+                    let sy = (k * (qy - half_l)).sin();
+                    let sz = (k * (qz - half_l)).sin();
+
+                    let psi = [
+                        -(psi_amp / k) * sx,
+                        -(psi_amp / k) * sy,
+                        -(psi_amp / k) * sz,
+                    ];
+                    pos_init.push([
+                        (qx + psi[0]).rem_euclid(box_size),
+                        (qy + psi[1]).rem_euclid(box_size),
+                        (qz + psi[2]).rem_euclid(box_size),
+                    ]);
+                    // Growing-mode EdS supercomoving velocity u = H_0 * a^{1/2} * psi
+                    let v_fac = h0 * a_init.sqrt();
+                    vel_init.push([v_fac * psi[0], v_fac * psi[1], v_fac * psi[2]]);
+
+                    let i_loc = -psi_amp
+                        * ((k * (qx - half_l)).cos()
+                            + (k * (qy - half_l)).cos()
+                            + (k * (qz - half_l)).cos());
+                    if i_loc <= 0.0 {
+                        cell_basin_id[idx] = 0;
+                        over_count += 1;
+                        i_sum_over += i_loc;
+                    } else {
+                        cell_basin_id[idx] = 1;
+                        i_sum_void += i_loc;
+                    }
+                }
+            }
+        }
+
+        let void_count = n_tot - over_count;
+        assert!(over_count > 0 && void_count > 0);
+        let w0 = (over_count as f64) / (n_tot as f64);
+        let w1 = 1.0 - w0;
+        let i0 = i_sum_over / (over_count as f64);
+        let i1 = i_sum_void / (void_count as f64);
+
+        let make_tracker = || {
+            let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+                n_grid,
+                box_size,
+                2,
+                cell_basin_id.clone(),
+                vec![w0, w1],
+                vec![false, true],
+            );
+            let dom_inputs = vec![
+                DomainInput {
+                    w_lagrangian: w0,
+                    i_av: i0,
+                    ii_av: (i0 * i0) / 3.0,
+                    iii_av: (i0 * i0 * i0) / 27.0,
+                    sigma_v_kms: 0.0,
+                    l_eff_mpc: (w0 * box_size.powi(3)).cbrt(),
+                },
+                DomainInput {
+                    w_lagrangian: w1,
+                    i_av: i1,
+                    ii_av: (i1 * i1) / 3.0,
+                    iii_av: (i1 * i1 * i1) / 27.0,
+                    sigma_v_kms: 0.0,
+                    l_eff_mpc: (w1 * box_size.powi(3)).cbrt(),
+                },
+            ];
+            DomainTracker::new(
+                "ltb".to_string(),
+                0,
+                bmesh,
+                &dom_inputs,
+                a_init,
+                h0,
+                box_size,
+            )
+        };
+
+        let run_pair = |enable_local_curv: bool| {
+            let mut tr = make_tracker();
+            let mut sim = TetPmSimulation::new_with_params(
+                n_grid,
+                box_size,
+                1.0e14,
+                pos_init.clone(),
+                vel_init.clone(),
+                Vec::new(),
+                h0,
+                1.0,
+                a_init,
+                t_init,
+                CosmologyMode::Backreaction,
+                crate::apsd::ApsdConfig::disabled(),
+            );
+            if enable_local_curv {
+                sim.update_local_curvature_fields(
+                    &tr.boundary_mesh.vertex_basin_id,
+                    &tr.a_sub,
+                    &tr.r_curv_sub_gyr2,
+                );
+                sim.recompute_forces();
+            }
+
+            for step in 1..=20 {
+                let diag = sim.step(Some(0.25));
+                let h_box = sim.hubble_inv_gyr();
+                let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                    &sim.pos,
+                    &sim.vel,
+                    &sim.forces,
+                    &sim.last_phi_grid,
+                    &sim.poisson,
+                    diag.a_d,
+                    h_box,
+                    sim.h0_inv_gyr,
+                    sim.omega_m,
+                );
+                let t_start_step = tr.prev_t_gyr;
+                let use_vir = prepare_virial_and_triggers(
+                    &mut tr,
+                    Some(&b_states),
+                    t_start_step,
+                    diag.t_cosmic_gyr,
+                    diag.a_d,
+                    h_box,
+                    DomainEvolutionMode::TetpmDirect,
+                );
+                let q_pred = preview_backreaction_q_from_prepared(
+                    &tr,
+                    Some(&b_states),
+                    &use_vir,
+                    t_start_step,
+                    diag.t_cosmic_gyr,
+                    diag.a_d,
+                    h_box,
+                    DomainEvolutionMode::TetpmDirect,
+                    BackreactionEstimator::Total,
+                );
+                let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+                commit_tracker_step(
+                    &mut tr,
+                    Some(&b_states),
+                    &use_vir,
+                    "Phase2_TetPM_APSD",
+                    step,
+                    t_start_step,
+                    diag.t_cosmic_gyr,
+                    1.0 / diag.a_d - 1.0,
+                    a_eds_from_t(diag.t_cosmic_gyr, t1_gyr),
+                    diag.a_d,
+                    h_r,
+                    DomainEvolutionMode::TetpmDirect,
+                    diag.max_velocity_kms,
+                    0,
+                    0,
+                    0,
+                );
+                let q_final = tr.history.last().unwrap().q_total_gyr2;
+                sim.refine_backreaction_step(q_final);
+                if enable_local_curv {
+                    sim.update_local_curvature_fields(
+                        &tr.boundary_mesh.vertex_basin_id,
+                        &tr.a_sub,
+                        &tr.r_curv_sub_gyr2,
+                    );
+                }
+            }
+            (sim, tr)
+        };
+
+        let (_sim_flat, tr_flat) = run_pair(false);
+        let (sim_curv, tr_curv) = run_pair(true);
+
+        // 1. Exact T^3 zero-mean force preservation
+        let mut f_sum = [0.0_f64; 3];
+        for f in &sim_curv.forces {
+            f_sum[0] += f[0];
+            f_sum[1] += f[1];
+            f_sum[2] += f[2];
+        }
+        let f_mean_norm = (f_sum[0] * f_sum[0] + f_sum[1] * f_sum[1] + f_sum[2] * f_sum[2]).sqrt()
+            / (n_tot as f64);
+        assert!(
+            f_mean_norm < 1e-10,
+            "Periodic T^3 zero-mean force violated: {:.3e}",
+            f_mean_norm
+        );
+
+        // 2. Local spatial curvature signs: positive in overdensity, negative in void
+        assert!(
+            tr_curv.r_curv_sub_gyr2[0] > 0.0,
+            "Expected positive curvature in overdensity, got {}",
+            tr_curv.r_curv_sub_gyr2[0]
+        );
+        assert!(
+            tr_curv.r_curv_sub_gyr2[1] < 0.0,
+            "Expected negative curvature in void, got {}",
+            tr_curv.r_curv_sub_gyr2[1]
+        );
+
+        // 3. Domain scale hierarchy: a_void > a_box > a_over
+        assert!(tr_curv.a_sub[1] > sim_curv.a_d);
+        assert!(sim_curv.a_d > tr_curv.a_sub[0]);
+
+        // 4. Local curvature enhances void expansion & overdensity collapse vs flat T^3
+        assert!(
+            tr_curv.a_sub[1] > tr_flat.a_sub[1],
+            "Void should expand faster with negative local curvature: {} vs {}",
+            tr_curv.a_sub[1],
+            tr_flat.a_sub[1]
+        );
+        assert!(
+            tr_curv.a_sub[0] < tr_flat.a_sub[0],
+            "Overdensity should collapse deeper with positive local curvature: {} vs {}",
+            tr_curv.a_sub[0],
+            tr_flat.a_sub[0]
+        );
+
+        // 5. Buchert Hamiltonian constraint closure
+        let last = tr_curv.history.last().unwrap();
+        assert!(
+            (last.om_m_eff + last.om_r_eff + last.om_q_eff - 1.0).abs() < 1e-10,
+            "Buchert Hamiltonian closure violated: sum = {}",
+            last.om_m_eff + last.om_r_eff + last.om_q_eff
+        );
+    }
+
+    #[test]
+    fn test_local_curvature_preserves_eds_linear_growth_rate() {
+        let n_grid = 16usize;
+        let box_size = 64.0_f64;
+        let h0 = 70.0 * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.05_f64;
+        let t_init = t_eds_from_a(a_init, t1_gyr);
+        let k = 2.0 * std::f64::consts::PI / box_size;
+
+        // Strictly linear 1D plane wave: delta(a_init) = 0.002 << 1
+        let psi_amp = 0.002 / a_init;
+        let dx_amp = (a_init * psi_amp) / k;
+        let u_amp = (h0 * a_init.powf(1.5) * psi_amp) / k;
+        let dx_sheet = box_size / (n_grid as f64);
+        let n_tot = n_grid * n_grid * n_grid;
+
+        let mut pos_init = Vec::with_capacity(n_tot);
+        let mut vel_init = Vec::with_capacity(n_tot);
+        let mut q_x = Vec::with_capacity(n_tot);
+        let mut cell_basin_id = vec![0usize; n_tot];
+        let mut over_count = 0usize;
+        let mut i_sum_over = 0.0_f64;
+        let mut i_sum_void = 0.0_f64;
+
+        for ix in 0..n_grid {
+            let xq = (ix as f64) * dx_sheet;
+            let s = (k * xq).sin();
+            let c = (k * xq).cos();
+            let i_loc = (a_init * psi_amp) * c;
+            let bid = if i_loc <= 0.0 { 0 } else { 1 };
+            for iy in 0..n_grid {
+                for iz in 0..n_grid {
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    q_x.push(xq);
+                    pos_init.push([(xq + dx_amp * s).rem_euclid(box_size), (iy as f64) * dx_sheet, (iz as f64) * dx_sheet]);
+                    vel_init.push([u_amp * s, 0.0, 0.0]);
+                    cell_basin_id[idx] = bid;
+                    if bid == 0 {
+                        over_count += 1;
+                        i_sum_over += i_loc;
+                    } else {
+                        i_sum_void += i_loc;
+                    }
+                }
+            }
+        }
+
+        let w0 = (over_count as f64) / (n_tot as f64);
+        let w1 = 1.0 - w0;
+        let i0 = i_sum_over / (over_count as f64);
+        let i1 = i_sum_void / ((n_tot - over_count) as f64);
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            2,
+            cell_basin_id,
+            vec![w0, w1],
+            vec![false, true],
+        );
+        let dom_inputs = vec![
+            DomainInput {
+                w_lagrangian: w0,
+                i_av: i0,
+                ii_av: 0.0,
+                iii_av: 0.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: (w0 * box_size.powi(3)).cbrt(),
+            },
+            DomainInput {
+                w_lagrangian: w1,
+                i_av: i1,
+                ii_av: 0.0,
+                iii_av: 0.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: (w1 * box_size.powi(3)).cbrt(),
+            },
+        ];
+        let mut tr = DomainTracker::new("lin".to_string(), 0, bmesh, &dom_inputs, a_init, h0, box_size);
+
+        let rms_disp = |positions: &[[f64; 3]]| -> f64 {
+            let inv_box = 1.0 / box_size;
+            let sum_sq: f64 = positions
+                .iter()
+                .zip(&q_x)
+                .map(|(p, &xq)| {
+                    let mut d = p[0] - xq;
+                    d -= box_size * (d * inv_box).round();
+                    d * d
+                })
+                .sum();
+            (sum_sq / (positions.len() as f64)).sqrt()
+        };
+        let rms_init = rms_disp(&pos_init);
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos_init,
+            vel_init,
+            Vec::new(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::Backreaction,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.update_local_curvature_fields(
+            &tr.boundary_mesh.vertex_basin_id,
+            &tr.a_sub,
+            &tr.r_curv_sub_gyr2,
+        );
+        sim.recompute_forces();
+
+        let mut step = 0usize;
+        while sim.a_d < 0.25 {
+            step += 1;
+            let diag = sim.step(None);
+            let h_box = sim.hubble_inv_gyr();
+            let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                &sim.pos,
+                &sim.vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                diag.a_d,
+                h_box,
+                sim.h0_inv_gyr,
+                sim.omega_m,
+            );
+            advance_tracker_to_time(
+                &mut tr,
+                Some(&b_states),
+                "Phase2_TetPM_APSD",
+                step,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds_from_t(diag.t_cosmic_gyr, t1_gyr),
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                diag.max_velocity_kms,
+                0,
+                0,
+                0,
+            );
+            let q_final = tr.history.last().unwrap().q_total_gyr2;
+            sim.refine_backreaction_step(q_final);
+            sim.update_local_curvature_fields(
+                &tr.boundary_mesh.vertex_basin_id,
+                &tr.a_sub,
+                &tr.r_curv_sub_gyr2,
+            );
+        }
+
+        let growth_measured = rms_disp(&sim.pos) / rms_init;
+        let growth_expected = sim.a_d / a_init;
+        let rel_err = (growth_measured - growth_expected).abs() / growth_expected;
+        assert!(
+            rel_err < 0.03,
+            "Linear growth double-counting detected with local curvature: measured {:.4} vs expected {:.4} (rel_err={:.4})",
+            growth_measured,
+            growth_expected,
+            rel_err
+        );
     }
 }

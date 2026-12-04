@@ -17,7 +17,7 @@ use crate::deposit::{
     TetDeposition,
 };
 use crate::kuhn::eval_tetrahedron_fluxes;
-use crate::poisson::{GravityUnits, PoissonSolver3D};
+use crate::poisson::{GravityUnits, LocalCurvatureField, PoissonSolver3D};
 
 /// Diagnostics comparing exact signed Gauss-Stokes torus closure against
 /// folded `vol.abs()` volume weighting across all tetrahedra on periodic T^3.
@@ -105,6 +105,10 @@ pub struct TetPmSimulation {
     pub q_prev: f64,
     /// External subdomain backreaction Q_D [Gyr^-2] injected when `cosmology_mode == CosmologyMode::Backreaction`.
     pub q_feedback_gyr2: f64,
+    /// Optional smoothed 3D Eulerian local scale ratio `a_loc(x) / a_d` from domain tracker.
+    pub local_scale_ratio_grid: Option<Vec<f64>>,
+    /// Optional smoothed 3D Eulerian local spatial curvature `<R>_loc(x)` [Gyr^-2] from domain tracker.
+    pub local_r_curv_grid: Option<Vec<f64>>,
     pub last_rho_grid: Vec<f64>,
     pub last_phi_grid: Vec<f64>,
 }
@@ -190,6 +194,8 @@ impl TetPmSimulation {
             q_a2_integral: 0.0,
             q_prev: 0.0,
             q_feedback_gyr2: 0.0,
+            local_scale_ratio_grid: None,
+            local_r_curv_grid: None,
             last_rho_grid: Vec::new(),
             last_phi_grid: Vec::new(),
         };
@@ -445,6 +451,51 @@ impl TetPmSimulation {
         }
     }
 
+    /// Projects per-domain local scale factors `a_sub` and nonlinear spatial curvature excess
+    /// `R_nl = R_k - 10 H_D^2 (1 - a_k / a_D)` onto smooth 3D Eulerian fields on `PoissonSolver3D`.
+    /// Subtracting the linear EdS growing-mode curvature prevents double-counting Newtonian
+    /// gravity (`3/2 H_0^2 Omega_m a_D delta`), and clamping `|Omega_R^nl| <= 10` protects
+    /// sub-grid single-cell basins against caustic numerical spikes.
+    pub fn update_local_curvature_fields(
+        &mut self,
+        vertex_basin_id: &[usize],
+        a_sub: &[f64],
+        r_curv_sub_gyr2: &[f64],
+    ) {
+        let h_d = self.hubble_inv_gyr();
+        let h_sq = (h_d * h_d).max(1e-12);
+        let inv_ad = 1.0 / self.a_d.max(1e-8);
+        let max_r_nl = 60.0 * h_sq; // |Omega_R^nl| <= 10
+
+        let r_nl_sub: Vec<f64> = a_sub
+            .iter()
+            .zip(r_curv_sub_gyr2.iter())
+            .map(|(&a_k, &r_k)| {
+                // Linear EdS growing-mode relation: delta = 3*(1 - a_k/a_D) and
+                // R_lin = 4*A/a_k^3 - 6*H_k^2 = 10 H_D^2 delta = 30 H_D^2 (1 - a_k/a_D).
+                let r_lin = 30.0 * h_sq * (1.0 - a_k * inv_ad);
+                let r_nl = if r_k.is_finite() && a_k.is_finite() {
+                    r_k - r_lin
+                } else {
+                    0.0
+                };
+                r_nl.clamp(-max_r_nl, max_r_nl)
+            })
+            .collect();
+
+        let r_smooth = 1.5 * self.poisson.dx;
+        let (scale_grid, r_curv_grid) = self.poisson.deposit_smoothed_domain_fields(
+            &self.pos,
+            vertex_basin_id,
+            a_sub,
+            &r_nl_sub,
+            self.a_d,
+            r_smooth,
+        );
+        self.local_scale_ratio_grid = Some(scale_grid);
+        self.local_r_curv_grid = Some(r_curv_grid);
+    }
+
     /// Recomputes the density grid via TetPM deposition and solves the Poisson equation.
     pub fn recompute_forces(&mut self) {
         // Release previous step's rho and phi grids before allocating new deposition/FFT buffers (saves 16 B/cell).
@@ -460,9 +511,20 @@ impl TetPmSimulation {
         );
         self.last_apsd_stats = stats;
 
-        let (phi_grid, gx, gy, gz) = self
-            .poisson
-            .solve_poisson_and_forces(&rho_grid, self.a_d, true);
+        let local_curv = match (&self.local_scale_ratio_grid, &self.local_r_curv_grid) {
+            (Some(scale_ratio), Some(r_curv_gyr2)) => Some(LocalCurvatureField {
+                scale_ratio,
+                r_curv_gyr2,
+            }),
+            _ => None,
+        };
+
+        let (phi_grid, gx, gy, gz) = self.poisson.solve_poisson_and_forces_with_local_curvature(
+            &rho_grid,
+            self.a_d,
+            true,
+            local_curv,
+        );
 
         self.last_rho_grid = rho_grid;
         self.last_phi_grid = phi_grid;
