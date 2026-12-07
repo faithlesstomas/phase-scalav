@@ -2627,7 +2627,9 @@ mod cli_tests {
             .expect("Expected default run to parse");
         match def.command {
             Commands::Run { snap, .. } => {
-                assert!(!snap.to_config().local_curv_poisson);
+                let cfg = snap.to_config();
+                assert!(!cfg.local_curv_poisson);
+                assert_eq!(cfg.twd_min_scale_mpc, 0.0);
             }
             other => panic!("Expected Run command, got {:?}", other),
         }

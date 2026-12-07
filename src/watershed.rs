@@ -123,9 +123,9 @@ pub const H_EFF_REF: f64 = 0.6774;
 /// (and broke for N = 512^3). Fixing L_min in Mpc makes the UV cutoff invariant across
 /// both grid resolution N and box size L_box, while staying well below macro-void scales.
 ///
-/// The current default is 2.0 Mpc. The corresponding cell-count cutoff depends on
-/// `dx = L_box / N`, so the same physical cutoff is applied across resolutions and box sizes.
-pub const DEFAULT_TWD_MIN_SCALE_MPC: f64 = 2.0;
+/// The default is `0.0` Mpc (no post-segmentation cell-count cleanup unless explicitly requested;
+/// topological UV regularization is controlled via `--twd-smooth-mpc`).
+pub const DEFAULT_TWD_MIN_SCALE_MPC: f64 = 0.0;
 
 /// Converts a physical comoving cube-equivalent cleanup scale `min_scale_mpc` (in Mpc)
 /// into the Lagrangian cell-count threshold `N_min = round((L_min / dx)^3)` for a simulation

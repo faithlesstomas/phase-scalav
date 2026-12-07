@@ -236,7 +236,7 @@ pub struct HybridSnapConfig {
     pub restart_from: Option<std::path::PathBuf>,
     /// Physical comoving cube-equivalent cleanup scale L_min (in Mpc) for TWD's same-sign
     /// persistence-merging threshold. It is not a lower bound on final basin diameter.
-    /// Default: `DEFAULT_TWD_MIN_SCALE_MPC` (2.0 Mpc).
+    /// Default: `DEFAULT_TWD_MIN_SCALE_MPC` (0.0 Mpc).
     pub twd_min_scale_mpc: f64,
     /// Optional explicit cell-count threshold override (if `Some`, overrides `twd_min_scale_mpc`).
     pub twd_min_cells_override: Option<usize>,
