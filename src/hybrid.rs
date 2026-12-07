@@ -2022,75 +2022,19 @@ pub fn run_hybrid_simulation_with_snapshots(
         };
         let (t_switch_gyr, _) = eval_bg_t_and_h(a_switch);
         let n_analytic_samples = 6;
-        let n_total_sheet = n_grid * n_grid * n_grid;
-        let dx_sheet = box_size / (n_grid as f64);
-        let mut phase1_pos = if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
-            vec![[0.0_f64; 3]; n_total_sheet]
-        } else {
-            Vec::new()
-        };
-        let mut phase1_vel = if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
-            vec![[0.0_f64; 3]; n_total_sheet]
-        } else {
-            Vec::new()
-        };
 
+        // Phase 1 (pre-caustic z_start -> z_switch) always evolves subdomains analytically via RZA2
+        // before handing over to Phase 2 TetPM (Direct Gauss-Stokes or Rza2).
         for i in 0..=n_analytic_samples {
             let frac = (i as f64) / (n_analytic_samples as f64);
             let a_curr = a_start + frac * (a_switch - a_start);
             let z_curr = (1.0 / a_curr) - 1.0;
             let (t_curr_gyr, h_curr_inv_gyr) = eval_bg_t_and_h(a_curr);
 
-            let max_v_kms_curr = if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
-                let f_grow = a_curr / a_start;
-                let v_grow = (a_curr / a_start).sqrt();
-                let u_scale_curr = a_curr / KMS_PER_MPCGYR;
-                let mut max_v2 = 0.0_f64;
-                for ix in 0..n_grid {
-                    let qx = (ix as f64) * dx_sheet;
-                    for iy in 0..n_grid {
-                        let qy = (iy as f64) * dx_sheet;
-                        for iz in 0..n_grid {
-                            let qz = (iz as f64) * dx_sheet;
-                            let idx = sheet.idx(ix, iy, iz);
-                            phase1_pos[idx] = [
-                                (qx + f_grow * sheet.psi_x[idx]).rem_euclid(box_size),
-                                (qy + f_grow * sheet.psi_y[idx]).rem_euclid(box_size),
-                                (qz + f_grow * sheet.psi_z[idx]).rem_euclid(box_size),
-                            ];
-                            let vx_p = sheet.vx[idx] * v_grow;
-                            let vy_p = sheet.vy[idx] * v_grow;
-                            let vz_p = sheet.vz[idx] * v_grow;
-                            let v2 = vx_p * vx_p + vy_p * vy_p + vz_p * vz_p;
-                            if v2 > max_v2 {
-                                max_v2 = v2;
-                            }
-                            phase1_vel[idx] = [
-                                vx_p * u_scale_curr,
-                                vy_p * u_scale_curr,
-                                vz_p * u_scale_curr,
-                            ];
-                        }
-                    }
-                }
-                max_v2.sqrt()
-            } else {
-                0.0
-            };
-
             for tracker in &mut trackers {
-                let b_states_opt = if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect {
-                    Some(tracker.boundary_mesh.evaluate_basins_tetpm(
-                        &phase1_pos,
-                        &phase1_vel,
-                        a_curr,
-                    ))
-                } else {
-                    None
-                };
                 advance_tracker_to_time(
                     tracker,
-                    b_states_opt.as_deref(),
+                    None,
                     "Phase1_AnalyticRZA",
                     0,
                     t_curr_gyr,
@@ -2098,26 +2042,17 @@ pub fn run_hybrid_simulation_with_snapshots(
                     a_curr,
                     a_curr,
                     h_curr_inv_gyr,
-                    snap_cfg.evolution_mode,
-                    max_v_kms_curr,
+                    DomainEvolutionMode::Rza2,
+                    0.0,
                     0,
                     0,
                     0,
                 );
             }
             if let Some(ref mut ws) = ws_tracker {
-                let ws_b_states_opt = if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect
-                {
-                    Some(
-                        ws.boundary_mesh
-                            .evaluate_basins_tetpm(&phase1_pos, &phase1_vel, a_curr),
-                    )
-                } else {
-                    None
-                };
                 advance_tracker_to_time(
                     ws,
-                    ws_b_states_opt.as_deref(),
+                    None,
                     "Phase1_AnalyticRZA",
                     0,
                     t_curr_gyr,
@@ -2125,8 +2060,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                     a_curr,
                     a_curr,
                     h_curr_inv_gyr,
-                    snap_cfg.evolution_mode,
-                    max_v_kms_curr,
+                    DomainEvolutionMode::Rza2,
+                    0.0,
                     0,
                     0,
                     0,
@@ -3947,6 +3882,172 @@ mod tests {
                 h_sum
             );
         }
+    }
+
+    #[test]
+    fn test_phase1_rza2_to_phase2_tetpm_direct_handover() {
+        let n_grid = 8usize;
+        let box_size = 64.0_f64;
+        let a_start = 0.02_f64;
+        let a_switch = 0.05_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0_inv_gyr = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0_inv_gyr;
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let dx = box_size / (n_grid as f64);
+        let k = 2.0 * std::f64::consts::PI / box_size;
+        let amp = 0.02_f64 * box_size / (2.0 * std::f64::consts::PI);
+        let h_start_kmsmpc = h0_kmsmpc / a_start.powf(1.5);
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    let px = amp * (k * qx).sin();
+                    let py = 0.5 * amp * (k * qy).sin();
+                    let pz = -0.3 * amp * (k * qz).sin();
+                    sheet.psi_x[idx] = px;
+                    sheet.psi_y[idx] = py;
+                    sheet.psi_z[idx] = pz;
+                    sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                    sheet.vx[idx] = a_start * h_start_kmsmpc * px;
+                    sheet.vy[idx] = a_start * h_start_kmsmpc * py;
+                    sheet.vz[idx] = a_start * h_start_kmsmpc * pz;
+                }
+            }
+        }
+
+        let unit_scale_init = a_start.sqrt() / h0_kmsmpc;
+        let cells_init = crate::watershed::compute_cell_quantities(&sheet, unit_scale_init);
+        let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells_init, 8);
+        let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+        let ws_inputs: Vec<DomainInput> = ws_p
+            .basins
+            .iter()
+            .map(|b| DomainInput {
+                w_lagrangian: b.w_lagrangian,
+                i_av: b.i_av,
+                ii_av: b.ii_av,
+                iii_av: b.iii_av,
+                sigma_v_kms: b.sigma_v,
+                l_eff_mpc: b.l_eff_mpch / H_EFF_REF,
+            })
+            .collect();
+        let mut ws_tracker = DomainTracker::new(
+            "twd_rza2_p1".to_string(),
+            0,
+            ws_bmesh,
+            &ws_inputs,
+            a_start,
+            h0_inv_gyr,
+            box_size,
+        );
+
+        // Phase 1: analytic RZA2 evolution (no TetPM boundary mesh evaluation)
+        for (i_sample, &a_curr) in [a_start, a_switch].iter().enumerate() {
+            let t_curr = t_eds_from_a(a_curr, t1_gyr);
+            let h_curr = h0_inv_gyr / a_curr.powf(1.5);
+            advance_tracker_to_time(
+                &mut ws_tracker,
+                None,
+                "Phase1_AnalyticRZA",
+                i_sample,
+                t_curr,
+                1.0 / a_curr - 1.0,
+                a_curr,
+                a_curr,
+                h_curr,
+                DomainEvolutionMode::Rza2,
+                0.0,
+                0,
+                0,
+                0,
+            );
+        }
+
+        // Handover to Phase 2 TetPM with local curvature fields & Backreaction mode
+        sheet.advance_analytic_eds(a_start, a_switch);
+        let n_total = n_grid * n_grid * n_grid;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        for i in 0..n_total {
+            pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+        }
+        let u_scale_sw = a_switch / KMS_PER_MPCGYR;
+        let vel: Vec<[f64; 3]> = (0..n_total)
+            .map(|i| {
+                [
+                    sheet.vx[i] * u_scale_sw,
+                    sheet.vy[i] * u_scale_sw,
+                    sheet.vz[i] * u_scale_sw,
+                ]
+            })
+            .collect();
+        let t_switch = t_eds_from_a(a_switch, t1_gyr);
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e12,
+            pos,
+            vel,
+            tets,
+            h0_inv_gyr,
+            1.0,
+            a_switch,
+            t_switch,
+            CosmologyMode::Backreaction,
+            ApsdConfig::default(),
+        );
+        sim.update_local_curvature_fields(
+            &ws_tracker.boundary_mesh.vertex_basin_id,
+            &ws_tracker.a_sub,
+            &ws_tracker.r_curv_sub_gyr2,
+        );
+        sim.recompute_forces();
+
+        let diag = sim.step(Some(0.01));
+        let h_box = h0_inv_gyr / diag.a_d.powf(1.5);
+        let p2_states = ws_tracker
+            .boundary_mesh
+            .evaluate_basins_tetpm(&sim.pos, &sim.vel, diag.a_d);
+        advance_tracker_to_time(
+            &mut ws_tracker,
+            Some(&p2_states),
+            "Phase2_TetPM_APSD",
+            1,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            diag.a_d,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+
+        let r0 = &ws_tracker.history[0];
+        let r1 = &ws_tracker.history[1];
+        let r2 = &ws_tracker.history[2];
+
+        for (label, rec) in [("p1_start", r0), ("p1_switch", r1), ("p2_step1", r2)] {
+            assert!(rec.a_eff.is_finite() && rec.om_m_eff.is_finite() && rec.om_r_eff.is_finite());
+            let h_sum = rec.om_m_eff + rec.om_r_eff + rec.om_q_eff;
+            assert!(
+                (h_sum - 1.0).abs() < 1e-12,
+                "{} Hamiltonian closure mismatch: {}",
+                label,
+                h_sum
+            );
+        }
+        // Verify smooth handover without large jumps in om_m_eff / om_r_eff
+        assert!((r2.om_m_eff - r1.om_m_eff).abs() < 5e-3, "om_m jump: {} -> {}", r1.om_m_eff, r2.om_m_eff);
+        assert!((r2.om_r_eff - r1.om_r_eff).abs() < 5e-3, "om_r jump: {} -> {}", r1.om_r_eff, r2.om_r_eff);
     }
 
     #[test]
