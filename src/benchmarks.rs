@@ -2154,6 +2154,342 @@ pub fn run_benchmark_szekeres2_zeldovich(
     Szekeres2BenchmarkResults { flat, curv }
 }
 
+// ==============================================================================
+// BENCHMARK 10: ANISOTROPIC 3D SZEKERES-I DIPOLE & TETPM-DIRECT INTEGRABILITY
+// ==============================================================================
+
+#[derive(Clone, Debug)]
+pub struct Szekeres1Metrics {
+    pub local_curv_enabled: bool,
+    pub n_basins: usize,
+    pub max_hamiltonian_err: f64,
+    pub median_integrability_err: f64,
+    pub max_integrability_err: f64,
+    pub max_q_torus_abs: f64,
+    pub max_abs_ii: f64,
+    pub max_abs_iii: f64,
+    pub final_om_r: f64,
+    pub final_om_q: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Szekeres1BenchmarkResults {
+    pub flat: Szekeres1Metrics,
+    pub curv: Szekeres1Metrics,
+}
+
+fn run_single_szekeres1_case(
+    n_grid: usize,
+    enable_local_curv: bool,
+    csv_writer: &mut BufWriter<File>,
+) -> Szekeres1Metrics {
+    let box_size = 64.0_f64;
+    let h0_kmsmpc = 70.0_f64;
+    let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.35_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+
+    // Smooth compensated 3D dipole-modulated (Szekeres Class I-like) potential inside R2 = 0.42 L:
+    // Phi(q) = A * (1 + alpha * (x-c)/R2) * C^2_window(r/R2)
+    // This breaks spherical symmetry (no Killing vectors), generating non-zero shear, II, and III
+    // while vanishing identically outside R2 on the periodic T^3 box.
+    let half_l = 0.5 * box_size;
+    let r2 = 0.42 * box_size;
+    let amp = 1.6_f64;
+    let dipole_alpha = 0.65_f64;
+    let dx_sheet = box_size / (n_grid as f64);
+
+    let eval_phi = |qx: f64, qy: f64, qz: f64| -> f64 {
+        let mut dx = qx - half_l;
+        let mut dy = qy - half_l;
+        let mut dz = qz - half_l;
+        dx -= box_size * (dx / box_size).round();
+        dy -= box_size * (dy / box_size).round();
+        dz -= box_size * (dz / box_size).round();
+        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+        if r >= r2 {
+            return 0.0;
+        }
+        let s = r / r2;
+        let w = (1.0 - s * s).powi(3);
+        amp * (1.0 + dipole_alpha * (dx / r2)) * w
+    };
+
+    let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+    let h_fd = 1e-3 * dx_sheet;
+    let mut max_abs_ii = 0.0_f64;
+    let mut max_abs_iii = 0.0_f64;
+
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx_sheet;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx_sheet;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx_sheet;
+                let idx = sheet.idx(ix, iy, iz);
+                // Displacement Psi = -grad_q Phi
+                let px = -(eval_phi(qx + h_fd, qy, qz) - eval_phi(qx - h_fd, qy, qz)) / (2.0 * h_fd);
+                let py = -(eval_phi(qx, qy + h_fd, qz) - eval_phi(qx, qy - h_fd, qz)) / (2.0 * h_fd);
+                let pz = -(eval_phi(qx, qy, qz + h_fd) - eval_phi(qx, qy, qz - h_fd)) / (2.0 * h_fd);
+                sheet.psi_x[idx] = px;
+                sheet.psi_y[idx] = py;
+                sheet.psi_z[idx] = pz;
+                sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                sheet.vx[idx] = a_init * h_init_kmsmpc * px;
+                sheet.vy[idx] = a_init * h_init_kmsmpc * py;
+                sheet.vz[idx] = a_init * h_init_kmsmpc * pz;
+            }
+        }
+    }
+
+    let cells = crate::watershed::compute_cell_quantities(&sheet, a_init.sqrt() / h0_kmsmpc);
+    for c in &cells {
+        max_abs_ii = max_abs_ii.max(c.ii.abs());
+        max_abs_iii = max_abs_iii.max(c.iii.abs());
+    }
+    let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells, 4);
+    let n_basins = ws_p.basins.len();
+    let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+    let ws_inputs: Vec<DomainInput> = ws_p
+        .basins
+        .iter()
+        .map(|b| DomainInput {
+            w_lagrangian: b.w_lagrangian,
+            i_av: b.i_av,
+            ii_av: b.ii_av,
+            iii_av: b.iii_av,
+            sigma_v_kms: b.sigma_v,
+            l_eff_mpc: b.l_eff_mpch / crate::watershed::H_EFF_REF,
+        })
+        .collect();
+
+    let mut tr = DomainTracker::new(
+        "szekeres1".to_string(),
+        0,
+        ws_bmesh,
+        &ws_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+
+    let n_tot = n_grid * n_grid * n_grid;
+    let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+    for i in 0..n_tot {
+        pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+    }
+    let u_scale = a_init / KMS_PER_MPCGYR;
+    let vel: Vec<[f64; 3]> = (0..n_tot)
+        .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+        .collect();
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos,
+        vel,
+        tets,
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::Backreaction,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    if enable_local_curv {
+        sim.update_local_curvature_fields(
+            &tr.boundary_mesh.vertex_basin_id,
+            &tr.a_sub,
+            &tr.r_curv_sub_gyr2,
+        );
+    }
+    sim.recompute_forces();
+
+    let mut max_ham_err = 0.0_f64;
+    let mut max_q_torus_abs = 0.0_f64;
+    let mut ts = Vec::new();
+    let mut ads = Vec::new();
+    let mut hds = Vec::new();
+    let mut a6q = Vec::new();
+    let mut a2r = Vec::new();
+
+    let mut step = 0usize;
+    while sim.a_d < a_end && step < 300 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &sim.vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start_step = tr.prev_t_gyr;
+        let use_vir = prepare_virial_and_triggers(
+            &mut tr,
+            Some(&b_states),
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        let q_pred = preview_backreaction_q_from_prepared(
+            &tr,
+            Some(&b_states),
+            &use_vir,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            BackreactionEstimator::Total,
+        );
+        let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+        commit_tracker_step(
+            &mut tr,
+            Some(&b_states),
+            &use_vir,
+            "Phase2_TetPM_APSD",
+            step,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_r,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+        let rec = tr.history.last().unwrap();
+        let ham_err = (rec.om_m_eff + rec.om_r_eff + rec.om_q_eff - 1.0).abs();
+        max_ham_err = max_ham_err.max(ham_err);
+        max_q_torus_abs = max_q_torus_abs.max(diag.q_torus_signed_gyr2.abs());
+
+        let h_eff = rec.h_eff_kmsmpc / KMS_PER_MPCGYR;
+        let r_d = -6.0 * h_eff * h_eff * rec.om_r_eff;
+        ts.push(rec.t_gyr);
+        ads.push(rec.a_eff);
+        hds.push(h_eff);
+        a6q.push(rec.a_eff.powi(6) * rec.q_total_gyr2);
+        a2r.push(rec.a_eff.powi(2) * r_d);
+
+        writeln!(
+            csv_writer,
+            "{},{},{:.6e},{:.6},{:.4},{:.6},{:+.6},{:+.6},{:.3e},{:.3e}",
+            enable_local_curv,
+            step,
+            rec.t_gyr,
+            rec.a_eff,
+            rec.h_eff_kmsmpc,
+            rec.om_m_eff,
+            rec.om_r_eff,
+            rec.om_q_eff,
+            ham_err,
+            diag.q_torus_signed_gyr2
+        )
+        .unwrap();
+
+        sim.refine_backreaction_step(rec.q_total_gyr2);
+        if enable_local_curv {
+            sim.update_local_curvature_fields(
+                &tr.boundary_mesh.vertex_basin_id,
+                &tr.a_sub,
+                &tr.r_curv_sub_gyr2,
+            );
+        }
+    }
+
+    let mut integ_errs = Vec::new();
+    for i in 1..(ts.len().saturating_sub(1)) {
+        let dt = ts[i + 1] - ts[i - 1];
+        if dt > 1e-12 {
+            let lhs = ((a6q[i + 1] - a6q[i - 1]) / dt
+                + ads[i].powi(4) * (a2r[i + 1] - a2r[i - 1]) / dt)
+                .abs();
+            let norm = (6.0 * ads[i].powi(6) * hds[i].powi(3)).max(1e-30);
+            integ_errs.push(lhs / norm);
+        }
+    }
+    integ_errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median_integ = if integ_errs.is_empty() {
+        0.0
+    } else {
+        integ_errs[integ_errs.len() / 2]
+    };
+    let max_integ = *integ_errs.last().unwrap_or(&0.0);
+    let last = tr.history.last().unwrap();
+
+    Szekeres1Metrics {
+        local_curv_enabled: enable_local_curv,
+        n_basins,
+        max_hamiltonian_err: max_ham_err,
+        median_integrability_err: median_integ,
+        max_integrability_err: max_integ,
+        max_q_torus_abs,
+        max_abs_ii,
+        max_abs_iii,
+        final_om_r: last.om_r_eff,
+        final_om_q: last.om_q_eff,
+    }
+}
+
+/// Runs Benchmark 10: Anisotropic 3D Szekeres Class I dipole perturbation (`II != 0, III != 0`)
+/// evolved with `TetpmDirect` + `Backreaction`, auditing Buchert Hamiltonian closure and
+/// integrability condition `d/dt(a_D^6 Q_D) + a_D^4 d/dt(a_D^2 <R>_D) = 0`.
+pub fn run_benchmark_szekeres1_integrability(
+    out_dir: &Path,
+    n_grid: usize,
+) -> Szekeres1BenchmarkResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 10: Szekeres I Dipole & TetpmDirect Integrability ({}^3)", n_grid);
+    println!("------------------------------------------------------------");
+
+    let csv_path = out_dir.join("bench10_szekeres1_integrability.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("Failed to create bench10 CSV"));
+    writeln!(
+        w,
+        "local_curv,step,t_gyr,a_eff,h_eff_kmsmpc,om_m,om_r,om_q,ham_err,q_torus_gyr2"
+    )
+    .unwrap();
+
+    let flat = run_single_szekeres1_case(n_grid, false, &mut w);
+    let curv = run_single_szekeres1_case(n_grid, true, &mut w);
+
+    for m in [&flat, &curv] {
+        println!(
+            "  [curv={:5}] basins={} | max|II|={:.2e} max|III|={:.2e} | ham_err={:.2e} | integ(med/max)={:.2e}/{:.2e} | Om_R={:+.4} Om_Q={:+.4}",
+            m.local_curv_enabled,
+            m.n_basins,
+            m.max_abs_ii,
+            m.max_abs_iii,
+            m.max_hamiltonian_err,
+            m.median_integrability_err,
+            m.max_integrability_err,
+            m.final_om_r,
+            m.final_om_q
+        );
+    }
+
+    Szekeres1BenchmarkResults { flat, curv }
+}
+
 #[cfg(test)]
 mod analytic_tests {
     use super::*;
@@ -2199,6 +2535,33 @@ mod analytic_tests {
             "T^3 signed Stokes Q_D should vanish: {:.3e}",
             res.flat.q_torus_max_abs
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench10_szekeres1_anisotropic_and_tetpm_integrability() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench10");
+        let res = run_benchmark_szekeres1_integrability(&dir, 16);
+        for m in [&res.flat, &res.curv] {
+            assert!(m.n_basins >= 2, "Expected >=2 TWD basins in Szekeres I dipole");
+            assert!(m.max_abs_ii > 1e-4, "Expected non-zero shear invariant II");
+            assert!(m.max_abs_iii > 1e-6, "Expected non-zero triaxial invariant III");
+            assert!(
+                m.max_hamiltonian_err < 1e-12,
+                "Buchert Hamiltonian closure violated: {:.3e}",
+                m.max_hamiltonian_err
+            );
+            assert!(
+                m.max_q_torus_abs < 1e-15,
+                "T^3 signed Stokes Q_D should vanish: {:.3e}",
+                m.max_q_torus_abs
+            );
+            assert!(
+                m.median_integrability_err < 5e-3,
+                "TetpmDirect Buchert integrability median err too large: {:.3e}",
+                m.median_integrability_err
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,8 +9,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use phase_scalav::benchmarks::{
     run_benchmark_ltb_compensated, run_benchmark_momentum_layzer_irvine,
     run_benchmark_ramses_compare, run_benchmark_rza2_integrability, run_benchmark_stokes_hamilton,
-    run_benchmark_szekeres2_zeldovich, run_benchmark_tophat, run_benchmark_wiegand_buchert_2010,
-    run_benchmark_zeldovich,
+    run_benchmark_szekeres1_integrability, run_benchmark_szekeres2_zeldovich,
+    run_benchmark_tophat, run_benchmark_wiegand_buchert_2010, run_benchmark_zeldovich,
 };
 use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::hybrid::{
@@ -1983,6 +1983,15 @@ enum Commands {
         #[arg(default_value_t = 32)]
         n_grid: usize,
     },
+    /// Benchmark 10: Anisotropic 3D Szekeres Class I dipole & TetpmDirect Buchert integrability audit
+    BenchSzekeres1 {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// 3D grid resolution
+        #[arg(default_value_t = 32)]
+        n_grid: usize,
+    },
 }
 
 /// Normalizes legacy CLI flags (`--hybrid` subcommand style and multi-value `--enable-apsd T D` /
@@ -2250,6 +2259,9 @@ fn main() {
         }
         Commands::BenchSzekeres2 { out_dir, n_grid } => {
             run_benchmark_szekeres2_zeldovich(&out_dir, n_grid);
+        }
+        Commands::BenchSzekeres1 { out_dir, n_grid } => {
+            run_benchmark_szekeres1_integrability(&out_dir, n_grid);
         }
         Commands::BenchAll {
             out_dir,
