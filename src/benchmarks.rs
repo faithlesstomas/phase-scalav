@@ -13,9 +13,14 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
+use crate::boundary::LagrangianBoundaryMesh;
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
-use crate::integrator::TetPmSimulation;
+use crate::hybrid::{
+    commit_tracker_step, prepare_virial_and_triggers, preview_backreaction_q_from_prepared,
+    BackreactionEstimator, DomainEvolutionMode, DomainTracker,
+};
+use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::kuhn::eval_tetrahedron_fluxes;
 use crate::sheet::PhaseSpaceSheet;
 use crate::vqza_native::{
@@ -1446,6 +1451,753 @@ mod tests {
             res.linear_growth_rel_err < 0.08,
             "Pre-caustic oblique linear growth err too large: {:.3e}",
             res.linear_growth_rel_err
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+// ==============================================================================
+// BENCHMARK 8: COMPENSATED LTB (SWISS-CHEESE) EXACT PARAMETRIC SOLUTION
+// ==============================================================================
+
+/// Exact parametric LTB dust shell solver in an EdS background (`Omega_m = 1, Lambda = 0`):
+/// solves `(adot/a)^2 = H0^2/a^3 - k_curv/a^2` with synchronous bang time `t_B = 0`.
+/// Returns `(a_ltb, adot_ltb, r_curv_gyr2)` at cosmic time `t_gyr`.
+pub fn eval_exact_ltb_state(t_gyr: f64, h0_inv_gyr: f64, k_curv_gyr2: f64) -> (f64, f64, f64) {
+    if k_curv_gyr2.abs() < 1e-16 {
+        let a = (1.5 * h0_inv_gyr * t_gyr).powf(2.0 / 3.0);
+        let adot = h0_inv_gyr / a.sqrt();
+        return (a, adot, 0.0);
+    }
+    let h0_sq = h0_inv_gyr * h0_inv_gyr;
+    if k_curv_gyr2 > 0.0 {
+        let sqrt_k = k_curv_gyr2.sqrt();
+        let rhs = (2.0 * k_curv_gyr2 * sqrt_k * t_gyr / h0_sq).clamp(1e-18, 2.0 * PI - 1e-9);
+        let mut eta = (6.0 * rhs).cbrt().min(PI);
+        for _ in 0..50 {
+            let f = eta - eta.sin() - rhs;
+            if f.abs() < 1e-14 {
+                break;
+            }
+            let df = (1.0 - eta.cos()).max(1e-12);
+            eta = (eta - f / df).clamp(1e-12, 2.0 * PI - 1e-9);
+        }
+        let one_minus_cos = (1.0 - eta.cos()).max(1e-18);
+        let a = 0.5 * (h0_sq / k_curv_gyr2) * one_minus_cos;
+        let adot = sqrt_k * eta.sin() / one_minus_cos;
+        let r_curv = 6.0 * k_curv_gyr2 / (a * a);
+        (a, adot, r_curv)
+    } else {
+        let kappa = -k_curv_gyr2;
+        let sqrt_kap = kappa.sqrt();
+        let rhs = (2.0 * kappa * sqrt_kap * t_gyr / h0_sq).max(1e-18);
+        let mut eta = (6.0 * rhs).cbrt().min((2.0 * rhs + 2.0).ln().max(0.1));
+        for _ in 0..60 {
+            let f = eta.sinh() - eta - rhs;
+            if f.abs() < 1e-14 {
+                break;
+            }
+            let df = (eta.cosh() - 1.0).max(1e-12);
+            eta = (eta - f / df).max(1e-12);
+        }
+        let cosh_m1 = (eta.cosh() - 1.0).max(1e-18);
+        let a = 0.5 * (h0_sq / kappa) * cosh_m1;
+        let adot = sqrt_kap * eta.sinh() / cosh_m1;
+        let r_curv = -6.0 * kappa / (a * a);
+        (a, adot, r_curv)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LtbCaseMetrics {
+    pub label: String,
+    pub local_curv_enabled: bool,
+    pub a_core_final: f64,
+    pub a_core_exact: f64,
+    pub a_core_max_rel_err: f64,
+    pub a_core_final_rel_err: f64,
+    pub h_core_final_rel_err: f64,
+    pub r_curv_final_rel_err: f64,
+    pub a_ext_final_rel_err: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LtbBenchmarkResults {
+    pub void_flat: LtbCaseMetrics,
+    pub void_curv: LtbCaseMetrics,
+    pub over_flat: LtbCaseMetrics,
+    pub over_curv: LtbCaseMetrics,
+}
+
+fn run_single_ltb_case(
+    label: &str,
+    k0_over_h0sq: f64,
+    n_grid: usize,
+    a_init: f64,
+    a_end: f64,
+    enable_local_curv: bool,
+    csv_writer: &mut BufWriter<File>,
+) -> LtbCaseMetrics {
+    let box_size = 64.0_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let h0_sq = h0 * h0;
+    let k0 = k0_over_h0sq * h0_sq;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init = h0 / a_init.powf(1.5);
+
+    let r1 = 0.22 * box_size;
+    let r2 = 0.42 * box_size;
+    let half_l = 0.5 * box_size;
+    let dx_sheet = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+
+    let k_profile = |q: f64| -> f64 {
+        if q <= r1 {
+            k0
+        } else if q >= r2 {
+            0.0
+        } else {
+            let s = (q - r1) / (r2 - r1);
+            k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+        }
+    };
+
+    let mut pos_init = Vec::with_capacity(n_tot);
+    let mut vel_init = Vec::with_capacity(n_tot);
+    let mut cell_basin_id = vec![2usize; n_tot];
+    let mut counts = [0usize; 3];
+    let mut i_sums = [0.0_f64; 3];
+
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx_sheet;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx_sheet;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx_sheet;
+                let idx = (ix * n_grid + iy) * n_grid + iz;
+                let mut dq = [qx - half_l, qy - half_l, qz - half_l];
+                for c in 0..3 {
+                    dq[c] -= box_size * (dq[c] / box_size).round();
+                }
+                let q = (dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2]).sqrt();
+                let k_q = k_profile(q);
+                let (a_q, adot_q, _) = eval_exact_ltb_state(t_init, h0, k_q);
+                let ratio = a_q / a_init;
+                pos_init.push([
+                    (half_l + ratio * dq[0]).rem_euclid(box_size),
+                    (half_l + ratio * dq[1]).rem_euclid(box_size),
+                    (half_l + ratio * dq[2]).rem_euclid(box_size),
+                ]);
+                let u_fac = a_init * (adot_q - h_init * a_q);
+                vel_init.push([u_fac * dq[0], u_fac * dq[1], u_fac * dq[2]]);
+
+                // Exact linear-order isotropic expansion invariant I = 3 * (a_q / a_init - 1)
+                let i_loc = 3.0 * (ratio - 1.0);
+                let bid = if q <= r1 {
+                    0usize
+                } else if q < r2 {
+                    1usize
+                } else {
+                    2usize
+                };
+                cell_basin_id[idx] = bid;
+                counts[bid] += 1;
+                i_sums[bid] += i_loc;
+            }
+        }
+    }
+
+    assert!(counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+    let w: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+    let i_av: Vec<f64> = (0..3).map(|b| i_sums[b] / (counts[b] as f64)).collect();
+    let core_is_void = k0 < 0.0;
+    let is_void_vec = vec![core_is_void, !core_is_void, false];
+
+    let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+        n_grid,
+        box_size,
+        3,
+        cell_basin_id,
+        w.clone(),
+        is_void_vec,
+    );
+    let dom_inputs: Vec<DomainInput> = (0..3)
+        .map(|b| {
+            let ib = i_av[b];
+            DomainInput {
+                w_lagrangian: w[b],
+                i_av: ib,
+                ii_av: (ib * ib) / 3.0,
+                iii_av: (ib * ib * ib) / 27.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: (w[b] * box_size.powi(3)).cbrt(),
+            }
+        })
+        .collect();
+
+    let mut tr = DomainTracker::new(
+        label.to_string(),
+        0,
+        bmesh,
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos_init,
+        vel_init,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::Backreaction,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    if enable_local_curv {
+        sim.update_local_curvature_fields(
+            &tr.boundary_mesh.vertex_basin_id,
+            &tr.a_sub,
+            &tr.r_curv_sub_gyr2,
+        );
+        sim.recompute_forces();
+    }
+
+    let mut a_core_max_err = 0.0_f64;
+    let mut a_core_final_err = 0.0_f64;
+    let mut h_core_final_err = 0.0_f64;
+    let mut r_curv_final_err = 0.0_f64;
+    let mut a_ext_final_err = 0.0_f64;
+    let mut a_core_final = a_init;
+    let mut a_core_exact_final = a_init;
+
+    let mut step = 0usize;
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &sim.vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start_step = tr.prev_t_gyr;
+        let use_vir = prepare_virial_and_triggers(
+            &mut tr,
+            Some(&b_states),
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        let q_pred = preview_backreaction_q_from_prepared(
+            &tr,
+            Some(&b_states),
+            &use_vir,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            BackreactionEstimator::Total,
+        );
+        let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+        let a_eds_curr = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+        commit_tracker_step(
+            &mut tr,
+            Some(&b_states),
+            &use_vir,
+            "Phase2_TetPM_APSD",
+            step,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds_curr,
+            diag.a_d,
+            h_r,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+        let q_final = tr.history.last().unwrap().q_total_gyr2;
+        sim.refine_backreaction_step(q_final);
+        if enable_local_curv {
+            sim.update_local_curvature_fields(
+                &tr.boundary_mesh.vertex_basin_id,
+                &tr.a_sub,
+                &tr.r_curv_sub_gyr2,
+            );
+        }
+
+        let (a_ex, adot_ex, r_ex) = eval_exact_ltb_state(diag.t_cosmic_gyr, h0, k0);
+        let h_ex = adot_ex / a_ex;
+        let a_num = tr.a_sub[0];
+        let h_num = tr.adot_sub[0] / a_num;
+        let r_num = tr.r_curv_sub_gyr2[0];
+
+        let a_err = (a_num - a_ex).abs() / a_ex;
+        let h_err = (h_num - h_ex).abs() / h_ex.abs().max(1e-12);
+        let r_err = (r_num - r_ex).abs() / r_ex.abs().max(1e-12);
+        let ext_err = (tr.a_sub[2] - a_eds_curr).abs() / a_eds_curr;
+
+        a_core_max_err = a_core_max_err.max(a_err);
+        a_core_final_err = a_err;
+        h_core_final_err = h_err;
+        r_curv_final_err = r_err;
+        a_ext_final_err = ext_err;
+        a_core_final = a_num;
+        a_core_exact_final = a_ex;
+
+        writeln!(
+            csv_writer,
+            "{},{},{},{:.6e},{:.6},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.6e},{:.6e},{:.4e}",
+            label,
+            enable_local_curv,
+            step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            a_num,
+            a_ex,
+            a_err,
+            h_num * KMS_PER_MPCGYR,
+            h_ex * KMS_PER_MPCGYR,
+            h_err,
+            r_num,
+            r_ex,
+            r_err
+        )
+        .unwrap();
+    }
+
+    LtbCaseMetrics {
+        label: label.to_string(),
+        local_curv_enabled: enable_local_curv,
+        a_core_final,
+        a_core_exact: a_core_exact_final,
+        a_core_max_rel_err: a_core_max_err,
+        a_core_final_rel_err: a_core_final_err,
+        h_core_final_rel_err: h_core_final_err,
+        r_curv_final_rel_err: r_curv_final_err,
+        a_ext_final_rel_err: a_ext_final_err,
+    }
+}
+
+/// Runs Benchmark 8: Compensated LTB (Swiss-Cheese) spherical void and closed overdensity
+/// in an EdS periodic 3-torus, comparing `local_curv = false` vs `true` against the exact
+/// parametric LTB dust solution.
+pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchmarkResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 8: Compensated LTB (Void & Overdensity, {}^3)   ", n_grid);
+    println!("------------------------------------------------------------");
+
+    let csv_path = out_dir.join("bench8_ltb_compensated.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("Failed to create bench8 CSV"));
+    writeln!(
+        w,
+        "case,local_curv,step,t_gyr,a_box,a_core_num,a_core_exact,a_rel_err,h_core_num,h_core_exact,h_rel_err,r_core_num,r_core_exact,r_rel_err"
+    )
+    .unwrap();
+
+    // 1. Open void: k0 = -3.0 * H0^2 from a_init=0.05 to a_end=0.45 (delta_void ~ -0.49)
+    let void_flat = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, false, &mut w);
+    let void_curv = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, true, &mut w);
+
+    // 2. Closed overdensity: k0 = +2.95 * H0^2 (turnaround at a_bg ~ 0.60, evolve to a_end=0.45)
+    let over_flat = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, false, &mut w);
+    let over_curv = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, true, &mut w);
+
+    for m in [&void_flat, &void_curv, &over_flat, &over_curv] {
+        println!(
+            "  [{:11} | curv={:5}] a_core={:.5} (exact={:.5}) | max_a_err={:.3e} | H_err={:.3e} | R_err={:.3e} | ext_err={:.3e}",
+            m.label,
+            m.local_curv_enabled,
+            m.a_core_final,
+            m.a_core_exact,
+            m.a_core_max_rel_err,
+            m.h_core_final_rel_err,
+            m.r_curv_final_rel_err,
+            m.a_ext_final_rel_err
+        );
+    }
+
+    LtbBenchmarkResults {
+        void_flat,
+        void_curv,
+        over_flat,
+        over_curv,
+    }
+}
+
+// ==============================================================================
+// BENCHMARK 9: NONLINEAR 1D ZEL'DOVICH WAVE IN EdS (SZEKERES CLASS II)
+// ==============================================================================
+
+#[derive(Clone, Debug)]
+pub struct Szekeres2Metrics {
+    pub local_curv_enabled: bool,
+    pub a_final: f64,
+    pub x_l2_rel_err: f64,
+    pub v_l2_rel_err: f64,
+    pub a_over_rel_err: f64,
+    pub a_void_rel_err: f64,
+    pub q_torus_max_abs: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Szekeres2BenchmarkResults {
+    pub flat: Szekeres2Metrics,
+    pub curv: Szekeres2Metrics,
+}
+
+fn run_single_szekeres2_case(
+    n_grid: usize,
+    enable_local_curv: bool,
+    csv_writer: &mut BufWriter<File>,
+) -> Szekeres2Metrics {
+    let box_size = 64.0_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_cross = 0.50_f64;
+    let a_end = 0.42_f64; // a / a_cross = 0.84 -> delta_max = 5.25 (strongly nonlinear, pre-caustic)
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let k = 2.0 * PI / box_size;
+    let dx_sheet = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+
+    let mut q_x = Vec::with_capacity(n_tot);
+    let mut pos_init = Vec::with_capacity(n_tot);
+    let mut vel_init = Vec::with_capacity(n_tot);
+    let mut cell_basin_id = vec![0usize; n_tot];
+    let mut over_count = 0usize;
+    let mut i_sum_over = 0.0_f64;
+    let mut i_sum_void = 0.0_f64;
+
+    let dx_amp_init = (a_init / a_cross) / k;
+    let u_amp_init = (h0 * a_init.powf(1.5) / a_cross) / k;
+
+    for ix in 0..n_grid {
+        let xq = (ix as f64) * dx_sheet;
+        let s = (k * xq).sin();
+        let c = (k * xq).cos();
+        // Displacement x = q - (a/a_cross)/k * sin(kq) -> dx/dq = 1 - (a/a_cross) cos(kq)
+        // Overdensity around q=0 (cos > 0), void around q=L/2 (cos < 0)
+        let i_loc = -(a_init / a_cross) * c;
+        let bid = if i_loc <= 0.0 { 0usize } else { 1usize };
+        for iy in 0..n_grid {
+            for iz in 0..n_grid {
+                let idx = (ix * n_grid + iy) * n_grid + iz;
+                q_x.push(xq);
+                pos_init.push([
+                    (xq - dx_amp_init * s).rem_euclid(box_size),
+                    (iy as f64) * dx_sheet,
+                    (iz as f64) * dx_sheet,
+                ]);
+                vel_init.push([-u_amp_init * s, 0.0, 0.0]);
+                cell_basin_id[idx] = bid;
+                if bid == 0 {
+                    over_count += 1;
+                    i_sum_over += i_loc;
+                } else {
+                    i_sum_void += i_loc;
+                }
+            }
+        }
+    }
+
+    let w0 = (over_count as f64) / (n_tot as f64);
+    let w1 = 1.0 - w0;
+    let i0 = i_sum_over / (over_count as f64);
+    let i1 = i_sum_void / ((n_tot - over_count) as f64);
+
+    let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+        n_grid,
+        box_size,
+        2,
+        cell_basin_id,
+        vec![w0, w1],
+        vec![false, true],
+    );
+    let dom_inputs = vec![
+        DomainInput {
+            w_lagrangian: w0,
+            i_av: i0,
+            ii_av: 0.0,
+            iii_av: 0.0,
+            sigma_v_kms: 0.0,
+            l_eff_mpc: (w0 * box_size.powi(3)).cbrt(),
+        },
+        DomainInput {
+            w_lagrangian: w1,
+            i_av: i1,
+            ii_av: 0.0,
+            iii_av: 0.0,
+            sigma_v_kms: 0.0,
+            l_eff_mpc: (w1 * box_size.powi(3)).cbrt(),
+        },
+    ];
+    let mut tr = DomainTracker::new(
+        "szekeres2".to_string(),
+        0,
+        bmesh,
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos_init,
+        vel_init,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::Backreaction,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    if enable_local_curv {
+        sim.update_local_curvature_fields(
+            &tr.boundary_mesh.vertex_basin_id,
+            &tr.a_sub,
+            &tr.r_curv_sub_gyr2,
+        );
+        sim.recompute_forces();
+    }
+
+    let inv_box = 1.0 / box_size;
+    let mut x_l2_rel_err = 0.0_f64;
+    let mut v_l2_rel_err = 0.0_f64;
+    let mut a_over_rel_err = 0.0_f64;
+    let mut a_void_rel_err = 0.0_f64;
+    let mut q_torus_max_abs = 0.0_f64;
+
+    let mut step = 0usize;
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &sim.vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start_step = tr.prev_t_gyr;
+        let use_vir = prepare_virial_and_triggers(
+            &mut tr,
+            Some(&b_states),
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        let q_pred = preview_backreaction_q_from_prepared(
+            &tr,
+            Some(&b_states),
+            &use_vir,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            BackreactionEstimator::Total,
+        );
+        let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+        commit_tracker_step(
+            &mut tr,
+            Some(&b_states),
+            &use_vir,
+            "Phase2_TetPM_APSD",
+            step,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_r,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+        let q_final = tr.history.last().unwrap().q_total_gyr2;
+        sim.refine_backreaction_step(q_final);
+        if enable_local_curv {
+            sim.update_local_curvature_fields(
+                &tr.boundary_mesh.vertex_basin_id,
+                &tr.a_sub,
+                &tr.r_curv_sub_gyr2,
+            );
+        }
+
+        // Exact Szekeres Class II / EdS 1D Zel'dovich profiles at a_eds
+        let dx_amp_ex = (a_eds / a_cross) / k;
+        let u_amp_ex = (h0 * a_eds.powf(1.5) / a_cross) / k;
+        let mut x_err_sq = 0.0_f64;
+        let mut x_ref_sq = 0.0_f64;
+        let mut v_err_sq = 0.0_f64;
+        let mut v_ref_sq = 0.0_f64;
+        for i in 0..n_tot {
+            let xq = q_x[i];
+            let s = (k * xq).sin();
+            let psi_ex = -dx_amp_ex * s;
+            let u_ex = -u_amp_ex * s;
+            let mut psi_num = sim.pos[i][0] - xq;
+            psi_num -= box_size * (psi_num * inv_box).round();
+            x_err_sq += (psi_num - psi_ex).powi(2);
+            x_ref_sq += psi_ex * psi_ex;
+            v_err_sq += (sim.vel[i][0] - u_ex).powi(2);
+            v_ref_sq += u_ex * u_ex;
+        }
+        x_l2_rel_err = (x_err_sq / x_ref_sq.max(1e-30)).sqrt();
+        v_l2_rel_err = (v_err_sq / v_ref_sq.max(1e-30)).sqrt();
+
+        let a_over_ex = a_eds * (1.0 - (2.0 / PI) * (a_eds / a_cross)).cbrt();
+        let a_void_ex = a_eds * (1.0 + (2.0 / PI) * (a_eds / a_cross)).cbrt();
+        a_over_rel_err = (tr.a_sub[0] - a_over_ex).abs() / a_over_ex;
+        a_void_rel_err = (tr.a_sub[1] - a_void_ex).abs() / a_void_ex;
+        q_torus_max_abs = q_torus_max_abs.max(diag.q_torus_signed_gyr2.abs());
+
+        writeln!(
+            csv_writer,
+            "{},{},{:.6e},{:.6},{:.4e},{:.4e},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.4e}",
+            enable_local_curv,
+            step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            x_l2_rel_err,
+            v_l2_rel_err,
+            tr.a_sub[0],
+            a_over_ex,
+            a_over_rel_err,
+            tr.a_sub[1],
+            a_void_ex,
+            a_void_rel_err,
+            diag.q_torus_signed_gyr2
+        )
+        .unwrap();
+    }
+
+    Szekeres2Metrics {
+        local_curv_enabled: enable_local_curv,
+        a_final: sim.a_d,
+        x_l2_rel_err,
+        v_l2_rel_err,
+        a_over_rel_err,
+        a_void_rel_err,
+        q_torus_max_abs,
+    }
+}
+
+/// Runs Benchmark 9: Nonlinear 1D Zel'dovich plane wave in EdS (Szekeres Class II)
+/// up to `a / a_cross = 0.84` (`delta_max = 5.25`), comparing `local_curv = false` vs `true`.
+pub fn run_benchmark_szekeres2_zeldovich(
+    out_dir: &Path,
+    n_grid: usize,
+) -> Szekeres2BenchmarkResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 9: Nonlinear 1D Zel'dovich / Szekeres II ({}^3) ", n_grid);
+    println!("------------------------------------------------------------");
+
+    let csv_path = out_dir.join("bench9_szekeres2_zeldovich.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("Failed to create bench9 CSV"));
+    writeln!(
+        w,
+        "local_curv,step,t_gyr,a_box,x_l2_rel_err,v_l2_rel_err,a_over_num,a_over_ex,a_over_err,a_void_num,a_void_ex,a_void_err,q_torus_gyr2"
+    )
+    .unwrap();
+
+    let flat = run_single_szekeres2_case(n_grid, false, &mut w);
+    let curv = run_single_szekeres2_case(n_grid, true, &mut w);
+
+    for m in [&flat, &curv] {
+        println!(
+            "  [curv={:5}] a={:.4} | x_L2={:.3e} | v_L2={:.3e} | a_over_err={:.3e} | a_void_err={:.3e} | max|Q_T3|={:.3e}",
+            m.local_curv_enabled,
+            m.a_final,
+            m.x_l2_rel_err,
+            m.v_l2_rel_err,
+            m.a_over_rel_err,
+            m.a_void_rel_err,
+            m.q_torus_max_abs
+        );
+    }
+
+    Szekeres2BenchmarkResults { flat, curv }
+}
+
+#[cfg(test)]
+mod analytic_tests {
+    use super::*;
+
+    #[test]
+    fn test_bench8_compensated_ltb_exact_void_and_overdensity() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench8");
+        let res = run_benchmark_ltb_compensated(&dir, 16);
+        assert!(
+            res.void_flat.a_core_max_rel_err < 0.04,
+            "LTB void (flat Poisson) max a_core err too large: {:.3e}",
+            res.void_flat.a_core_max_rel_err
+        );
+        assert!(
+            res.over_flat.a_core_max_rel_err < 0.09,
+            "LTB overdensity (flat Poisson) max a_core err too large: {:.3e}",
+            res.over_flat.a_core_max_rel_err
+        );
+        assert!(
+            res.void_flat.a_ext_final_rel_err < 0.01,
+            "LTB compensated EdS exterior drifted: {:.3e}",
+            res.void_flat.a_ext_final_rel_err
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench9_szekeres2_nonlinear_zeldovich_eds() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench9");
+        let res = run_benchmark_szekeres2_zeldovich(&dir, 16);
+        assert!(
+            res.flat.x_l2_rel_err < 0.08,
+            "Szekeres II x L2 err too large: {:.3e}",
+            res.flat.x_l2_rel_err
+        );
+        assert!(
+            res.flat.v_l2_rel_err < 0.15,
+            "Szekeres II v L2 err too large: {:.3e}",
+            res.flat.v_l2_rel_err
+        );
+        assert!(
+            res.flat.q_torus_max_abs < 1e-20,
+            "T^3 signed Stokes Q_D should vanish: {:.3e}",
+            res.flat.q_torus_max_abs
         );
         let _ = fs::remove_dir_all(&dir);
     }

@@ -7,9 +7,10 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use phase_scalav::benchmarks::{
-    run_benchmark_momentum_layzer_irvine, run_benchmark_ramses_compare,
-    run_benchmark_rza2_integrability, run_benchmark_stokes_hamilton, run_benchmark_tophat,
-    run_benchmark_wiegand_buchert_2010, run_benchmark_zeldovich,
+    run_benchmark_ltb_compensated, run_benchmark_momentum_layzer_irvine,
+    run_benchmark_ramses_compare, run_benchmark_rza2_integrability, run_benchmark_stokes_hamilton,
+    run_benchmark_szekeres2_zeldovich, run_benchmark_tophat, run_benchmark_wiegand_buchert_2010,
+    run_benchmark_zeldovich,
 };
 use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::hybrid::{
@@ -1673,6 +1674,10 @@ struct SnapCliArgs {
     /// Phase-2 subdomain evolution backend ('direct' = Gauss-Stokes boundary integrals, 'rza2' = analytic RZA2 ODE)
     #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
     evolution: CliEvolutionMode,
+
+    /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source (`true` / `false`)
+    #[arg(long = "local-curv-poisson", default_value_t = true, action = clap::ArgAction::Set)]
+    local_curv_poisson: bool,
 }
 
 impl SnapCliArgs {
@@ -1701,6 +1706,7 @@ impl SnapCliArgs {
             evolution_mode: self.evolution.into(),
             backreaction_source: self.backreaction_source,
             backreaction_estimator: self.backreaction_estimator.into(),
+            local_curv_poisson: self.local_curv_poisson,
         }
     }
 }
@@ -1958,6 +1964,24 @@ enum Commands {
         /// Number of N-body steps
         #[arg(default_value_t = 60)]
         n_steps: usize,
+    },
+    /// Benchmark 8: Compensated LTB (Swiss-Cheese) exact parametric void & overdensity A/B test
+    BenchLtb {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// 3D grid resolution
+        #[arg(default_value_t = 32)]
+        n_grid: usize,
+    },
+    /// Benchmark 9: Nonlinear 1D Zel'dovich wave in EdS (Szekeres Class II) A/B test
+    BenchSzekeres2 {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// 3D grid resolution
+        #[arg(default_value_t = 32)]
+        n_grid: usize,
     },
 }
 
@@ -2220,6 +2244,12 @@ fn main() {
             n_steps,
         } => {
             run_benchmark_momentum_layzer_irvine(&out_dir, n_grid, n_steps);
+        }
+        Commands::BenchLtb { out_dir, n_grid } => {
+            run_benchmark_ltb_compensated(&out_dir, n_grid);
+        }
+        Commands::BenchSzekeres2 { out_dir, n_grid } => {
+            run_benchmark_szekeres2_zeldovich(&out_dir, n_grid);
         }
         Commands::BenchAll {
             out_dir,
@@ -2548,5 +2578,34 @@ mod cli_tests {
             "soon",
         ]);
         assert!(bad_str.is_err());
+    }
+
+    #[test]
+    fn test_local_curv_poisson_flag_default_and_override() {
+        let def = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
+            .expect("Expected default hybrid to parse");
+        match def.command {
+            Commands::Hybrid { snap, .. } => {
+                assert!(snap.to_config().local_curv_poisson);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+
+        let off = parse(&[
+            "phase-scalav",
+            "hybrid",
+            "/tmp/ic",
+            "/tmp/out",
+            "run0",
+            "--local-curv-poisson",
+            "false",
+        ])
+        .expect("Expected --local-curv-poisson false to parse");
+        match off.command {
+            Commands::Hybrid { snap, .. } => {
+                assert!(!snap.to_config().local_curv_poisson);
+            }
+            other => panic!("Expected Hybrid command, got {:?}", other),
+        }
     }
 }
