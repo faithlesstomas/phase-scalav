@@ -255,7 +255,7 @@ pub struct HybridSnapConfig {
     /// Backreaction estimator (`Total` Eq. 46 vs `Biscale` Eq. 55) used in `Backreaction` mode.
     pub backreaction_estimator: BackreactionEstimator,
     /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source.
-    /// Default: `true`.
+    /// Default: `false` (exact flat-T^3 Poisson; opt-in via `--local-curv-poisson true`).
     pub local_curv_poisson: bool,
 }
 
@@ -274,7 +274,7 @@ impl Default for HybridSnapConfig {
             evolution_mode: DomainEvolutionMode::TetpmDirect,
             backreaction_source: BackreactionSource::Twd,
             backreaction_estimator: BackreactionEstimator::Total,
-            local_curv_poisson: true,
+            local_curv_poisson: false,
         }
     }
 }

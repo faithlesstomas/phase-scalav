@@ -1679,8 +1679,8 @@ struct SnapCliArgs {
     #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
     evolution: CliEvolutionMode,
 
-    /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source (`true` / `false`)
-    #[arg(long = "local-curv-poisson", default_value_t = true, action = clap::ArgAction::Set)]
+    /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source (`true` / `false`, default: `false`)
+    #[arg(long = "local-curv-poisson", default_value_t = false, action = clap::ArgAction::Set)]
     local_curv_poisson: bool,
 }
 
@@ -2623,30 +2623,30 @@ mod cli_tests {
 
     #[test]
     fn test_local_curv_poisson_flag_default_and_override() {
-        let def = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
-            .expect("Expected default hybrid to parse");
+        let def = parse(&["phase-scalav", "run", "/tmp/ic", "/tmp/out", "run0"])
+            .expect("Expected default run to parse");
         match def.command {
             Commands::Run { snap, .. } => {
-                assert!(snap.to_config().local_curv_poisson);
+                assert!(!snap.to_config().local_curv_poisson);
             }
-            other => panic!("Expected Hybrid command, got {:?}", other),
+            other => panic!("Expected Run command, got {:?}", other),
         }
 
-        let off = parse(&[
+        let on = parse(&[
             "phase-scalav",
-            "hybrid",
+            "run",
             "/tmp/ic",
             "/tmp/out",
             "run0",
             "--local-curv-poisson",
-            "false",
+            "true",
         ])
-        .expect("Expected --local-curv-poisson false to parse");
-        match off.command {
+        .expect("Expected --local-curv-poisson true to parse");
+        match on.command {
             Commands::Run { snap, .. } => {
-                assert!(!snap.to_config().local_curv_poisson);
+                assert!(snap.to_config().local_curv_poisson);
             }
-            other => panic!("Expected Hybrid command, got {:?}", other),
+            other => panic!("Expected Run command, got {:?}", other),
         }
     }
 
