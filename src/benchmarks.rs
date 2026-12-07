@@ -2490,6 +2490,679 @@ pub fn run_benchmark_szekeres1_integrability(
     Szekeres1BenchmarkResults { flat, curv }
 }
 
+// ==============================================================================
+// BENCHMARK 11: SILENT UNIVERSE (SIMSILUN) HEAD-TO-HEAD COMPARISON
+// ==============================================================================
+
+/// Exact 3-eigenvalue 1+3 Silent Universe (Bolejko 2018 / Bruni-Matarrese-Pantano 1995)
+/// dust ODE state for a single Lagrangian domain (`H_ab = 0`, `Lambda = 0`).
+#[derive(Clone, Copy, Debug)]
+pub struct SilentDomainState {
+    pub kappa_rho: f64,     // 8*pi*G*rho [Gyr^-2]
+    pub theta: f64,         // expansion scalar 3*H_k [Gyr^-1]
+    pub sigma: [f64; 3],    // principal shear eigenvalues [Gyr^-1], sum = 0
+    pub weyl_e: [f64; 3],   // electric Weyl eigenvalues [Gyr^-2], sum = 0
+    pub collapsed: bool,
+    pub v_vir: f64,
+}
+
+impl SilentDomainState {
+    /// Initializes a Silent Universe domain in the EdS growing mode from deformation
+    /// eigenvalues `(l1, l2, l3)` at `a_init`, `h_init` [Gyr^-1].
+    pub fn from_eds_eigenvalues(l1: f64, l2: f64, l3: f64, h_init: f64) -> Self {
+        let i_inv = l1 + l2 + l3;
+        let kappa_rho = 3.0 * h_init * h_init * (1.0 - i_inv).max(0.02);
+        let theta = 3.0 * h_init + h_init * i_inv;
+        let mean_l = i_inv / 3.0;
+        let s1 = h_init * (l1 - mean_l);
+        let s2 = h_init * (l2 - mean_l);
+        let s3 = h_init * (l3 - mean_l);
+        // Linear EdS growing mode: E_a = -(3/2) H_init * sigma_a
+        let e1 = -1.5 * h_init * s1;
+        let e2 = -1.5 * h_init * s2;
+        let e3 = -1.5 * h_init * s3;
+        Self {
+            kappa_rho,
+            theta,
+            sigma: [s1, s2, s3],
+            weyl_e: [e1, e2, e3],
+            collapsed: false,
+            v_vir: 0.0,
+        }
+    }
+
+    /// Advances the 8-variable Silent Universe ODE by `dt_gyr` via RK4, stabilizing
+    /// collapsed domains at `rho / rho_bg >= 178` (standard `simsilun` virial freeze).
+    pub fn step_rk4(&mut self, dt_gyr: f64, kappa_rho_bg: f64, v_init: f64, kappa_rho_init: f64) {
+        if self.collapsed || dt_gyr <= 1e-12 {
+            return;
+        }
+        let deriv = |y: [f64; 8]| -> [f64; 8] {
+            let kr = y[0].max(1e-30);
+            let th = y[1];
+            let s = [y[2], y[3], y[4]];
+            let e = [y[5], y[6], y[7]];
+            let s2 = s[0] * s[0] + s[1] * s[1] + s[2] * s[2];
+            let se = s[0] * e[0] + s[1] * e[1] + s[2] * e[2];
+            let d_kr = -th * kr;
+            let d_th = -(1.0 / 3.0) * th * th - s2 - 0.5 * kr;
+            let mut d_s = [0.0; 3];
+            let mut d_e = [0.0; 3];
+            for a in 0..3 {
+                d_s[a] = -(2.0 / 3.0) * th * s[a] - s[a] * s[a] + (1.0 / 3.0) * s2 - e[a];
+                d_e[a] = -th * e[a] + 3.0 * s[a] * e[a] - se - 0.5 * kr * s[a];
+            }
+            [d_kr, d_th, d_s[0], d_s[1], d_s[2], d_e[0], d_e[1], d_e[2]]
+        };
+
+        let n_sub = 4usize;
+        let h = dt_gyr / (n_sub as f64);
+        let mut y = [
+            self.kappa_rho,
+            self.theta,
+            self.sigma[0],
+            self.sigma[1],
+            self.sigma[2],
+            self.weyl_e[0],
+            self.weyl_e[1],
+            self.weyl_e[2],
+        ];
+        for _ in 0..n_sub {
+            let k1 = deriv(y);
+            let mut y2 = [0.0; 8];
+            for i in 0..8 {
+                y2[i] = y[i] + 0.5 * h * k1[i];
+            }
+            let k2 = deriv(y2);
+            let mut y3 = [0.0; 8];
+            for i in 0..8 {
+                y3[i] = y[i] + 0.5 * h * k2[i];
+            }
+            let k3 = deriv(y3);
+            let mut y4 = [0.0; 8];
+            for i in 0..8 {
+                y4[i] = y[i] + h * k3[i];
+            }
+            let k4 = deriv(y4);
+            for i in 0..8 {
+                y[i] += (h / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+            }
+            if !y[0].is_finite() || y[0] >= 178.0 * kappa_rho_bg {
+                self.collapsed = true;
+                self.kappa_rho = 178.0 * kappa_rho_bg;
+                self.theta = 0.0;
+                self.sigma = [0.0; 3];
+                self.weyl_e = [0.0; 3];
+                self.v_vir = v_init * (kappa_rho_init / self.kappa_rho);
+                return;
+            }
+        }
+        self.kappa_rho = y[0];
+        self.theta = y[1];
+        self.sigma = [y[2], y[3], y[4]];
+        self.weyl_e = [y[5], y[6], y[7]];
+    }
+
+    /// Exact Hamiltonian spatial scalar curvature `^3R = 2*kappa*rho - (2/3)*theta^2 + sum(sigma_a^2)`.
+    pub fn spatial_curvature_gyr2(&self) -> f64 {
+        let s2 = self.sigma[0] * self.sigma[0]
+            + self.sigma[1] * self.sigma[1]
+            + self.sigma[2] * self.sigma[2];
+        2.0 * self.kappa_rho - (2.0 / 3.0) * self.theta * self.theta + s2
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SimsilunCompareResults {
+    pub a_final_silent: f64,
+    pub om_r_silent: f64,
+    pub om_q_silent: f64,
+    pub a_final_rza2: f64,
+    pub om_r_rza2: f64,
+    pub om_q_rza2: f64,
+    pub a_final_raych: f64,
+    pub om_r_raych: f64,
+    pub om_q_raych: f64,
+    pub a_final_direct: f64,
+    pub om_r_direct: f64,
+    pub om_q_direct: f64,
+}
+
+/// Runs Benchmark 11: Head-to-head comparison of the exact 1+3 Silent Universe (`simsilun`)
+/// ODE system against `phase-scalav` (`Rza2`, `RaychaudhuriDirect`, and `TetpmDirect`) on an
+/// identical 3D triaxial periodic perturbation.
+pub fn run_benchmark_simsilun_compare(
+    out_dir: &Path,
+    n_grid: usize,
+) -> SimsilunCompareResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 11: Silent Universe (simsilun) vs phase-scalav ({}^3)", n_grid);
+    println!("------------------------------------------------------------");
+
+    let box_size = 64.0_f64;
+    let h0_kmsmpc = 70.0_f64;
+    let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.40_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init = h0 / a_init.powf(1.5);
+    let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+    let k = 2.0 * PI / box_size;
+    let dx = box_size / (n_grid as f64);
+
+    // Triaxial 3D sinusoidal perturbation (distinct amplitudes along x, y, z -> non-zero shear & Weyl E)
+    let ax = 0.045_f64;
+    let ay = 0.032_f64;
+    let az = 0.020_f64;
+    let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = sheet.idx(ix, iy, iz);
+                let px = -(ax / k) * (k * qx).sin();
+                let py = -(ay / k) * (k * qy).sin();
+                let pz = -(az / k) * (k * qz).sin();
+                sheet.psi_x[idx] = px;
+                sheet.psi_y[idx] = py;
+                sheet.psi_z[idx] = pz;
+                sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                sheet.vx[idx] = a_init * h_init_kmsmpc * px;
+                sheet.vy[idx] = a_init * h_init_kmsmpc * py;
+                sheet.vz[idx] = a_init * h_init_kmsmpc * pz;
+            }
+        }
+    }
+
+    let cells = crate::watershed::compute_cell_quantities(&sheet, a_init.sqrt() / h0_kmsmpc);
+    let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells, 4);
+    let ws_inputs: Vec<DomainInput> = ws_p
+        .basins
+        .iter()
+        .map(|b| DomainInput {
+            w_lagrangian: b.w_lagrangian,
+            i_av: b.i_av,
+            ii_av: b.ii_av,
+            iii_av: b.iii_av,
+            sigma_v_kms: b.sigma_v,
+            l_eff_mpc: b.l_eff_mpch / crate::watershed::H_EFF_REF,
+        })
+        .collect();
+
+    // 1. Run Silent Universe (simsilun) on the exact same cell eigenvalue distribution
+    let n_tot = n_grid * n_grid * n_grid;
+    let mut silent_cells: Vec<(SilentDomainState, f64, f64)> = Vec::with_capacity(n_tot);
+    let w_cell = 1.0 / (n_tot as f64);
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        let l1 = -ax * (k * qx).cos();
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            let l2 = -ay * (k * qy).cos();
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let l3 = -az * (k * qz).cos();
+                let st = SilentDomainState::from_eds_eigenvalues(l1, l2, l3, h_init);
+                let kr_init = st.kappa_rho;
+                silent_cells.push((st, w_cell * a_init.powi(3), kr_init));
+            }
+        }
+    }
+
+    let t_end = t1_gyr * a_end.powf(1.5);
+    let n_silent_steps = 80usize;
+    let dt_s = (t_end - t_init) / (n_silent_steps as f64);
+    for step in 1..=n_silent_steps {
+        let t_curr = t_init + (step as f64) * dt_s;
+        let a_eds = (t_curr / t1_gyr).powf(2.0 / 3.0);
+        let kr_bg = 3.0 * h0 * h0 / a_eds.powi(3);
+        for (st, v_i, kr_i) in &mut silent_cells {
+            st.step_rk4(dt_s, kr_bg, *v_i, *kr_i);
+        }
+    }
+    let mut v_tot_s = 0.0_f64;
+    let mut v_th_s = 0.0_f64;
+    let mut v_r_s = 0.0_f64;
+    let mut v_kr_s = 0.0_f64;
+    for (st, v_i, kr_i) in &silent_cells {
+        let vk = if st.collapsed {
+            st.v_vir
+        } else {
+            *v_i * (*kr_i / st.kappa_rho.max(1e-30))
+        };
+        v_tot_s += vk;
+        v_th_s += vk * st.theta;
+        v_r_s += vk * st.spatial_curvature_gyr2();
+        v_kr_s += vk * st.kappa_rho;
+    }
+    let a_final_silent = v_tot_s.cbrt();
+    let h_silent = (v_th_s / v_tot_s) / 3.0;
+    let om_m_silent = (v_kr_s / v_tot_s) / (3.0 * h_silent * h_silent);
+    let om_r_silent = -(v_r_s / v_tot_s) / (6.0 * h_silent * h_silent);
+    let om_q_silent = 1.0 - om_m_silent - om_r_silent;
+
+    // 2. Run phase-scalav in 3 evolution modes on the exact same IC
+    let run_mode = |mode: DomainEvolutionMode| -> (f64, f64, f64) {
+        let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+        let mut tr = DomainTracker::new(
+            format!("{:?}", mode),
+            0,
+            ws_bmesh,
+            &ws_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        for i in 0..n_tot {
+            pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+        }
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        let vel: Vec<[f64; 3]> = (0..n_tot)
+            .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+            .collect();
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::Backreaction,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.recompute_forces();
+        let mut step = 0usize;
+        while sim.a_d < a_end && step < 300 {
+            step += 1;
+            let diag = sim.step(None);
+            let h_box = sim.hubble_inv_gyr();
+            let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                &sim.pos,
+                &sim.vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                diag.a_d,
+                h_box,
+                sim.h0_inv_gyr,
+                sim.omega_m,
+            );
+            let t_start_step = tr.prev_t_gyr;
+            let use_vir = prepare_virial_and_triggers(
+                &mut tr,
+                Some(&b_states),
+                t_start_step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                mode,
+            );
+            let q_pred = preview_backreaction_q_from_prepared(
+                &tr,
+                Some(&b_states),
+                &use_vir,
+                t_start_step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                mode,
+                BackreactionEstimator::Total,
+            );
+            let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+            let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+            commit_tracker_step(
+                &mut tr,
+                Some(&b_states),
+                &use_vir,
+                "Phase2_TetPM_APSD",
+                step,
+                t_start_step,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds,
+                diag.a_d,
+                h_r,
+                mode,
+                diag.max_velocity_kms,
+                0,
+                0,
+                diag.inverted_tets,
+            );
+            sim.refine_backreaction_step(tr.history.last().unwrap().q_total_gyr2);
+        }
+        let last = tr.history.last().unwrap();
+        (last.a_eff, last.om_r_eff, last.om_q_eff)
+    };
+
+    let (a_final_rza2, om_r_rza2, om_q_rza2) = run_mode(DomainEvolutionMode::Rza2);
+    let (a_final_raych, om_r_raych, om_q_raych) = run_mode(DomainEvolutionMode::RaychaudhuriDirect);
+    let (a_final_direct, om_r_direct, om_q_direct) = run_mode(DomainEvolutionMode::TetpmDirect);
+
+    let csv_path = out_dir.join("bench11_simsilun_compare.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("Failed to create bench11 CSV"));
+    writeln!(w, "model,a_final,om_m,om_r,om_q").unwrap();
+    writeln!(
+        w,
+        "silent_universe,{:.6},{:.6},{:+.6},{:+.6}",
+        a_final_silent, om_m_silent, om_r_silent, om_q_silent
+    )
+    .unwrap();
+    writeln!(
+        w,
+        "rza2,{:.6},{:.6},{:+.6},{:+.6}",
+        a_final_rza2,
+        1.0 - om_r_rza2 - om_q_rza2,
+        om_r_rza2,
+        om_q_rza2
+    )
+    .unwrap();
+    writeln!(
+        w,
+        "raychaudhuri_direct,{:.6},{:.6},{:+.6},{:+.6}",
+        a_final_raych,
+        1.0 - om_r_raych - om_q_raych,
+        om_r_raych,
+        om_q_raych
+    )
+    .unwrap();
+    writeln!(
+        w,
+        "tetpm_direct,{:.6},{:.6},{:+.6},{:+.6}",
+        a_final_direct,
+        1.0 - om_r_direct - om_q_direct,
+        om_r_direct,
+        om_q_direct
+    )
+    .unwrap();
+
+    println!(
+        "  [Silent Universe]    a={:.5} | Om_R={:+.5} | Om_Q={:+.5}",
+        a_final_silent, om_r_silent, om_q_silent
+    );
+    println!(
+        "  [Rza2]               a={:.5} | Om_R={:+.5} | Om_Q={:+.5}",
+        a_final_rza2, om_r_rza2, om_q_rza2
+    );
+    println!(
+        "  [RaychaudhuriDirect] a={:.5} | Om_R={:+.5} | Om_Q={:+.5}",
+        a_final_raych, om_r_raych, om_q_raych
+    );
+    println!(
+        "  [TetpmDirect]        a={:.5} | Om_R={:+.5} | Om_Q={:+.5}",
+        a_final_direct, om_r_direct, om_q_direct
+    );
+
+    SimsilunCompareResults {
+        a_final_silent,
+        om_r_silent,
+        om_q_silent,
+        a_final_rza2,
+        om_r_rza2,
+        om_q_rza2,
+        a_final_raych,
+        om_r_raych,
+        om_q_raych,
+        a_final_direct,
+        om_r_direct,
+        om_q_direct,
+    }
+}
+
+// ==============================================================================
+// BENCHMARK 12: EINSTEIN TOOLKIT (FLRWSolver) 3D SINGLE-MODE SINUSOID BENCHMARK
+// ==============================================================================
+
+#[derive(Clone, Debug)]
+pub struct Etk3dSinResults {
+    pub a_final: f64,
+    pub delta_max: f64,
+    pub delta_min: f64,
+    pub om_r_raych: f64,
+    pub om_q_raych: f64,
+    pub max_abs_psi6_minus_1: f64,
+    pub rms_phi_over_c2: f64,
+}
+
+/// Runs Benchmark 12: Canonical 3D single-mode sinusoidal perturbation on periodic T^3
+/// matching the Einstein Toolkit `FLRWSolver` setup (Bentivegna & Bruni 2016; Macpherson et al. 2017/2019).
+/// Exports full trajectory + weak-field conformal volume diagnostic `psi^6 - 1` to `bench12_etk_3dsin.csv`.
+pub fn run_benchmark_etk_3dsin(out_dir: &Path, n_grid: usize) -> Etk3dSinResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 12: Einstein Toolkit (FLRWSolver) 3D Sinusoid ({}^3)", n_grid);
+    println!("------------------------------------------------------------");
+
+    // Matched to scripts/etk_flrwsolver_3dsin.par:
+    // L = 100 Mpc/h (H0 = 70 -> 142.857 Mpc), a_init = 0.01 (z = 99), evolve to a_end = 0.25 (pre-caustic)
+    let h0_kmsmpc = 70.0_f64;
+    let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let box_size = 100.0_f64;
+    let a_init = 0.01_f64;
+    let a_end = 0.25_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+    let k = 2.0 * PI / box_size;
+    let dx = box_size / (n_grid as f64);
+
+    // Dimensionless single-mode displacement amplitude per axis at a_init:
+    // delta_i(q) = amp_axis * (cos(k x) + cos(k y) + cos(k z)), max(delta_i) = 3 * amp_axis = 0.024
+    // By a_end = 0.25 (25x linear growth), linear delta_peak ~ 0.60 -> nonlinear delta_peak ~ 1.5 (pre-caustic!)
+    let amp_axis = 0.008_f64;
+    let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = sheet.idx(ix, iy, iz);
+                let px = -(amp_axis / k) * (k * qx).sin();
+                let py = -(amp_axis / k) * (k * qy).sin();
+                let pz = -(amp_axis / k) * (k * qz).sin();
+                sheet.psi_x[idx] = px;
+                sheet.psi_y[idx] = py;
+                sheet.psi_z[idx] = pz;
+                sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                sheet.vx[idx] = a_init * h_init_kmsmpc * px;
+                sheet.vy[idx] = a_init * h_init_kmsmpc * py;
+                sheet.vz[idx] = a_init * h_init_kmsmpc * pz;
+            }
+        }
+    }
+
+    let cells = crate::watershed::compute_cell_quantities(&sheet, a_init.sqrt() / h0_kmsmpc);
+    let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells, 4);
+    let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+    let ws_inputs: Vec<DomainInput> = ws_p
+        .basins
+        .iter()
+        .map(|b| DomainInput {
+            w_lagrangian: b.w_lagrangian,
+            i_av: b.i_av,
+            ii_av: b.ii_av,
+            iii_av: b.iii_av,
+            sigma_v_kms: b.sigma_v,
+            l_eff_mpc: b.l_eff_mpch / crate::watershed::H_EFF_REF,
+        })
+        .collect();
+
+    let mut tr = DomainTracker::new(
+        "etk_3dsin".to_string(),
+        0,
+        ws_bmesh,
+        &ws_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    let n_tot = n_grid * n_grid * n_grid;
+    let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+    for i in 0..n_tot {
+        pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+    }
+    let u_scale = a_init / KMS_PER_MPCGYR;
+    let vel: Vec<[f64; 3]> = (0..n_tot)
+        .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+        .collect();
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos,
+        vel,
+        tets,
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::Backreaction,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    sim.recompute_forces();
+
+    let csv_path = out_dir.join("bench12_etk_3dsin.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("Failed to create bench12 CSV"));
+    writeln!(
+        w,
+        "step,t_gyr,a_eds,a_eff,h_eff_kmsmpc,om_m,om_r,om_q,delta_max,delta_min,mean_psi6_m1,max_abs_psi6_m1,rms_phi_c2"
+    )
+    .unwrap();
+
+    let rho_bar = sim.total_mass / box_size.powi(3);
+    let mut delta_max = 0.0_f64;
+    let mut delta_min = 0.0_f64;
+    let mut max_psi6_m1 = 0.0_f64;
+    let mut rms_phi_c2 = 0.0_f64;
+
+    let mut step = 0usize;
+    while sim.a_d < a_end && step < 300 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &sim.vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start_step = tr.prev_t_gyr;
+        let use_vir = prepare_virial_and_triggers(
+            &mut tr,
+            Some(&b_states),
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::RaychaudhuriDirect,
+        );
+        let q_pred = preview_backreaction_q_from_prepared(
+            &tr,
+            Some(&b_states),
+            &use_vir,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::RaychaudhuriDirect,
+            BackreactionEstimator::Total,
+        );
+        let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+        commit_tracker_step(
+            &mut tr,
+            Some(&b_states),
+            &use_vir,
+            "Phase2_TetPM_APSD",
+            step,
+            t_start_step,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_r,
+            DomainEvolutionMode::RaychaudhuriDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+        let rec = tr.history.last().unwrap();
+        sim.refine_backreaction_step(rec.q_total_gyr2);
+
+        let mut dmax = f64::NEG_INFINITY;
+        let mut dmin = f64::INFINITY;
+        for &r in &sim.last_rho_grid {
+            let d = r / rho_bar - 1.0;
+            if d > dmax {
+                dmax = d;
+            }
+            if d < dmin {
+                dmin = d;
+            }
+        }
+        let (mean_p6, max_p6, rms_pc2) = sim.conformal_metric_volume_stats();
+        delta_max = dmax;
+        delta_min = dmin;
+        max_psi6_m1 = max_psi6_m1.max(max_p6);
+        rms_phi_c2 = rms_pc2;
+
+        writeln!(
+            w,
+            "{},{:.6e},{:.6},{:.6},{:.4},{:.6},{:+.6},{:+.6},{:.5},{:+.5},{:+.3e},{:.3e},{:.3e}",
+            step,
+            rec.t_gyr,
+            a_eds,
+            rec.a_eff,
+            rec.h_eff_kmsmpc,
+            rec.om_m_eff,
+            rec.om_r_eff,
+            rec.om_q_eff,
+            dmax,
+            dmin,
+            mean_p6,
+            max_p6,
+            rms_pc2
+        )
+        .unwrap();
+    }
+
+    let last = tr.history.last().unwrap();
+    println!(
+        "  a_eff={:.5} | delta=[{:+.3}, {:+.3}] | Om_R={:+.5} Om_Q={:+.5} | max|psi^6-1|={:.2e} rms(Phi/c^2)={:.2e}",
+        last.a_eff, delta_min, delta_max, last.om_r_eff, last.om_q_eff, max_psi6_m1, rms_phi_c2
+    );
+
+    Etk3dSinResults {
+        a_final: last.a_eff,
+        delta_max,
+        delta_min,
+        om_r_raych: last.om_r_eff,
+        om_q_raych: last.om_q_eff,
+        max_abs_psi6_minus_1: max_psi6_m1,
+        rms_phi_over_c2: rms_phi_c2,
+    }
+}
+
 #[cfg(test)]
 mod analytic_tests {
     use super::*;
@@ -2562,6 +3235,31 @@ mod analytic_tests {
                 m.median_integrability_err
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench11_simsilun_head_to_head() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench11");
+        let res = run_benchmark_simsilun_compare(&dir, 12);
+        assert!(res.a_final_silent.is_finite() && res.a_final_silent > 0.35);
+        assert!(res.a_final_raych.is_finite() && res.a_final_raych > 0.35);
+        assert!(res.om_r_silent.is_finite() && res.om_r_raych.is_finite());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench12_etk_3dsin_and_conformal_metric_diagnostic() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench12");
+        let res = run_benchmark_etk_3dsin(&dir, 12);
+        assert!(res.a_final >= 0.25);
+        assert!(res.delta_max > 0.3 && res.delta_min < -0.2);
+        assert!(
+            res.rms_phi_over_c2 > 0.0 && res.rms_phi_over_c2 < 1e-3,
+            "Expected sub-horizon weak-field Phi/c^2 in (0, 1e-3), got {:.3e}",
+            res.rms_phi_over_c2
+        );
+        assert!(res.max_abs_psi6_minus_1 > 0.0 && res.max_abs_psi6_minus_1 < 1e-2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

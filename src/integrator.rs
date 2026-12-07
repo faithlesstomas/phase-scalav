@@ -452,7 +452,7 @@ impl TetPmSimulation {
     }
 
     /// Projects per-domain local scale factors `a_sub` and nonlinear spatial curvature excess
-    /// `R_nl = R_k - 10 H_D^2 (1 - a_k / a_D)` onto smooth 3D Eulerian fields on `PoissonSolver3D`.
+    /// `R_nl = R_k - 30 H_D^2 (1 - a_k / a_D)` onto smooth 3D Eulerian fields on `PoissonSolver3D`.
     /// Subtracting the linear EdS growing-mode curvature prevents double-counting Newtonian
     /// gravity (`3/2 H_0^2 Omega_m a_D delta`), and clamping `|Omega_R^nl| <= 10` protects
     /// sub-grid single-cell basins against caustic numerical spikes.
@@ -494,6 +494,30 @@ impl TetPmSimulation {
         );
         self.local_scale_ratio_grid = Some(scale_grid);
         self.local_r_curv_grid = Some(r_curv_grid);
+    }
+
+    /// Computes weak-field GR conformal metric volume diagnostics `psi^6 = (1 - Phi_phys / (2 c^2))^6`
+    /// from `self.last_phi_grid` (`Phi_phys = phi_sc / a_D^2` in `(Mpc/Gyr)^2`).
+    /// Returns `(mean_psi6_minus_1, max_abs_psi6_minus_1, rms_phi_over_c2)`.
+    pub fn conformal_metric_volume_stats(&self) -> (f64, f64, f64) {
+        if self.last_phi_grid.is_empty() {
+            return (0.0, 0.0, 0.0);
+        }
+        const C_MPC_PER_GYR: f64 = 299792.458 / crate::vqza_native::KMS_PER_MPCGYR;
+        let inv_a2_c2 = 1.0 / (self.a_d * self.a_d * C_MPC_PER_GYR * C_MPC_PER_GYR).max(1e-30);
+        let n = self.last_phi_grid.len() as f64;
+        let mut sum_dev = 0.0_f64;
+        let mut max_dev = 0.0_f64;
+        let mut sum_phi2 = 0.0_f64;
+        for &phi_sc in &self.last_phi_grid {
+            let phi_c2 = phi_sc * inv_a2_c2;
+            let psi = (1.0 - 0.5 * phi_c2).max(0.5);
+            let dev = psi.powi(6) - 1.0;
+            sum_dev += dev;
+            max_dev = max_dev.max(dev.abs());
+            sum_phi2 += phi_c2 * phi_c2;
+        }
+        (sum_dev / n, max_dev, (sum_phi2 / n).sqrt())
     }
 
     /// Recomputes the density grid via TetPM deposition and solves the Poisson equation.

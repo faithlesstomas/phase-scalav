@@ -7,10 +7,11 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use phase_scalav::benchmarks::{
-    run_benchmark_ltb_compensated, run_benchmark_momentum_layzer_irvine,
-    run_benchmark_ramses_compare, run_benchmark_rza2_integrability, run_benchmark_stokes_hamilton,
-    run_benchmark_szekeres1_integrability, run_benchmark_szekeres2_zeldovich,
-    run_benchmark_tophat, run_benchmark_wiegand_buchert_2010, run_benchmark_zeldovich,
+    run_benchmark_etk_3dsin, run_benchmark_ltb_compensated, run_benchmark_momentum_layzer_irvine,
+    run_benchmark_ramses_compare, run_benchmark_rza2_integrability, run_benchmark_simsilun_compare,
+    run_benchmark_stokes_hamilton, run_benchmark_szekeres1_integrability,
+    run_benchmark_szekeres2_zeldovich, run_benchmark_tophat, run_benchmark_wiegand_buchert_2010,
+    run_benchmark_zeldovich,
 };
 use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::hybrid::{
@@ -1605,6 +1606,8 @@ enum CliEvolutionMode {
     Direct,
     #[value(name = "rza2")]
     Rza2,
+    #[value(name = "raychaudhuri")]
+    Raychaudhuri,
 }
 
 impl From<CliEvolutionMode> for DomainEvolutionMode {
@@ -1612,6 +1615,7 @@ impl From<CliEvolutionMode> for DomainEvolutionMode {
         match val {
             CliEvolutionMode::Direct => DomainEvolutionMode::TetpmDirect,
             CliEvolutionMode::Rza2 => DomainEvolutionMode::Rza2,
+            CliEvolutionMode::Raychaudhuri => DomainEvolutionMode::RaychaudhuriDirect,
         }
     }
 }
@@ -1671,7 +1675,7 @@ struct SnapCliArgs {
     #[arg(long = "backreaction-estimator", value_enum, default_value_t = CliBackreactionEstimator::Total)]
     backreaction_estimator: CliBackreactionEstimator,
 
-    /// Phase-2 subdomain evolution backend ('direct' = Gauss-Stokes boundary integrals, 'rza2' = analytic RZA2 ODE)
+    /// Phase-2 subdomain evolution backend ('direct' = Gauss-Stokes boundary integrals, 'rza2' = analytic RZA2 ODE, 'raychaudhuri' = curved-domain Raychaudhuri ODE driven by live TetPM Q_k)
     #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
     evolution: CliEvolutionMode,
 
@@ -1832,9 +1836,9 @@ enum Commands {
         snap: SnapCliArgs,
     },
 
-    /// Run Hybrid pipeline: Phase 1 (analytic RZA -> z_switch) + Phase 2 (TetPM) comparing TWD vs CLD simultaneously
-    #[command(name = "hybrid")]
-    Hybrid {
+    /// Run main simulation pipeline: Phase 1 (analytic RZA2 -> z_switch) + Phase 2 (TetPM) comparing TWD vs CLD
+    #[command(name = "run", alias = "hybrid")]
+    Run {
         /// GRAFIC initial conditions directory
         ic_dir: PathBuf,
         /// Output directory
@@ -1992,6 +1996,25 @@ enum Commands {
         #[arg(default_value_t = 32)]
         n_grid: usize,
     },
+    /// Benchmark 11: Silent Universe (simsilun) 1+3 ODE head-to-head comparison vs phase-scalav
+    BenchSimsilun {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// 3D grid resolution
+        #[arg(default_value_t = 24)]
+        n_grid: usize,
+    },
+    /// Benchmark 12: Einstein Toolkit (FLRWSolver) 3D single-mode sinusoid & psi^6 metric diagnostic
+    #[command(name = "bench-etk-3dsin")]
+    BenchEtk3dSin {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// 3D grid resolution
+        #[arg(default_value_t = 32)]
+        n_grid: usize,
+    },
 }
 
 /// Normalizes legacy CLI flags (`--hybrid` subcommand style and multi-value `--enable-apsd T D` /
@@ -2023,7 +2046,7 @@ where
             "--compare-log" => Some("compare-log"),
             "--paper-suite" => Some("paper-suite"),
             "--tetpm" => Some("tetpm"),
-            "--hybrid" => Some("hybrid"),
+            "--hybrid" => Some("run"),
             "--bench-all" => Some("bench-all"),
             "--bench-zeldovich" => Some("bench-zeldovich"),
             "--bench-tophat" => Some("bench-tophat"),
@@ -2178,7 +2201,7 @@ fn main() {
                 snap_cfg,
             );
         }
-        Commands::Hybrid {
+        Commands::Run {
             ic_dir,
             out_dir,
             tag,
@@ -2263,6 +2286,12 @@ fn main() {
         Commands::BenchSzekeres1 { out_dir, n_grid } => {
             run_benchmark_szekeres1_integrability(&out_dir, n_grid);
         }
+        Commands::BenchSimsilun { out_dir, n_grid } => {
+            run_benchmark_simsilun_compare(&out_dir, n_grid);
+        }
+        Commands::BenchEtk3dSin { out_dir, n_grid } => {
+            run_benchmark_etk_3dsin(&out_dir, n_grid);
+        }
         Commands::BenchAll {
             out_dir,
             ic_dir,
@@ -2322,7 +2351,7 @@ mod cli_tests {
         .expect("Failed to parse legacy hybrid args");
 
         match cli.command {
-            Commands::Hybrid {
+            Commands::Run {
                 ic_dir,
                 out_dir,
                 tag,
@@ -2373,7 +2402,7 @@ mod cli_tests {
         .expect("Failed to parse modern hybrid args");
 
         match cli.command {
-            Commands::Hybrid {
+            Commands::Run {
                 z_switch_opt,
                 steps_opt,
                 box_size_opt,
@@ -2439,7 +2468,7 @@ mod cli_tests {
         let defaults = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
             .expect("Expected default hybrid invocation to parse");
         match defaults.command {
-            Commands::Hybrid { domains, snap, .. } => {
+            Commands::Run { domains, snap, .. } => {
                 let cfg = snap.to_config();
                 assert_eq!(domains, None);
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::EdS);
@@ -2463,7 +2492,7 @@ mod cli_tests {
         ])
         .expect("Expected explicit cosmology and evolution flags to parse");
         match overrides.command {
-            Commands::Hybrid { snap, .. } => {
+            Commands::Run { snap, .. } => {
                 let cfg = snap.to_config();
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::ClosedLoopBuchert);
                 assert_eq!(cfg.evolution_mode, DomainEvolutionMode::Rza2);
@@ -2486,7 +2515,7 @@ mod cli_tests {
         ])
         .expect("Expected backreaction flags to parse");
         match backreaction.command {
-            Commands::Hybrid { snap, .. } => {
+            Commands::Run { snap, .. } => {
                 let cfg = snap.to_config();
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::Backreaction);
                 assert_eq!(cfg.backreaction_source, BackreactionSource::Cld(16));
@@ -2539,7 +2568,7 @@ mod cli_tests {
         let omitted = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
             .expect("Expected omitted --z-switch to parse");
         match omitted.command {
-            Commands::Hybrid {
+            Commands::Run {
                 z_switch_pos,
                 z_switch_opt,
                 ..
@@ -2563,7 +2592,7 @@ mod cli_tests {
         ])
         .expect("Expected --z-switch auto to parse");
         match explicit_auto.command {
-            Commands::Hybrid { z_switch_opt, .. } => {
+            Commands::Run { z_switch_opt, .. } => {
                 assert_eq!(z_switch_opt, Some(ZSwitchSpec::Auto));
             }
             other => panic!("Expected Hybrid command, got {:?}", other),
@@ -2597,7 +2626,7 @@ mod cli_tests {
         let def = parse(&["phase-scalav", "hybrid", "/tmp/ic", "/tmp/out", "run0"])
             .expect("Expected default hybrid to parse");
         match def.command {
-            Commands::Hybrid { snap, .. } => {
+            Commands::Run { snap, .. } => {
                 assert!(snap.to_config().local_curv_poisson);
             }
             other => panic!("Expected Hybrid command, got {:?}", other),
@@ -2614,10 +2643,34 @@ mod cli_tests {
         ])
         .expect("Expected --local-curv-poisson false to parse");
         match off.command {
-            Commands::Hybrid { snap, .. } => {
+            Commands::Run { snap, .. } => {
                 assert!(!snap.to_config().local_curv_poisson);
             }
             other => panic!("Expected Hybrid command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_run_subcommand_and_raychaudhuri_evolution_mode() {
+        let parsed = parse(&[
+            "phase-scalav",
+            "run",
+            "/tmp/ic",
+            "/tmp/out",
+            "run_raych",
+            "--cosmology",
+            "backreaction",
+            "--evolution",
+            "raychaudhuri",
+        ])
+        .expect("Expected `run --evolution raychaudhuri` to parse");
+        match parsed.command {
+            Commands::Run { snap, .. } => {
+                let cfg = snap.to_config();
+                assert_eq!(cfg.evolution_mode, DomainEvolutionMode::RaychaudhuriDirect);
+                assert_eq!(cfg.cosmology_mode, CosmologyMode::Backreaction);
+            }
+            other => panic!("Expected Run command, got {:?}", other),
         }
     }
 }

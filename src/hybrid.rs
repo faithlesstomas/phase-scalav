@@ -84,6 +84,11 @@ pub enum DomainEvolutionMode {
     /// Jeans–Buchert virial gate. In the backreaction path, live TetPM boundary measurements set
     /// the virial inputs. This is the RZA2 domain route used by the paper's production command.
     Rza2,
+    /// GR-consistent curved-domain evolution: keeps the TetPM Poisson equation exact on T^3
+    /// while integrating each domain's proper scale factor `a_k(t)` via its exact Buchert-Raychaudhuri
+    /// ODE driven by live TetPM boundary backreaction `Q_k^TetPM` (and live virial dispersion
+    /// after collapse). Breaks the flat-T^3 volume lock while matching exact LTB.
+    RaychaudhuriDirect,
 }
 
 impl Default for DomainEvolutionMode {
@@ -809,9 +814,12 @@ pub(crate) fn box_hubble_inv_gyr(sim: &TetPmSimulation) -> f64 {
 enum SubdomainOdeKind {
     /// Phase 1 / `Rza2` mode: analytic RZA2 backreaction with gated virial relaxation.
     Rza2WithVirialGate,
-    /// Post-collapse damped Jeans-Buchert virial relaxation in `TetpmDirect` mode,
-    /// anchored to live `TetPM` velocity dispersion and exact Lagrangian mass `a_const_lag`.
+    /// Post-collapse damped Jeans-Buchert virial relaxation in `TetpmDirect` / `RaychaudhuriDirect` mode,
+    /// anchored to live `TetPM` velocity dispersion and conserved domain mass `a_const_lag`.
     DirectPostCollapseVirial { a_const_lag: f64 },
+    /// Pre-collapse exact Buchert-Raychaudhuri ODE for a curved subdomain driven by live
+    /// `TetPM` boundary backreaction `q_live_gyr2` and conserved domain mass `a_const_lag`.
+    DirectRaychaudhuriLive { a_const_lag: f64, q_live_gyr2: f64 },
 }
 
 /// Integrates `[a_k, adot_k]` from `t_start` to `t_end` using adaptive RK45 for either
@@ -881,6 +889,14 @@ fn evolve_subdomain_ode(
                 let addot = (1.0 / 3.0) * (-a_const_lag / (a_val * a_val) + p_disp_term) - damping;
                 [y[1], addot]
             }
+            SubdomainOdeKind::DirectRaychaudhuriLive {
+                a_const_lag,
+                q_live_gyr2,
+            } => {
+                let a_val = y[0].max(1e-8);
+                let addot = (1.0 / 3.0) * (q_live_gyr2 * a_val - a_const_lag / (a_val * a_val));
+                [y[1], addot]
+            }
         }
     };
 
@@ -917,7 +933,8 @@ fn evolve_subdomain_ode(
 
     let a_min_out = match kind {
         SubdomainOdeKind::DirectPostCollapseVirial { .. } => (0.2 * sub.a_vir_safe).max(1e-6),
-        SubdomainOdeKind::Rza2WithVirialGate => 1e-8,
+        SubdomainOdeKind::Rza2WithVirialGate
+        | SubdomainOdeKind::DirectRaychaudhuriLive { .. } => 1e-8,
     };
     let a_k = y_curr[0].max(a_min_out);
     let adot_k = if y_curr[0] <= a_min_out && y_curr[1] < 0.0 {
@@ -966,12 +983,16 @@ pub(crate) fn prepare_virial_and_triggers(
             // so rho_k / rho_bar = V_lag / V_k directly (without double-counting (1 - I_i)).
             let rho_ratio_live = match evolution_mode {
                 DomainEvolutionMode::TetpmDirect => v_lag / st.volume.max(1e-30),
-                DomainEvolutionMode::Rza2 => {
+                DomainEvolutionMode::Rza2 | DomainEvolutionMode::RaychaudhuriDirect => {
                     (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30))
                 }
             };
 
-            let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
+            let is_direct_live = matches!(
+                evolution_mode,
+                DomainEvolutionMode::TetpmDirect | DomainEvolutionMode::RaychaudhuriDirect
+            );
+            let collapse_trigger = if is_direct_live {
                 let is_compressed = st.v_raw_signed < 0.5 * v_lag;
                 let bound_and_collapsing = if sub.has_live_virial {
                     // Energy-negative criterion 2K/|W| <= 1.75 (bound even before strict 1.0)
@@ -991,8 +1012,7 @@ pub(crate) fn prepare_virial_and_triggers(
             };
             use_virial_direct[k] = was_vir || collapse_trigger;
 
-            let entered_virial_now =
-                evolution_mode == DomainEvolutionMode::TetpmDirect && collapse_trigger && !was_vir;
+            let entered_virial_now = is_direct_live && collapse_trigger && !was_vir;
 
             if entered_virial_now {
                 let a_k_curr = tracker.a_sub[k].max(0.5 * a_init);
@@ -1029,7 +1049,7 @@ pub(crate) fn prepare_virial_and_triggers(
 
             let update_virial = match evolution_mode {
                 DomainEvolutionMode::Rza2 => sub.will_collapse && sub.l_eff_mpc > 1e-6,
-                DomainEvolutionMode::TetpmDirect => {
+                DomainEvolutionMode::TetpmDirect | DomainEvolutionMode::RaychaudhuriDirect => {
                     (use_virial_direct[k] || (sub.will_collapse && t_gyr < sub.t_gate))
                         && sub.l_eff_mpc > 1e-6
                 }
@@ -1038,7 +1058,9 @@ pub(crate) fn prepare_virial_and_triggers(
             if update_virial {
                 let a_const_eff = match evolution_mode {
                     DomainEvolutionMode::TetpmDirect => a_const_lag,
-                    DomainEvolutionMode::Rza2 => sub.a_const,
+                    DomainEvolutionMode::Rza2 | DomainEvolutionMode::RaychaudhuriDirect => {
+                        sub.a_const
+                    }
                 };
                 if sub.has_live_virial {
                     // Stage 4 physical virial equilibrium (shared by TetpmDirect and Rza2):
@@ -1141,6 +1163,50 @@ fn integrate_subdomain_states(
                     let addot_k = (1.0 / 3.0) * (q_k_eff * a_k - a_const_lag / (a_k * a_k));
                     let r_curv_k =
                         4.0 * a_const_lag / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
+                    return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, false);
+                }
+            } else if evolution_mode == DomainEvolutionMode::RaychaudhuriDirect {
+                if let Some(states) = b_states {
+                    let st = &states[k];
+                    if use_virial_direct[k] {
+                        let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
+                            sub,
+                            SubdomainOdeKind::DirectPostCollapseVirial {
+                                a_const_lag: sub.a_const,
+                            },
+                            t_start_step,
+                            t_gyr,
+                            t1_gyr,
+                            a_init,
+                            [a_sub_ref[k], adot_sub_ref[k]],
+                        );
+                        let h_k = adot_k / a_k;
+                        let q_k_eff = 3.0 * (addot_k / a_k) + sub.a_const / (a_k * a_k * a_k);
+                        let r_curv_k =
+                            4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
+                        return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, true);
+                    }
+                    let q_live = if st.caustic_folded || !st.q_kin.is_finite() {
+                        0.0
+                    } else {
+                        st.q_kin
+                    };
+                    let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
+                        sub,
+                        SubdomainOdeKind::DirectRaychaudhuriLive {
+                            a_const_lag: sub.a_const,
+                            q_live_gyr2: q_live,
+                        },
+                        t_start_step,
+                        t_gyr,
+                        t1_gyr,
+                        a_init,
+                        [a_sub_ref[k], adot_sub_ref[k]],
+                    );
+                    let h_k = adot_k / a_k;
+                    let q_k_eff = 3.0 * (addot_k / a_k) + sub.a_const / (a_k * a_k * a_k);
+                    let r_curv_k =
+                        4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
                     return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, false);
                 }
             }

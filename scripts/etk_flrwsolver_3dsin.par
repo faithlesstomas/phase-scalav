@@ -1,0 +1,118 @@
+# ==============================================================================
+# Einstein Toolkit (FLRWSolver + ML_BSSN + GRHydro) Parameter File
+# Matched 1:1 to `phase-scalav bench-etk-3dsin` (Benchmark 12)
+#
+# Physical setup (Bentivegna & Bruni 2016; Macpherson, Lasky & Price 2017/2019):
+#   - Periodic 3-torus T^3, comoving box L = 100 Mpc
+#   - EdS dust background: H0 = 70 km/s/Mpc, Omega_m0 = 1.0, Lambda = 0
+#   - Initial scale factor a_init = 0.01 (z_init = 99), evolve to a = 0.25 (pre-caustic)
+#   - Single-mode 3D sinusoidal perturbation:
+#       Phi_i(x)/c^2 = Phi_0 * [cos(k x) + cos(k y) + cos(k z)]
+#       delta_i(x)   = 0.008 * [cos(k x) + cos(k y) + cos(k z)]  (max delta_i = 0.024)
+#     with Phi_0 = (3/2) * (H0 / (c k))^2 / a_init * 0.008 = 1.6572e-5
+# ==============================================================================
+
+ActiveThorns = "
+    ADMBase
+    ADMCoupling
+    ADMMacros
+    Boundary
+    Carpet
+    CarpetIOASCII
+    CarpetIOBasic
+    CarpetIOHDF5
+    CarpetIOScalar
+    CarpetLib
+    CarpetReduce
+    CartGrid3D
+    CoordBase
+    CoordGauge
+    EOS_Omni
+    FLRWSolver
+    GenericFD
+    GRHydro
+    HydroBase
+    InitBase
+    IOUtil
+    ML_BSSN
+    ML_BSSN_Helper
+    MoL
+    PeriodicCarpet
+    Slab
+    SpaceMask
+    StaticConformal
+    SymBase
+    Time
+    TmunuBase
+"
+
+# Grid: 64^3 periodic cube of size L = 100 Mpc (adjust dx = L / N to match N)
+CoordBase::domainsize = "minmax"
+CoordBase::xmin = 0.0
+CoordBase::ymin = 0.0
+CoordBase::zmin = 0.0
+CoordBase::xmax = 100.0
+CoordBase::ymax = 100.0
+CoordBase::zmax = 100.0
+CoordBase::dx   = 1.5625   # 100 / 64 (use 3.125 for 32^3)
+CoordBase::dy   = 1.5625
+CoordBase::dz   = 1.5625
+
+CoordBase::boundary_size_x_lower = 3
+CoordBase::boundary_size_y_lower = 3
+CoordBase::boundary_size_z_lower = 3
+CoordBase::boundary_size_x_upper = 3
+CoordBase::boundary_size_y_upper = 3
+CoordBase::boundary_size_z_upper = 3
+CoordBase::boundary_shiftout_x_lower = 1
+CoordBase::boundary_shiftout_y_lower = 1
+CoordBase::boundary_shiftout_z_lower = 1
+
+PeriodicCarpet::periodic = "yes"
+Carpet::domain_from_coordbase = "yes"
+Carpet::ghost_size = 3
+CartGrid3D::type = "coordbase"
+
+# Time integration (RK4, synchronous/geodesic slicing matching dust comoving gauge)
+MoL::ODE_Method = "RK4"
+MoL::MoL_Intermediate_Steps = 4
+MoL::MoL_Num_Scratch_Levels = 1
+Time::dtfac = 0.1
+
+# Initial data via FLRWSolver (EdS + 3D single-mode sinusoid)
+InitBase::initial_data_setup_method = "init_single_level"
+ADMBase::initial_data    = "flrw"
+ADMBase::initial_lapse   = "flrw"
+ADMBase::initial_shift   = "zero"
+ADMBase::initial_dtlapse = "zero"
+ADMBase::initial_dtshift = "zero"
+HydroBase::initial_hydro = "flrw"
+
+FLRWSolver::FLRW_perturb = "yes"
+FLRWSolver::FLRW_perturb_type = "single_mode"
+FLRWSolver::FLRW_init_a = 0.01
+FLRWSolver::FLRW_init_HL = 0.0233495  # (H0/c) * L at a=1 in geometric Mpc units
+FLRWSolver::single_mode_phi_amp = 1.6572e-5
+FLRWSolver::single_mode_kx = 1
+FLRWSolver::single_mode_ky = 1
+FLRWSolver::single_mode_kz = 1
+
+# Evolution: ML_BSSN + pressureless dust limit of GRHydro
+ADMBase::evolution_method = "ML_BSSN"
+ADMBase::lapse_evolution_method = "ML_BSSN"
+ADMBase::shift_evolution_method = "ML_BSSN"
+ML_BSSN::harmonicN = 1.0
+ML_BSSN::harmonicF = 0.0   # Geodesic/synchronous lapse (alpha = 1) for direct Buchert comparison
+HydroBase::evolution_method = "GRHydro"
+EOS_Omni::poly_k = 1.0e-10
+EOS_Omni::poly_gamma = 2.0
+
+# Output for post-processing with mescaline / scripts/compare_simsilun_etk.py
+IO::out_dir = "etk_3dsin_out"
+IOBasic::outInfo_every = 10
+IOBasic::outInfo_vars  = "HydroBase::rho ML_BSSN::phi"
+IOScalar::outScalar_every = 20
+IOScalar::outScalar_reductions = "minimum maximum average"
+IOScalar::outScalar_vars = "HydroBase::rho ADMBase::gxx ML_BSSN::phi ML_BSSN::trK"
+IOHDF5::out3D_every = 100
+IOHDF5::out3D_vars = "HydroBase::rho ADMBase::metric ADMBase::curv HydroBase::vel"
