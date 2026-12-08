@@ -1606,8 +1606,6 @@ enum CliEvolutionMode {
     Direct,
     #[value(name = "rza2")]
     Rza2,
-    #[value(name = "raychaudhuri")]
-    Raychaudhuri,
 }
 
 impl From<CliEvolutionMode> for DomainEvolutionMode {
@@ -1615,7 +1613,6 @@ impl From<CliEvolutionMode> for DomainEvolutionMode {
         match val {
             CliEvolutionMode::Direct => DomainEvolutionMode::TetpmDirect,
             CliEvolutionMode::Rza2 => DomainEvolutionMode::Rza2,
-            CliEvolutionMode::Raychaudhuri => DomainEvolutionMode::RaychaudhuriDirect,
         }
     }
 }
@@ -1675,7 +1672,7 @@ struct SnapCliArgs {
     #[arg(long = "backreaction-estimator", value_enum, default_value_t = CliBackreactionEstimator::Total)]
     backreaction_estimator: CliBackreactionEstimator,
 
-    /// Phase-2 subdomain evolution backend ('direct' = Gauss-Stokes boundary integrals, 'rza2' = analytic RZA2 ODE, 'raychaudhuri' = curved-domain Raychaudhuri ODE driven by live TetPM Q_k)
+    /// Phase-2 subdomain evolution backend ('direct' = multi-stream Vlasov-Buchert Gauss-Stokes, 'rza2' = single-stream RZA2 ODE)
     #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
     evolution: CliEvolutionMode,
 
@@ -2653,24 +2650,23 @@ mod cli_tests {
     }
 
     #[test]
-    fn test_run_subcommand_and_raychaudhuri_evolution_mode() {
+    fn test_run_subcommand_default_direct_mode() {
         let parsed = parse(&[
             "phase-scalav",
             "run",
             "/tmp/ic",
             "/tmp/out",
-            "run_raych",
+            "run_direct",
             "--cosmology",
             "backreaction",
-            "--evolution",
-            "raychaudhuri",
         ])
-        .expect("Expected `run --evolution raychaudhuri` to parse");
+        .expect("Expected `run --cosmology backreaction` to parse");
         match parsed.command {
             Commands::Run { snap, .. } => {
                 let cfg = snap.to_config();
-                assert_eq!(cfg.evolution_mode, DomainEvolutionMode::RaychaudhuriDirect);
+                assert_eq!(cfg.evolution_mode, DomainEvolutionMode::TetpmDirect);
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::Backreaction);
+                assert!(!cfg.local_curv_poisson);
             }
             other => panic!("Expected Run command, got {:?}", other),
         }

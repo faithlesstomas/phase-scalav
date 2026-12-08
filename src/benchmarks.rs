@@ -2620,9 +2620,6 @@ pub struct SimsilunCompareResults {
     pub a_final_rza2: f64,
     pub om_r_rza2: f64,
     pub om_q_rza2: f64,
-    pub a_final_raych: f64,
-    pub om_r_raych: f64,
-    pub om_q_raych: f64,
     pub a_final_direct: f64,
     pub om_r_direct: f64,
     pub om_q_direct: f64,
@@ -2846,7 +2843,6 @@ pub fn run_benchmark_simsilun_compare(
     };
 
     let (a_final_rza2, om_r_rza2, om_q_rza2) = run_mode(DomainEvolutionMode::Rza2);
-    let (a_final_raych, om_r_raych, om_q_raych) = run_mode(DomainEvolutionMode::RaychaudhuriDirect);
     let (a_final_direct, om_r_direct, om_q_direct) = run_mode(DomainEvolutionMode::TetpmDirect);
 
     let csv_path = out_dir.join("bench11_simsilun_compare.csv");
@@ -2869,15 +2865,6 @@ pub fn run_benchmark_simsilun_compare(
     .unwrap();
     writeln!(
         w,
-        "raychaudhuri_direct,{:.6},{:.6},{:+.6},{:+.6}",
-        a_final_raych,
-        1.0 - om_r_raych - om_q_raych,
-        om_r_raych,
-        om_q_raych
-    )
-    .unwrap();
-    writeln!(
-        w,
         "tetpm_direct,{:.6},{:.6},{:+.6},{:+.6}",
         a_final_direct,
         1.0 - om_r_direct - om_q_direct,
@@ -2895,10 +2882,6 @@ pub fn run_benchmark_simsilun_compare(
         a_final_rza2, om_r_rza2, om_q_rza2
     );
     println!(
-        "  [RaychaudhuriDirect] a={:.5} | Om_R={:+.5} | Om_Q={:+.5}",
-        a_final_raych, om_r_raych, om_q_raych
-    );
-    println!(
         "  [TetpmDirect]        a={:.5} | Om_R={:+.5} | Om_Q={:+.5}",
         a_final_direct, om_r_direct, om_q_direct
     );
@@ -2910,9 +2893,6 @@ pub fn run_benchmark_simsilun_compare(
         a_final_rza2,
         om_r_rza2,
         om_q_rza2,
-        a_final_raych,
-        om_r_raych,
-        om_q_raych,
         a_final_direct,
         om_r_direct,
         om_q_direct,
@@ -3073,7 +3053,7 @@ pub fn run_benchmark_etk_3dsin(out_dir: &Path, n_grid: usize) -> Etk3dSinResults
             diag.t_cosmic_gyr,
             diag.a_d,
             h_box,
-            DomainEvolutionMode::RaychaudhuriDirect,
+            DomainEvolutionMode::TetpmDirect,
         );
         let q_pred = preview_backreaction_q_from_prepared(
             &tr,
@@ -3083,7 +3063,7 @@ pub fn run_benchmark_etk_3dsin(out_dir: &Path, n_grid: usize) -> Etk3dSinResults
             diag.t_cosmic_gyr,
             diag.a_d,
             h_box,
-            DomainEvolutionMode::RaychaudhuriDirect,
+            DomainEvolutionMode::TetpmDirect,
             BackreactionEstimator::Total,
         );
         let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
@@ -3100,7 +3080,7 @@ pub fn run_benchmark_etk_3dsin(out_dir: &Path, n_grid: usize) -> Etk3dSinResults
             a_eds,
             diag.a_d,
             h_r,
-            DomainEvolutionMode::RaychaudhuriDirect,
+            DomainEvolutionMode::TetpmDirect,
             diag.max_velocity_kms,
             0,
             0,
@@ -3243,8 +3223,8 @@ mod analytic_tests {
         let dir = std::env::temp_dir().join("phase_scalav_test_bench11");
         let res = run_benchmark_simsilun_compare(&dir, 12);
         assert!(res.a_final_silent.is_finite() && res.a_final_silent > 0.35);
-        assert!(res.a_final_raych.is_finite() && res.a_final_raych > 0.35);
-        assert!(res.om_r_silent.is_finite() && res.om_r_raych.is_finite());
+        assert!(res.a_final_direct.is_finite() && res.a_final_direct > 0.35);
+        assert!(res.om_r_silent.is_finite() && res.om_r_direct.is_finite());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3261,5 +3241,232 @@ mod analytic_tests {
         );
         assert!(res.max_abs_psi6_minus_1 > 0.0 && res.max_abs_psi6_minus_1 < 1e-2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_post_collapse_multistream_tetpm_direct_buchert_integrability() {
+        // Multi-mode 3D field with large enough amplitude to trigger genuine shell-crossing
+        // and partial halo virialization, verifying that upgraded TetpmDirect satisfies:
+        //   1. Exact volume closure: a_eff == a_box
+        //   2. Kinematic 1st derivative: (da_eff/dt)/a_eff == H_eff
+        //   3. Kinematic 2nd derivative: -d(a_eff H_eff)/dt / (a_eff H_eff^2) == q_eff
+        //   4. Buchert integrability: d/dt(a_D^6 Q_D) + a_D^4 d/dt(a_D^2 <R>_D) == 0
+        let n_grid = 16usize;
+        let box_size = 64.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.05_f64;
+        let a_end = 0.55_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+        let k1 = 2.0 * PI / box_size;
+        let k2 = 4.0 * PI / box_size;
+        let dx = box_size / (n_grid as f64);
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    let px = -(0.11 / k1) * (k1 * qx).sin() - (0.05 / k2) * (k2 * qx + 0.4).sin();
+                    let py = -(0.09 / k1) * (k1 * qy).sin() - (0.04 / k2) * (k2 * qy - 0.3).sin();
+                    let pz = -(0.07 / k1) * (k1 * qz).sin() - (0.03 / k2) * (k2 * qz + 0.7).sin();
+                    sheet.psi_x[idx] = px;
+                    sheet.psi_y[idx] = py;
+                    sheet.psi_z[idx] = pz;
+                    sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                    sheet.vx[idx] = a_init * h_init_kmsmpc * px;
+                    sheet.vy[idx] = a_init * h_init_kmsmpc * py;
+                    sheet.vz[idx] = a_init * h_init_kmsmpc * pz;
+                }
+            }
+        }
+
+        let cells = crate::watershed::compute_cell_quantities(&sheet, a_init.sqrt() / h0_kmsmpc);
+        let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells, 4);
+        let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+        let ws_inputs: Vec<DomainInput> = ws_p
+            .basins
+            .iter()
+            .map(|b| DomainInput {
+                w_lagrangian: b.w_lagrangian,
+                i_av: b.i_av,
+                ii_av: b.ii_av,
+                iii_av: b.iii_av,
+                sigma_v_kms: b.sigma_v,
+                l_eff_mpc: b.l_eff_mpch / crate::watershed::H_EFF_REF,
+            })
+            .collect();
+
+        let mut tr = DomainTracker::new(
+            "post_collapse_audit".to_string(),
+            0,
+            ws_bmesh,
+            &ws_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        let n_tot = n_grid * n_grid * n_grid;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        for i in 0..n_tot {
+            pos[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+        }
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        let vel: Vec<[f64; 3]> = (0..n_tot)
+            .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+            .collect();
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::Backreaction,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.recompute_forces();
+
+        let mut max_inv_tets = 0usize;
+        let mut max_vir_basins = 0usize;
+        let mut step = 0usize;
+        while sim.a_d < a_end && step < 250 {
+            step += 1;
+            let diag = sim.step(None);
+            max_inv_tets = max_inv_tets.max(diag.inverted_tets);
+            let h_box = sim.hubble_inv_gyr();
+            let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                &sim.pos,
+                &sim.vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                diag.a_d,
+                h_box,
+                sim.h0_inv_gyr,
+                sim.omega_m,
+            );
+            let t_start_step = tr.prev_t_gyr;
+            let use_vir = prepare_virial_and_triggers(
+                &mut tr,
+                Some(&b_states),
+                t_start_step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+            );
+            let q_pred = preview_backreaction_q_from_prepared(
+                &tr,
+                Some(&b_states),
+                &use_vir,
+                t_start_step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                BackreactionEstimator::Total,
+            );
+            let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+            let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+            commit_tracker_step(
+                &mut tr,
+                Some(&b_states),
+                &use_vir,
+                "Phase2_TetPM_APSD",
+                step,
+                t_start_step,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds,
+                diag.a_d,
+                h_r,
+                DomainEvolutionMode::TetpmDirect,
+                diag.max_velocity_kms,
+                0,
+                0,
+                diag.inverted_tets,
+            );
+            let n_vir = tr.is_virialised.iter().filter(|&&v| v).count();
+            max_vir_basins = max_vir_basins.max(n_vir);
+            let rec = tr.history.last().unwrap();
+            assert!(
+                (rec.a_eff - rec.a_box).abs() / rec.a_box < 1e-8,
+                "a_eff != a_box at step {}: {} vs {}",
+                step,
+                rec.a_eff,
+                rec.a_box
+            );
+            sim.refine_backreaction_step(rec.q_total_gyr2);
+        }
+
+        assert!(max_inv_tets > 0, "Test must enter multi-stream shell-crossing regime");
+        assert!(max_vir_basins > 0, "Test must virialize at least one collapsing halo basin");
+
+        let hist = &tr.history;
+        let mut h_errs = Vec::new();
+        let mut q_errs = Vec::new();
+        let mut integ_errs = Vec::new();
+        for i in 1..(hist.len() - 1) {
+            let dt = hist[i + 1].t_gyr - hist[i - 1].t_gyr;
+            if dt <= 1e-12 {
+                continue;
+            }
+            let a_m = hist[i - 1].a_eff;
+            let a_c = hist[i].a_eff;
+            let a_p = hist[i + 1].a_eff;
+            let h_m = hist[i - 1].h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let h_c = hist[i].h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let h_p = hist[i + 1].h_eff_kmsmpc / KMS_PER_MPCGYR;
+
+            let h_num = ((a_p - a_m) / dt) / a_c;
+            h_errs.push((h_num - h_c).abs() / h_c);
+
+            let q_num = -(((a_p * h_p - a_m * h_m) / dt) / a_c) / (h_c * h_c);
+            q_errs.push((q_num - hist[i].q_eff).abs());
+
+            let a6q_p = a_p.powi(6) * (-6.0 * h_p * h_p * hist[i + 1].om_q_eff);
+            let a6q_m = a_m.powi(6) * (-6.0 * h_m * h_m * hist[i - 1].om_q_eff);
+            let a2r_p = a_p.powi(2) * (-6.0 * h_p * h_p * hist[i + 1].om_r_eff);
+            let a2r_m = a_m.powi(2) * (-6.0 * h_m * h_m * hist[i - 1].om_r_eff);
+            let lhs = ((a6q_p - a6q_m) / dt + a_c.powi(4) * (a2r_p - a2r_m) / dt).abs();
+            let norm = (6.0 * a_c.powi(6) * h_c.powi(3)).max(1e-30);
+            integ_errs.push(lhs / norm);
+        }
+        h_errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        q_errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        integ_errs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        let med_h = h_errs[h_errs.len() / 2];
+        let med_q = q_errs[q_errs.len() / 2];
+        let max_q = *q_errs.last().unwrap();
+        let med_integ = integ_errs[integ_errs.len() / 2];
+        let max_integ = *integ_errs.last().unwrap();
+
+        assert!(med_h < 2e-3, "Post-collapse H_num vs H_eff median err too large: {:.3e}", med_h);
+        assert!(med_q < 3e-3, "Post-collapse q_num vs q_eff median err too large: {:.3e}", med_q);
+        assert!(max_q < 6e-2, "Post-collapse q_num vs q_eff max err too large: {:.3e}", max_q);
+        assert!(
+            med_integ < 5e-3,
+            "Post-collapse Buchert integrability median err too large: {:.3e}",
+            med_integ
+        );
+        assert!(
+            max_integ < 1.2e-1,
+            "Post-collapse Buchert integrability max err too large: {:.3e}",
+            max_integ
+        );
     }
 }

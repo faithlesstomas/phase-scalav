@@ -56,6 +56,9 @@ pub struct BasinBoundaryState {
     pub iii_av: f64,
     /// Kinematical backreaction Q_D from boundary velocity gradients (BOB26 Eq. B.21).
     pub q_kin: f64,
+    /// Exact boundary gravitational acceleration divergence `(1 / (a_box^4 V_k)) \int_{\partial D_k} g . dS_x` [Gyr^-2]
+    /// measuring the true multi-stream Eulerian gravitational flux across the Lagrangian boundary.
+    pub g_div_gyr2: f64,
     /// Internal velocity dispersion scalar `Pi_D = (1/3) (<v^2>_D - |<v>_D|^2)`.
     pub pi_disp: f64,
     /// Full 3D physical peculiar velocity dispersion tensor Pi_ij [(Mpc/Gyr)^2]
@@ -288,6 +291,18 @@ impl LagrangianBoundaryMesh {
         vel: &[[f64; 3]],
         unit_scale: f64,
     ) -> Vec<BasinBoundaryState> {
+        self.evaluate_basins_with_forces(pos, vel, None, unit_scale)
+    }
+
+    /// Like `evaluate_basins`, additionally integrating the exact surface force flux
+    /// `\int_{\partial D_k} g . dS_x` when `forces` (`g = du/dtau`) is provided.
+    pub fn evaluate_basins_with_forces(
+        &self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: Option<&[[f64; 3]]>,
+        unit_scale: f64,
+    ) -> Vec<BasinBoundaryState> {
         let l = self.box_size;
         let inv_box = 1.0 / l;
         let nb = self.n_basins;
@@ -295,12 +310,12 @@ impl LagrangianBoundaryMesh {
         // Parallel reduction over boundary triangles:
         // Each face updates `basin_out` (+flux) and `basin_in` (-flux), guaranteeing Stokes cancellation!
         // Accumulator per basin:
-        // [delta_vol_flux, i_flux, ii_flux, iii_flux, lag_area, folded_lag_area]
-        let flux_totals: Vec<[f64; 6]> = self
+        // [delta_vol_flux, i_flux, ii_flux, iii_flux, lag_area, folded_lag_area, g_flux]
+        let flux_totals: Vec<[f64; 7]> = self
             .faces
             .par_chunks(4096)
             .fold(
-                || vec![[0.0_f64; 6]; nb],
+                || vec![[0.0_f64; 7]; nb],
                 |mut acc, chunk| {
                     for f in chunk {
                         let ia = f.v[0];
@@ -377,12 +392,28 @@ impl LagrangianBoundaryMesh {
                         let du_cross = cross(du_ab, du_ac);
                         let diii_flux = (1.0 / 6.0) * dot(ua, du_cross);
 
+                        // 4. Optional boundary gravitational acceleration flux: (1/6) g_sum . (dx_ab x dx_ac)
+                        let dg_flux = if let Some(f_arr) = forces {
+                            let ga = f_arr[ia];
+                            let gb = f_arr[ib];
+                            let gc = f_arr[ic];
+                            let g_sum = [
+                                ga[0] + gb[0] + gc[0],
+                                ga[1] + gb[1] + gc[1],
+                                ga[2] + gb[2] + gc[2],
+                            ];
+                            (1.0 / 6.0) * dot(g_sum, two_da)
+                        } else {
+                            0.0
+                        };
+
                         acc[f.basin_out][0] += dvol_flux;
                         acc[f.basin_out][1] += di_flux;
                         acc[f.basin_out][2] += dii_flux;
                         acc[f.basin_out][3] += diii_flux;
                         acc[f.basin_out][4] += lag_area;
                         acc[f.basin_out][5] += folded_lag_area;
+                        acc[f.basin_out][6] += dg_flux;
 
                         acc[f.basin_in][0] -= dvol_flux;
                         acc[f.basin_in][1] -= di_flux;
@@ -390,15 +421,16 @@ impl LagrangianBoundaryMesh {
                         acc[f.basin_in][3] -= diii_flux;
                         acc[f.basin_in][4] += lag_area;
                         acc[f.basin_in][5] += folded_lag_area;
+                        acc[f.basin_in][6] -= dg_flux;
                     }
                     acc
                 },
             )
             .reduce(
-                || vec![[0.0_f64; 6]; nb],
+                || vec![[0.0_f64; 7]; nb],
                 |mut a, b| {
                     for k in 0..nb {
-                        for m in 0..6 {
+                        for m in 0..7 {
                             a[k][m] += b[k][m];
                         }
                     }
@@ -446,15 +478,16 @@ impl LagrangianBoundaryMesh {
                 // Zero singular boundary flux derivatives once the domain volume collapses across
                 // a multi-stream caustic (preventing 1 / 1e-12 numerical spikes), while preserving
                 // live particle velocity dispersion Pi_ij for smooth virial relaxation.
-                let (i_av, ii_av, iii_av, q_kin) = if caustic_folded {
-                    (0.0, 0.0, 0.0, 0.0)
+                let (i_av, ii_av, iii_av, q_kin, g_div_gyr2) = if caustic_folded {
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
                 } else {
                     let inv_vol = 1.0 / vol.max(1e-30);
                     let i_av = (flux_totals[k][1] * inv_vol) * s1;
                     let ii_av = (flux_totals[k][2] * inv_vol) * s2;
                     let iii_av = (flux_totals[k][3] * inv_vol) * s3;
                     let q_kin = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
-                    (i_av, ii_av, iii_av, q_kin)
+                    let g_div_gyr2 = (flux_totals[k][6] * inv_vol) * s2;
+                    (i_av, ii_av, iii_av, q_kin, g_div_gyr2)
                 };
 
                 let (pi_tensor, pi_disp, pi_aniso) = compute_pi_tensor_and_aniso(&v_stats[k]);
@@ -466,6 +499,7 @@ impl LagrangianBoundaryMesh {
                     ii_av,
                     iii_av,
                     q_kin,
+                    g_div_gyr2,
                     pi_disp,
                     pi_tensor,
                     pi_aniso,
@@ -513,7 +547,13 @@ impl LagrangianBoundaryMesh {
         h0_inv_gyr: f64,
         omega_m: f64,
     ) -> Vec<BasinBoundaryState> {
-        let mut states = self.evaluate_basins_tetpm(pos, vel, a_box);
+        let a_safe = a_box.abs().max(1e-8);
+        let forces_opt = if forces.len() == pos.len() {
+            Some(forces)
+        } else {
+            None
+        };
+        let mut states = self.evaluate_basins_with_forces(pos, vel, forces_opt, 1.0 / (a_safe * a_safe));
         if pos.len() != vel.len() || forces.len() != pos.len() || phi_grid.is_empty() {
             return states;
         }
@@ -521,7 +561,6 @@ impl LagrangianBoundaryMesh {
         let nb = self.n_basins;
         let l = self.box_size;
         let inv_l = 1.0 / l;
-        let a_safe = a_box.abs().max(1e-8);
         let a2 = a_safe * a_safe;
         let h_a = h_box_inv_gyr * a_safe;
         let h02_om_inv_a = (h0_inv_gyr * h0_inv_gyr) * omega_m / a_safe;

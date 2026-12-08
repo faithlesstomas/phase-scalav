@@ -81,14 +81,8 @@ pub enum DomainEvolutionMode {
     /// or caustic-folded halos smoothly into dispersion-driven virial relaxation.
     TetpmDirect,
     /// Evolve each domain scale factor from its initial RZA2 invariants, with the post-turnaround
-    /// Jeans–Buchert virial gate. In the backreaction path, live TetPM boundary measurements set
-    /// the virial inputs. This is the RZA2 domain route used by the paper's production command.
+    /// Jeans–Buchert virial gate. Single-stream reference baseline.
     Rza2,
-    /// GR-consistent curved-domain evolution: keeps the TetPM Poisson equation exact on T^3
-    /// while integrating each domain's proper scale factor `a_k(t)` via its exact Buchert-Raychaudhuri
-    /// ODE driven by live TetPM boundary backreaction `Q_k^TetPM` (and live virial dispersion
-    /// after collapse). Breaks the flat-T^3 volume lock while matching exact LTB.
-    RaychaudhuriDirect,
 }
 
 impl Default for DomainEvolutionMode {
@@ -814,12 +808,9 @@ pub(crate) fn box_hubble_inv_gyr(sim: &TetPmSimulation) -> f64 {
 enum SubdomainOdeKind {
     /// Phase 1 / `Rza2` mode: analytic RZA2 backreaction with gated virial relaxation.
     Rza2WithVirialGate,
-    /// Post-collapse damped Jeans-Buchert virial relaxation in `TetpmDirect` / `RaychaudhuriDirect` mode,
-    /// anchored to live `TetPM` velocity dispersion and conserved domain mass `a_const_lag`.
+    /// Post-collapse damped Jeans-Buchert virial relaxation in `TetpmDirect` mode,
+    /// anchored to live `TetPM` velocity dispersion and exact Lagrangian mass `a_const_lag`.
     DirectPostCollapseVirial { a_const_lag: f64 },
-    /// Pre-collapse exact Buchert-Raychaudhuri ODE for a curved subdomain driven by live
-    /// `TetPM` boundary backreaction `q_live_gyr2` and conserved domain mass `a_const_lag`.
-    DirectRaychaudhuriLive { a_const_lag: f64, q_live_gyr2: f64 },
 }
 
 /// Integrates `[a_k, adot_k]` from `t_start` to `t_end` using adaptive RK45 for either
@@ -889,14 +880,6 @@ fn evolve_subdomain_ode(
                 let addot = (1.0 / 3.0) * (-a_const_lag / (a_val * a_val) + p_disp_term) - damping;
                 [y[1], addot]
             }
-            SubdomainOdeKind::DirectRaychaudhuriLive {
-                a_const_lag,
-                q_live_gyr2,
-            } => {
-                let a_val = y[0].max(1e-8);
-                let addot = (1.0 / 3.0) * (q_live_gyr2 * a_val - a_const_lag / (a_val * a_val));
-                [y[1], addot]
-            }
         }
     };
 
@@ -933,8 +916,7 @@ fn evolve_subdomain_ode(
 
     let a_min_out = match kind {
         SubdomainOdeKind::DirectPostCollapseVirial { .. } => (0.2 * sub.a_vir_safe).max(1e-6),
-        SubdomainOdeKind::Rza2WithVirialGate
-        | SubdomainOdeKind::DirectRaychaudhuriLive { .. } => 1e-8,
+        SubdomainOdeKind::Rza2WithVirialGate => 1e-8,
     };
     let a_k = y_curr[0].max(a_min_out);
     let adot_k = if y_curr[0] <= a_min_out && y_curr[1] < 0.0 {
@@ -983,17 +965,18 @@ pub(crate) fn prepare_virial_and_triggers(
             // so rho_k / rho_bar = V_lag / V_k directly (without double-counting (1 - I_i)).
             let rho_ratio_live = match evolution_mode {
                 DomainEvolutionMode::TetpmDirect => v_lag / st.volume.max(1e-30),
-                DomainEvolutionMode::Rza2 | DomainEvolutionMode::RaychaudhuriDirect => {
+                DomainEvolutionMode::Rza2 => {
                     (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30))
                 }
             };
 
-            let is_direct_live = matches!(
-                evolution_mode,
-                DomainEvolutionMode::TetpmDirect | DomainEvolutionMode::RaychaudhuriDirect
-            );
-            let collapse_trigger = if is_direct_live {
+            let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
                 let is_compressed = st.v_raw_signed < 0.5 * v_lag;
+                let h_k_live = h_box_inv_gyr + st.i_av / 3.0;
+                // Exact spherical EdS/LTB turnaround density ratio (3*pi/4)^2 = 5.5517:
+                // smoothly activates Vlasov-Jeans dispersion support once a collapsing halo turns around.
+                let past_turnaround_contracting =
+                    is_compressed && h_k_live <= 0.0 && rho_ratio_live >= 5.55;
                 let bound_and_collapsing = if sub.has_live_virial {
                     // Energy-negative criterion 2K/|W| <= 1.75 (bound even before strict 1.0)
                     // paired with overdensity backup for PM-softened inner halo cores.
@@ -1006,13 +989,15 @@ pub(crate) fn prepare_virial_and_triggers(
                 };
                 st.caustic_folded
                     || st.v_raw_signed <= 1e-2 * v_lag
+                    || past_turnaround_contracting
                     || (is_compressed && (bound_and_collapsing || st.folded_area_frac >= 0.25))
             } else {
                 false
             };
             use_virial_direct[k] = was_vir || collapse_trigger;
 
-            let entered_virial_now = is_direct_live && collapse_trigger && !was_vir;
+            let entered_virial_now =
+                evolution_mode == DomainEvolutionMode::TetpmDirect && collapse_trigger && !was_vir;
 
             if entered_virial_now {
                 let a_k_curr = tracker.a_sub[k].max(0.5 * a_init);
@@ -1049,7 +1034,7 @@ pub(crate) fn prepare_virial_and_triggers(
 
             let update_virial = match evolution_mode {
                 DomainEvolutionMode::Rza2 => sub.will_collapse && sub.l_eff_mpc > 1e-6,
-                DomainEvolutionMode::TetpmDirect | DomainEvolutionMode::RaychaudhuriDirect => {
+                DomainEvolutionMode::TetpmDirect => {
                     (use_virial_direct[k] || (sub.will_collapse && t_gyr < sub.t_gate))
                         && sub.l_eff_mpc > 1e-6
                 }
@@ -1058,9 +1043,7 @@ pub(crate) fn prepare_virial_and_triggers(
             if update_virial {
                 let a_const_eff = match evolution_mode {
                     DomainEvolutionMode::TetpmDirect => a_const_lag,
-                    DomainEvolutionMode::Rza2 | DomainEvolutionMode::RaychaudhuriDirect => {
-                        sub.a_const
-                    }
+                    DomainEvolutionMode::Rza2 => sub.a_const,
                 };
                 if sub.has_live_virial {
                     // Stage 4 physical virial equilibrium (shared by TetpmDirect and Rza2):
@@ -1127,12 +1110,13 @@ fn integrate_subdomain_states(
     let a_sub_ref = &tracker.a_sub;
     let adot_sub_ref = &tracker.adot_sub;
 
-    (0..nb)
-        .into_par_iter()
-        .map(|k| {
-            let sub = &sub_ref[k];
-            if evolution_mode == DomainEvolutionMode::TetpmDirect {
-                if let Some(states) = b_states {
+    if evolution_mode == DomainEvolutionMode::TetpmDirect {
+        if let Some(states) = b_states {
+            // Pass 1: integrate virialized domains in parallel, and record raw unvirialized TetPM states.
+            let mut results: Vec<(f64, f64, f64, f64, f64, bool)> = (0..nb)
+                .into_par_iter()
+                .map(|k| {
+                    let sub = &sub_ref[k];
                     let st = &states[k];
                     if use_virial_direct[k] {
                         let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
@@ -1148,68 +1132,93 @@ fn integrate_subdomain_states(
                         let q_k_eff = 3.0 * (addot_k / a_k) + a_const_lag / (a_k * a_k * a_k);
                         let r_curv_k =
                             4.0 * a_const_lag / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
-                        return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, true);
-                    }
-
-                    // Direct Gauss-Stokes measurement on evolving TetPM subdomain boundaries:
-                    //   a_k = a_box * (V_k / V_lag)^(1/3),  H_k = H_box + <I_pec>_k / 3
-                    // With a_k normalized to unperturbed V_lag carrying uniform Lagrangian mass,
-                    // 4*pi*G*<rho>_k = a_const_lag / a_k^3 cleanly without double-counting (1 - I_i).
-                    let v_lag = w_lag_ref[k] * box_vol;
-                    let a_k = (a_box * (st.volume / v_lag.max(1e-30)).cbrt()).max(0.5 * a_init);
-                    let h_k = h_box_inv_gyr + st.i_av / 3.0;
-                    let adot_k = a_k * h_k;
-                    let q_k_eff = st.q_kin;
-                    let addot_k = (1.0 / 3.0) * (q_k_eff * a_k - a_const_lag / (a_k * a_k));
-                    let r_curv_k =
-                        4.0 * a_const_lag / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
-                    return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, false);
-                }
-            } else if evolution_mode == DomainEvolutionMode::RaychaudhuriDirect {
-                if let Some(states) = b_states {
-                    let st = &states[k];
-                    if use_virial_direct[k] {
-                        let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
-                            sub,
-                            SubdomainOdeKind::DirectPostCollapseVirial {
-                                a_const_lag: sub.a_const,
-                            },
-                            t_start_step,
-                            t_gyr,
-                            t1_gyr,
-                            a_init,
-                            [a_sub_ref[k], adot_sub_ref[k]],
-                        );
-                        let h_k = adot_k / a_k;
-                        let q_k_eff = 3.0 * (addot_k / a_k) + sub.a_const / (a_k * a_k * a_k);
-                        let r_curv_k =
-                            4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
-                        return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, true);
-                    }
-                    let q_live = if st.caustic_folded || !st.q_kin.is_finite() {
-                        0.0
+                        (a_k, adot_k, addot_k, q_k_eff, r_curv_k, true)
                     } else {
-                        st.q_kin
-                    };
-                    let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
-                        sub,
-                        SubdomainOdeKind::DirectRaychaudhuriLive {
-                            a_const_lag: sub.a_const,
-                            q_live_gyr2: q_live,
-                        },
-                        t_start_step,
-                        t_gyr,
-                        t1_gyr,
-                        a_init,
-                        [a_sub_ref[k], adot_sub_ref[k]],
-                    );
-                    let h_k = adot_k / a_k;
-                    let q_k_eff = 3.0 * (addot_k / a_k) + sub.a_const / (a_k * a_k * a_k);
-                    let r_curv_k =
-                        4.0 * sub.a_const / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
-                    return (a_k, adot_k, addot_k, q_k_eff, r_curv_k, false);
+                        let v_lag = w_lag_ref[k] * box_vol;
+                        let a_k = (a_box * (st.volume / v_lag.max(1e-30)).cbrt()).max(0.5 * a_init);
+                        let h_k = h_box_inv_gyr + st.i_av / 3.0;
+                        let adot_k = a_k * h_k;
+                        let q_k_eff = st.q_kin;
+                        let addot_k = (1.0 / 3.0) * (q_k_eff * a_k - a_const_lag / (a_k * a_k));
+                        let r_curv_k =
+                            4.0 * a_const_lag / (a_k * a_k * a_k) - 6.0 * h_k * h_k - q_k_eff;
+                        (a_k, adot_k, addot_k, q_k_eff, r_curv_k, false)
+                    }
+                })
+                .collect();
+
+            // Pass 2: exact inverted-sheet volume & expansion-rate closure on T^3.
+            // Once collapsed halos turn inside-out (v_raw_signed < 0) and enter the virial branch,
+            // their negative signed boundary volume leaks into neighboring unvirialized voids on T^3.
+            // Renormalizing the unvirialized volume fraction and mean expansion rate to the exact
+            // remaining box budget (V_box - V_vir, Vdot_box - Vdot_vir) eliminates double-counting
+            // while keeping s_v == 1 and delta_h == 0 identically before any virialization occurs.
+            let mut n_vir = 0usize;
+            let mut n_unvir = 0usize;
+            let mut v_vir = 0.0_f64;
+            let mut vdot_vir = 0.0_f64;
+            let mut v_unvir_raw = 0.0_f64;
+            for k in 0..nb {
+                let w = sub_ref[k].w_lag;
+                if results[k].5 {
+                    n_vir += 1;
+                    let a_h = results[k].0;
+                    v_vir += w * a_h * a_h * a_h;
+                    vdot_vir += 3.0 * w * a_h * a_h * results[k].1;
+                } else {
+                    n_unvir += 1;
+                    let a_u = results[k].0;
+                    v_unvir_raw += w * a_u * a_u * a_u;
                 }
             }
+
+            if n_vir > 0 && n_unvir > 0 && v_unvir_raw > 1e-30 {
+                let a_box3 = a_box * a_box * a_box;
+                let v_unvir_target = (a_box3 - v_vir).max(1e-12 * a_box3);
+                let s_v = v_unvir_target / v_unvir_raw;
+                let s_a = s_v.cbrt();
+
+                let mut v_unvir_scaled = 0.0_f64;
+                let mut vdot_unvir_raw = 0.0_f64;
+                for k in 0..nb {
+                    if !results[k].5 {
+                        let w = sub_ref[k].w_lag;
+                        let a_u = (results[k].0 * s_a).max(0.5 * a_init);
+                        let h_u_raw = h_box_inv_gyr + states[k].i_av / 3.0;
+                        let wa3 = w * a_u * a_u * a_u;
+                        v_unvir_scaled += wa3;
+                        vdot_unvir_raw += 3.0 * wa3 * h_u_raw;
+                        results[k].0 = a_u;
+                    }
+                }
+
+                let vdot_box = 3.0 * a_box3 * h_box_inv_gyr;
+                let vdot_unvir_target = vdot_box - vdot_vir;
+                let delta_h_unvir =
+                    (vdot_unvir_target - vdot_unvir_raw) / (3.0 * v_unvir_scaled).max(1e-30);
+
+                for k in 0..nb {
+                    if !results[k].5 {
+                        let a_u = results[k].0;
+                        let h_u = h_box_inv_gyr + states[k].i_av / 3.0 + delta_h_unvir;
+                        let adot_u = a_u * h_u;
+                        let q_u = states[k].q_kin;
+                        let addot_u = (1.0 / 3.0) * (q_u * a_u - a_const_lag / (a_u * a_u));
+                        let r_u =
+                            4.0 * a_const_lag / (a_u * a_u * a_u) - 6.0 * h_u * h_u - q_u;
+                        results[k] = (a_u, adot_u, addot_u, q_u, r_u, false);
+                    }
+                }
+            }
+
+            return results;
+        }
+    }
+
+    (0..nb)
+        .into_par_iter()
+        .map(|k| {
+            let sub = &sub_ref[k];
 
             let (a_k, adot_k, addot_k) = evolve_subdomain_ode(
                 sub,
