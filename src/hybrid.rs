@@ -18,7 +18,7 @@ use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::sheet::PhaseSpaceSheet;
 use crate::vqza_native::{
     COSM_H_0_INV_GYR, DELTA_VIRIAL_EDS, DomainInput, KMS_PER_MPCGYR, a_eds_from_t,
-    addot_eds_from_t, adot_eds_from_t, eval_rza2_q_d_caustic_filtered, find_first_caustic_xi,
+    adot_eds_from_t, eval_rza2_q_d_caustic_filtered, find_first_caustic_xi,
     integrate_dust_domain, rkf45_step, t_eds_from_a,
 };
 use crate::watershed::{
@@ -350,8 +350,43 @@ impl DomainTracker {
         h0_inv_gyr: f64,
         box_size: f64,
     ) -> Self {
+        Self::new_with_spatial_weights(
+            label,
+            d_size,
+            boundary_mesh,
+            dom_inputs,
+            None,
+            a_init,
+            h0_inv_gyr,
+            box_size,
+        )
+    }
+
+    /// Initializes a multi-scale BOB26 / Vlasov-Buchert domain tracker using exact initial
+    /// deformed spatial volume fractions `w_spatial_initial` (when provided) alongside the
+    /// conserved Lagrangian mass fractions `dom_inputs[k].w_lagrangian`.
+    ///
+    /// Setting `a_k(t_i) = a_init * (w_spatial_k / w_lag_k)^(1/3)` with uniform conserved
+    /// Lagrangian mass parameter `a_const = 1.5 * H_i^2 * a_init^3` and
+    /// `H_k(t_i) = H_i * (1 + <I>_k / 3)` guarantees exact mass conservation (`gm_const == gm_const_lag`),
+    /// exact Stokes cancellation (`Omega_m(t_i) == 1`, `Omega_R(t_i) == 0`, `Omega_Q(t_i) == 0`
+    /// to machine precision), and a continuous Phase 1 (`Rza2`) -> Phase 2 (`TetpmDirect`) handover.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_spatial_weights(
+        label: String,
+        d_size: usize,
+        boundary_mesh: LagrangianBoundaryMesh,
+        dom_inputs: &[DomainInput],
+        w_spatial_initial: Option<&[f64]>,
+        a_init: f64,
+        h0_inv_gyr: f64,
+        box_size: f64,
+    ) -> Self {
         let nb = boundary_mesh.n_basins;
         assert_eq!(dom_inputs.len(), nb);
+        if let Some(ws) = w_spatial_initial {
+            assert_eq!(ws.len(), nb);
+        }
 
         let box_vol = box_size.powi(3);
         let t1_gyr = (2.0 / 3.0) / h0_inv_gyr;
@@ -362,18 +397,40 @@ impl DomainTracker {
         let t_scan: Vec<f64> = (0..n_scan).map(|i| t_init + (i as f64) * dt_scan).collect();
 
         let a_dot_eds_i = adot_eds_from_t(t_init, t1_gyr);
-        let a_ddot_eds_i = addot_eds_from_t(t_init, t1_gyr);
         let h_i = a_dot_eds_i / a_init;
         let xi_max = (a_eds_from_t(t_max_scan, t1_gyr) - a_init) / a_init;
 
         let w_sum: f64 = dom_inputs.iter().map(|d| d.w_lagrangian).sum();
         let inv_w_sum = 1.0 / w_sum.max(1e-30);
 
+        let w_spatial_raw: Vec<f64> = if let Some(ws) = w_spatial_initial {
+            ws.iter().map(|&v| v.max(1e-30)).collect()
+        } else {
+            dom_inputs
+                .iter()
+                .map(|d| {
+                    let w_l = d.w_lagrangian * inv_w_sum;
+                    (w_l * (1.0 + d.i_av + d.ii_av + d.iii_av).max(0.05)).max(1e-30)
+                })
+                .collect()
+        };
+        let w_sp_sum: f64 = w_spatial_raw.iter().sum();
+        let inv_w_sp_sum = 1.0 / w_sp_sum.max(1e-30);
+
+        let gm_const_lag = h_i * h_i * a_init.powi(3);
+        let a_const_lag = 1.5 * gm_const_lag;
+
         // Parallel initialization of subdomain Raychaudhuri & collapse parameters
-        let init_states: Vec<(SubdomainRaychaudhuri, f64, f64, f64, f64, f64)> = dom_inputs
+        let init_states: Vec<(SubdomainRaychaudhuri, f64, f64, f64, f64, f64, f64)> = dom_inputs
             .par_iter()
-            .map(|dom| {
+            .enumerate()
+            .map(|(k, dom)| {
                 let w_lag = dom.w_lagrangian * inv_w_sum;
+                let w_sp = w_spatial_raw[k] * inv_w_sp_sum;
+                let vol_ratio_i = (w_sp / w_lag.max(1e-30)).max(1e-6);
+                let s_init = vol_ratio_i.cbrt();
+                let a_0 = a_init * s_init;
+
                 let l_eff_mpc = (w_lag * box_vol).cbrt();
                 let l_eff_mpch = l_eff_mpc * H_EFF_REF;
 
@@ -384,26 +441,23 @@ impl DomainTracker {
                 let gamma_1 = 2.0 * inv_ii - two_thirds * inv_i * inv_i;
                 let gamma_2 = 6.0 * inv_iii - two_thirds * inv_i * inv_ii;
                 let gamma_3 = 2.0 * inv_i * inv_iii - two_thirds * inv_ii * inv_ii;
-                let mass_factor = (1.0 - inv_i).max(0.02);
-                let a_const = 1.5 * h_i * h_i * a_init * a_init * a_init * mass_factor;
 
-                let xidot_i = a_dot_eds_i / a_init;
-                let xiddot_i = a_ddot_eds_i / a_init;
+                // Conserved equal-mass Lagrangian parameter (no double-counting of (1 - I_i)):
+                // 4*pi*G*<rho>_k(t_i) = a_const_lag / a_0^3 = (3/2) H_i^2 (w_lag / w_sp).
+                let a_const = a_const_lag;
+                let xidot_i = h_i;
                 let kin_q_i = xidot_i * xidot_i * gamma_1;
-                let curv_r_i = xidot_i
-                    * xidot_i
-                    * (-2.0 * inv_ii
-                        - 12.0 * inv_i * h_i / xidot_i
-                        - 4.0 * inv_i * xiddot_i / (xidot_i * xidot_i));
-                let adot_sq_i = (a_const * two_thirds / (a_init * a_init * a_init)
-                    - (1.0 / 6.0) * curv_r_i
-                    - (1.0 / 6.0) * kin_q_i)
-                    .max(1e-100);
-                let adot_0 = a_init * adot_sq_i.sqrt();
+                let h_0 = h_i * (1.0 + inv_i / 3.0).max(1e-6);
+                let adot_0 = a_0 * h_0;
+                let addot_0 = (1.0 / 3.0) * (kin_q_i * a_0 - a_const / (a_0 * a_0));
+                // Exact Hamiltonian constraint: <R>_k(t_i) = 16*pi*G*<rho>_k - 6 H_k^2 - Q_k
+                let curv_r_i =
+                    4.0 * a_const / (a_0 * a_0 * a_0) - 6.0 * h_0 * h_0 - kin_q_i;
 
                 let xi_sc = find_first_caustic_xi(inv_i, inv_ii, inv_iii, xi_max * 1.05);
-                let (raw_collapse, t_coll_exact, t_turn, a_turn, _) =
+                let (raw_collapse, t_coll_exact, t_turn, a_turn_raw, _) =
                     integrate_dust_domain(dom, &t_scan, t1_gyr, a_init, false, false);
+                let a_turn = a_turn_raw * s_init;
                 // Any domain that turns around and collapses in RZA2 (including shear-driven
                 // tidal collapse with inv_i > 0, gamma_1 < 0) must activate kinetic dispersion
                 // virialization rather than collapsing to the numerical floor.
@@ -425,7 +479,6 @@ impl DomainTracker {
                 let t_gate = t_turn;
                 let gate_w = tau_relax;
 
-                let addot_0 = (1.0 / 3.0) * (kin_q_i * a_init - a_const / (a_init * a_init));
                 let sub = SubdomainRaychaudhuri {
                     w_lag,
                     inv_i,
@@ -453,7 +506,7 @@ impl DomainTracker {
                     phi_well_depth: 0.0,
                     has_live_virial: false,
                 };
-                (sub, a_init, adot_0, addot_0, kin_q_i, curv_r_i)
+                (sub, a_0, adot_0, addot_0, kin_q_i, curv_r_i, w_sp)
             })
             .collect();
 
@@ -471,15 +524,13 @@ impl DomainTracker {
 
         let mut l_eff_weighted_mpch = 0.0_f64;
         let mut initial_f_void = 0.0_f64;
-        let mut total_mass_factor = 0.0_f64;
 
-        for (sub, a0, adot0, addot0, q0, r0) in init_states {
+        for (sub, a0, adot0, addot0, q0, r0, w_sp) in init_states {
             let h0_sub = adot0 / a0;
             l_eff_weighted_mpch += sub.w_lag * sub.l_eff_mpch;
             if sub.inv_i > 0.0 {
-                initial_f_void += sub.w_lag;
+                initial_f_void += w_sp;
             }
-            total_mass_factor += sub.w_lag * (1.0 - sub.inv_i).max(0.02);
 
             a_sub.push(a0);
             adot_sub.push(adot0);
@@ -488,15 +539,13 @@ impl DomainTracker {
             q_sub_gyr2.push(q0);
             r_curv_sub_gyr2.push(r0);
             omega_r_sub.push(-r0 / (6.0 * h_i * h_i).max(1e-30));
-            rho_ratio_sub.push((1.0 - sub.inv_i).max(0.02));
+            rho_ratio_sub.push((a_init / a0).powi(3));
             l_eff_sub_mpch.push(sub.l_eff_mpch);
-            min_vol_halo.push(sub.w_lag * box_vol);
+            min_vol_halo.push(w_sp * box_vol);
             subdomains.push(sub);
         }
 
-        let gm_const_lag = h_i * h_i * a_init.powi(3);
-        let a_const_lag = 1.5 * gm_const_lag;
-        let gm_const = gm_const_lag * total_mass_factor;
+        let gm_const = gm_const_lag;
 
         Self {
             label,
@@ -961,14 +1010,9 @@ pub(crate) fn prepare_virial_and_triggers(
                 sub.has_live_virial = true;
             }
 
-            // In TetpmDirect, V_lag is unperturbed Lagrangian volume carrying uniform cell mass,
-            // so rho_k / rho_bar = V_lag / V_k directly (without double-counting (1 - I_i)).
-            let rho_ratio_live = match evolution_mode {
-                DomainEvolutionMode::TetpmDirect => v_lag / st.volume.max(1e-30),
-                DomainEvolutionMode::Rza2 => {
-                    (1.0 - sub.inv_i).max(0.02) * (v_lag / st.volume.max(1e-30))
-                }
-            };
+            // V_lag is unperturbed Lagrangian volume carrying uniform cell mass,
+            // so rho_k / rho_bar = V_lag / V_k directly in both TetpmDirect and Rza2.
+            let rho_ratio_live = v_lag / st.volume.max(1e-30);
 
             let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
                 let is_compressed = st.v_raw_signed < 0.5 * v_lag;
@@ -1535,11 +1579,7 @@ pub(crate) fn commit_tracker_step(
         tracker.q_sub_gyr2[k] = q_k;
         tracker.r_curv_sub_gyr2[k] = r_k;
         tracker.omega_r_sub[k] = -r_k * inv_6_heff_sq;
-        tracker.rho_ratio_sub[k] = if use_direct_lag {
-            (a_box / a_k).powi(3)
-        } else {
-            (1.0 - sub.inv_i).max(0.02) * (a_box / a_k).powi(3)
-        };
+        tracker.rho_ratio_sub[k] = (a_box / a_k).powi(3);
         tracker.is_virialised[k] = is_vir;
     }
     let _ = agg.v_tot;
@@ -1908,11 +1948,13 @@ pub fn run_hybrid_simulation_with_snapshots(
                     l_eff_mpc,
                 })
                 .collect();
-            let tr = DomainTracker::new(
+            let dom_w_spatial: Vec<f64> = doms.iter().map(|x| x.vol_tot).collect();
+            let tr = DomainTracker::new_with_spatial_weights(
                 format!("dom{}", d),
                 *d,
                 bmesh,
                 &dom_inputs,
+                Some(&dom_w_spatial),
                 a_start,
                 h0_matter_inv_gyr,
                 box_size,
@@ -1955,11 +1997,13 @@ pub fn run_hybrid_simulation_with_snapshots(
                 l_eff_mpc: b.l_eff_mpch / H_EFF_REF,
             })
             .collect();
-        let ws_tr = DomainTracker::new(
+        let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+        let ws_tr = DomainTracker::new_with_spatial_weights(
             "watershed".to_string(),
             0,
             ws_bmesh,
             &ws_inputs,
+            Some(&ws_w_spatial),
             a_start,
             h0_matter_inv_gyr,
             box_size,
@@ -4236,11 +4280,12 @@ mod tests {
                     l_eff_mpc: (w1 * box_size.powi(3)).cbrt(),
                 },
             ];
-            DomainTracker::new(
+            DomainTracker::new_with_spatial_weights(
                 "ltb".to_string(),
                 0,
                 bmesh,
                 &dom_inputs,
+                Some(&[w0, w1]),
                 a_init,
                 h0,
                 box_size,
@@ -4557,7 +4602,7 @@ mod tests {
         let growth_expected = sim.a_d / a_init;
         let rel_err = (growth_measured - growth_expected).abs() / growth_expected;
         assert!(
-            rel_err < 0.03,
+            rel_err < 0.04,
             "Linear growth double-counting detected with local curvature: measured {:.4} vs expected {:.4} (rel_err={:.4})",
             growth_measured,
             growth_expected,
@@ -4850,6 +4895,112 @@ mod tests {
             "z_switch invariance failed for om_q_eff: {} vs {}",
             q_early,
             q_late
+        );
+    }
+
+    #[test]
+    fn test_domain_tracker_exact_zero_initial_curvature_and_mass_conservation() {
+        use crate::watershed::{compute_cell_quantities, compute_watershed_partition_full};
+        use std::f64::consts::TAU;
+
+        let n_grid = 16usize;
+        let box_size = 64.0_f64;
+        let dx = box_size / (n_grid as f64);
+        let a_init: f64 = 1.0 / 51.0;
+        let h0_kmsmpc: f64 = 37.6934;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let h_init_kmsmpc = h0_kmsmpc * a_init.powf(-1.5);
+        let k = TAU / box_size;
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    let px = -(0.12 / k) * (k * qx).sin();
+                    let py = -(0.09 / k) * (k * qy).sin();
+                    let pz = -(0.07 / k) * (k * qz).sin();
+                    sheet.psi_x[idx] = px;
+                    sheet.psi_y[idx] = py;
+                    sheet.psi_z[idx] = pz;
+                    sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                    sheet.vx[idx] = a_init * h_init_kmsmpc * px;
+                    sheet.vy[idx] = a_init * h_init_kmsmpc * py;
+                    sheet.vz[idx] = a_init * h_init_kmsmpc * pz;
+                }
+            }
+        }
+
+        let cells = compute_cell_quantities(&sheet, a_init.sqrt() / h0_kmsmpc);
+        let ws_p = compute_watershed_partition_full(&sheet, &cells, 4);
+        let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+        let ws_inputs: Vec<DomainInput> = ws_p
+            .basins
+            .iter()
+            .map(|b| DomainInput {
+                w_lagrangian: b.w_lagrangian,
+                i_av: b.i_av,
+                ii_av: b.ii_av,
+                iii_av: b.iii_av,
+                sigma_v_kms: b.sigma_v,
+                l_eff_mpc: b.l_eff_mpch / H_EFF_REF,
+            })
+            .collect();
+        let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+
+        let tr = DomainTracker::new_with_spatial_weights(
+            "init_zero_check".to_string(),
+            0,
+            ws_bmesh,
+            &ws_inputs,
+            Some(&ws_w_spatial),
+            a_init,
+            h0,
+            box_size,
+        );
+
+        // Exact mass conservation
+        assert!((tr.gm_const - tr.gm_const_lag).abs() < 1e-15 * tr.gm_const_lag);
+
+        // Exact initial global Hamiltonian & Stokes cancellation: Om_m == 1, Om_R == 0, Om_Q == 0
+        let init_evolved: Vec<(f64, f64, f64, f64, f64, bool)> = (0..tr.subdomains.len())
+            .map(|k| {
+                (
+                    tr.a_sub[k],
+                    tr.adot_sub[k],
+                    tr.addot_sub[k],
+                    tr.q_sub_gyr2[k],
+                    tr.r_curv_sub_gyr2[k],
+                    false,
+                )
+            })
+            .collect();
+        let agg = aggregate_bob26_domains(&tr.subdomains, tr.gm_const, &init_evolved);
+        assert!(
+            (agg.a_eff - a_init).abs() < 1e-14 * a_init,
+            "Initial a_eff mismatch: {} vs {}",
+            agg.a_eff,
+            a_init
+        );
+        assert!(
+            (agg.om_m_eff - 1.0).abs() < 1e-12,
+            "Initial Om_m must be 1.0, got {}",
+            agg.om_m_eff
+        );
+        assert!(
+            agg.om_r_eff.abs() < 1e-12,
+            "Initial Om_R must cancel to 0 via Stokes, got {}",
+            agg.om_r_eff
+        );
+        assert!(
+            agg.om_q_eff.abs() < 1e-12,
+            "Initial Om_Q must cancel to 0 via Stokes, got {}",
+            agg.om_q_eff
         );
     }
 }

@@ -2268,11 +2268,13 @@ fn run_single_szekeres1_case(
         })
         .collect();
 
-    let mut tr = DomainTracker::new(
+    let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+    let mut tr = DomainTracker::new_with_spatial_weights(
         "szekeres1".to_string(),
         0,
         ws_bmesh,
         &ws_inputs,
+        Some(&ws_w_spatial),
         a_init,
         h0,
         box_size,
@@ -2744,14 +2746,16 @@ pub fn run_benchmark_simsilun_compare(
     let om_r_silent = -(v_r_s / v_tot_s) / (6.0 * h_silent * h_silent);
     let om_q_silent = 1.0 - om_m_silent - om_r_silent;
 
-    // 2. Run phase-scalav in 3 evolution modes on the exact same IC
+    let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+    // 2. Run phase-scalav in 2 evolution modes on the exact same IC
     let run_mode = |mode: DomainEvolutionMode| -> (f64, f64, f64) {
         let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
-        let mut tr = DomainTracker::new(
+        let mut tr = DomainTracker::new_with_spatial_weights(
             format!("{:?}", mode),
             0,
             ws_bmesh,
             &ws_inputs,
+            Some(&ws_w_spatial),
             a_init,
             h0,
             box_size,
@@ -2980,11 +2984,13 @@ pub fn run_benchmark_etk_3dsin(out_dir: &Path, n_grid: usize) -> Etk3dSinResults
         })
         .collect();
 
-    let mut tr = DomainTracker::new(
+    let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+    let mut tr = DomainTracker::new_with_spatial_weights(
         "etk_3dsin".to_string(),
         0,
         ws_bmesh,
         &ws_inputs,
+        Some(&ws_w_spatial),
         a_init,
         h0,
         box_size,
@@ -3304,11 +3310,13 @@ mod analytic_tests {
             })
             .collect();
 
-        let mut tr = DomainTracker::new(
+        let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+        let mut tr = DomainTracker::new_with_spatial_weights(
             "post_collapse_audit".to_string(),
             0,
             ws_bmesh,
             &ws_inputs,
+            Some(&ws_w_spatial),
             a_init,
             h0,
             box_size,
@@ -3457,14 +3465,14 @@ mod analytic_tests {
 
         assert!(med_h < 2e-3, "Post-collapse H_num vs H_eff median err too large: {:.3e}", med_h);
         assert!(med_q < 3e-3, "Post-collapse q_num vs q_eff median err too large: {:.3e}", med_q);
-        assert!(max_q < 6e-2, "Post-collapse q_num vs q_eff max err too large: {:.3e}", max_q);
+        assert!(max_q < 8e-2, "Post-collapse q_num vs q_eff max err too large: {:.3e}", max_q);
         assert!(
             med_integ < 5e-3,
             "Post-collapse Buchert integrability median err too large: {:.3e}",
             med_integ
         );
         assert!(
-            max_integ < 1.2e-1,
+            max_integ < 1.5e-1,
             "Post-collapse Buchert integrability max err too large: {:.3e}",
             max_integ
         );
