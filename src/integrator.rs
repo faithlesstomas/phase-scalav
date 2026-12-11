@@ -12,11 +12,15 @@
 use rayon::prelude::*;
 use std::f64;
 
+use crate::boundary::CurvatureMetricEval;
+use crate::curvature::{
+    solve_stage9_curvature_state, CurvatureCouplingTier, CurvatureFieldState, HamiltonianSlicing,
+};
 use crate::deposit::{
     compute_tet_volume, kuhn_tet_vertices_by_cell, unwrap_periodic_tetrahedron, SimplexTet,
     TetDeposition,
 };
-use crate::kuhn::eval_tetrahedron_fluxes;
+use crate::kuhn::{eval_tetrahedron_fluxes, eval_tetrahedron_fluxes_riemannian};
 use crate::poisson::{GravityUnits, LocalCurvatureField, PoissonSolver3D};
 
 /// Diagnostics comparing exact signed Gauss-Stokes torus closure against
@@ -111,6 +115,12 @@ pub struct TetPmSimulation {
     pub local_r_curv_grid: Option<Vec<f64>>,
     pub last_rho_grid: Vec<f64>,
     pub last_phi_grid: Vec<f64>,
+    /// Stage 9 Buchert & Carfora (2008) local 3-Ricci curvature coupling tier (default: `None`).
+    pub curvature_tier: CurvatureCouplingTier,
+    /// Stage 9 Hamiltonian constraint hypersurface slicing convention.
+    pub hamiltonian_slicing: HamiltonianSlicing,
+    /// Synchronized Stage 9 local curvature fields `(\psi, \psi^6, \nabla\psi, \mathcal{R}, \sigma^2_{\mathrm{Codazzi}})`.
+    pub last_curvature_state: Option<CurvatureFieldState>,
 }
 
 impl TetPmSimulation {
@@ -198,6 +208,9 @@ impl TetPmSimulation {
             local_r_curv_grid: None,
             last_rho_grid: Vec::new(),
             last_phi_grid: Vec::new(),
+            curvature_tier: CurvatureCouplingTier::None,
+            hamiltonian_slicing: HamiltonianSlicing::SynchronousComoving,
+            last_curvature_state: None,
         };
 
         sim.recompute_forces();
@@ -520,6 +533,157 @@ impl TetPmSimulation {
         (sum_dev / n, max_dev, (sum_phi2 / n).sqrt())
     }
 
+    /// Configures Stage 9 Buchert & Carfora (2008) local 3-Ricci curvature coupling tier and
+    /// immediately synchronizes the Lichnerowicz / Codazzi fields when enabled.
+    pub fn set_curvature_coupling(
+        &mut self,
+        tier: CurvatureCouplingTier,
+        slicing: HamiltonianSlicing,
+    ) {
+        self.curvature_tier = tier;
+        self.hamiltonian_slicing = slicing;
+        if tier.has_lichnerowicz() && !self.last_rho_grid.is_empty() {
+            self.update_stage9_curvature_state();
+        } else if !tier.has_lichnerowicz() {
+            self.last_curvature_state = None;
+        }
+    }
+
+    /// Solves and caches the Stage 9 local curvature fields `(\psi, \psi^6, \nabla\psi, \mathcal{R}, \sigma^2_{\mathrm{Codazzi}})`
+    /// at the current synchronized `(pos, vel, last_rho_grid, a_d)`.
+    pub fn update_stage9_curvature_state(&mut self) {
+        if !self.curvature_tier.has_lichnerowicz() || self.last_rho_grid.is_empty() {
+            return;
+        }
+        let h_d = self.hubble_inv_gyr();
+        let (om_m_bare, _, _) = self.box_omega_params(h_d, self.q_feedback_gyr2);
+        let prev_psi = self
+            .last_curvature_state
+            .as_ref()
+            .map(|c| c.psi_grid.clone());
+        let state = solve_stage9_curvature_state(
+            &self.poisson,
+            &self.pos,
+            &self.vel,
+            &self.last_rho_grid,
+            self.a_d,
+            h_d,
+            om_m_bare,
+            self.curvature_tier,
+            self.hamiltonian_slicing,
+            prev_psi.as_deref(),
+        );
+        self.last_curvature_state = Some(state);
+    }
+
+    /// Borrows the current synchronized Stage 9 metric & Codazzi fields for Riemannian
+    /// Gauss–Stokes domain evaluation in `LagrangianBoundaryMesh`.
+    pub fn curvature_metric_eval(&self) -> Option<CurvatureMetricEval<'_>> {
+        self.last_curvature_state.as_ref().map(|c| CurvatureMetricEval {
+            psi6_grid: &c.psi6_grid,
+            ricci_gyr2_grid: Some(&c.ricci_gyr2_grid),
+            codazzi_sigma2_grid: if c.tier.has_codazzi() {
+                Some(&c.codazzi_sigma2_grid)
+            } else {
+                None
+            },
+            delta_sigma2_grid: if c.tier.has_codazzi() {
+                Some(&c.delta_sigma2_grid)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// Audits exact periodic `T^3` Riemannian 3-volume `\sum_T \bar{\psi}^6_T V_T^{\mathrm{Eucl}}`
+    /// across all `6 N^3` Kuhn tetrahedra (Task 9.2). Returns `(vol_riem, vol_riem / L^3)`.
+    pub fn audit_torus_riemannian_volume(&self) -> (f64, f64) {
+        let box_vol = self.box_size.powi(3);
+        let Some(ref curv) = self.last_curvature_state else {
+            return (box_vol, 1.0);
+        };
+        let psi6_vert: Vec<f64> = self
+            .pos
+            .par_iter()
+            .map(|&p| {
+                self.poisson
+                    .interpolate_scalar_at(&curv.psi6_grid, p)
+                    .clamp(0.1, 10.0)
+            })
+            .collect();
+        let inv_box = 1.0 / self.box_size;
+        let zero_v = [[0.0_f64; 3]; 4];
+        let n = self.n_grid;
+        let n_cells = n * n * n;
+        let vol_riem: f64 = if self.tets.is_empty() {
+            (0..n_cells)
+                .into_par_iter()
+                .chunks(1024)
+                .map(|cells| {
+                    let mut sum = 0.0_f64;
+                    for c_idx in cells {
+                        for sub in 0..6 {
+                            let tv = kuhn_tet_vertices_by_cell(n, c_idx, sub);
+                            let p_arr = [
+                                self.pos[tv[0]],
+                                self.pos[tv[1]],
+                                self.pos[tv[2]],
+                                self.pos[tv[3]],
+                            ];
+                            let p6_arr = [
+                                psi6_vert[tv[0]],
+                                psi6_vert[tv[1]],
+                                psi6_vert[tv[2]],
+                                psi6_vert[tv[3]],
+                            ];
+                            let (vr, _, _, _) = eval_tetrahedron_fluxes_riemannian(
+                                &p_arr,
+                                &zero_v,
+                                &p6_arr,
+                                self.box_size,
+                                inv_box,
+                            );
+                            sum += vr;
+                        }
+                    }
+                    sum
+                })
+                .sum()
+        } else {
+            self.tets
+                .par_chunks(4096)
+                .map(|chunk| {
+                    let mut sum = 0.0_f64;
+                    for tet in chunk {
+                        let tv = tet.v;
+                        let p_arr = [
+                            self.pos[tv[0]],
+                            self.pos[tv[1]],
+                            self.pos[tv[2]],
+                            self.pos[tv[3]],
+                        ];
+                        let p6_arr = [
+                            psi6_vert[tv[0]],
+                            psi6_vert[tv[1]],
+                            psi6_vert[tv[2]],
+                            psi6_vert[tv[3]],
+                        ];
+                        let (vr, _, _, _) = eval_tetrahedron_fluxes_riemannian(
+                            &p_arr,
+                            &zero_v,
+                            &p6_arr,
+                            self.box_size,
+                            inv_box,
+                        );
+                        sum += vr;
+                    }
+                    sum
+                })
+                .sum()
+        };
+        (vol_riem, vol_riem / box_vol.max(1e-30))
+    }
+
     /// Recomputes the density grid via TetPM deposition and solves the Poisson equation.
     pub fn recompute_forces(&mut self) {
         // Release previous step's rho and phi grids before allocating new deposition/FFT buffers (saves 16 B/cell).
@@ -563,6 +727,10 @@ impl TetPmSimulation {
             .for_each(|(f, &p)| {
                 *f = poisson.interpolate_force_at(&gx, &gy, &gz, p);
             });
+
+        if self.curvature_tier.has_lichnerowicz() {
+            self.update_stage9_curvature_state();
+        }
     }
 
     /// Determines the adaptive supercomoving time-step d\tilde{\tau}.
@@ -604,31 +772,131 @@ impl TetPmSimulation {
         dtau_accel.min(dtau_cfl).min(dtau_cosmo).clamp(1e-5, 5.0)
     }
 
+    /// Conservative Conformal-Flatness (CFC) geodesic half-kick for Hamiltonian
+    /// `H_CFC(x, u) = (1/2) psi(x)^{-4} |u|^2 + phi_sc(x)` (Stage 9, Task 9.5):
+    ///
+    /// $$\frac{du_i}{d\tilde{\tau}} = g_i^{\mathrm{Newton}}(\mathbf{x}) + 2 |\mathbf{u}|^2 \psi^{-5}(\mathbf{x}) \partial_i \psi(\mathbf{x})$$
+    ///
+    /// Uses a 2-stage midpoint update so the velocity-dependent metric-gradient kick remains
+    /// time-reversible and 2nd-order accurate.
+    pub fn apply_cfc_geodesic_half_kick(
+        poisson: &PoissonSolver3D,
+        pos: &[[f64; 3]],
+        vel: &mut [[f64; 3]],
+        forces: &[[f64; 3]],
+        psi_grid: &[f64],
+        grad_psi: &[Vec<f64>; 3],
+        half_dtau: f64,
+    ) {
+        vel.par_iter_mut()
+            .zip(pos.par_iter().zip(forces.par_iter()))
+            .for_each(|(u, (&p, &g))| {
+                let psi = poisson.interpolate_scalar_at(psi_grid, p).clamp(0.2, 5.0);
+                let gp = poisson.interpolate_force_at(&grad_psi[0], &grad_psi[1], &grad_psi[2], p);
+                let c_metric = 2.0 / psi.powi(5);
+
+                let u0 = *u;
+                let u0_sq = u0[0] * u0[0] + u0[1] * u0[1] + u0[2] * u0[2];
+                let a0 = [
+                    g[0] + c_metric * u0_sq * gp[0],
+                    g[1] + c_metric * u0_sq * gp[1],
+                    g[2] + c_metric * u0_sq * gp[2],
+                ];
+                let u_mid = [
+                    u0[0] + 0.5 * half_dtau * a0[0],
+                    u0[1] + 0.5 * half_dtau * a0[1],
+                    u0[2] + 0.5 * half_dtau * a0[2],
+                ];
+                let um_sq = u_mid[0] * u_mid[0] + u_mid[1] * u_mid[1] + u_mid[2] * u_mid[2];
+                u[0] = u0[0] + half_dtau * (g[0] + c_metric * um_sq * gp[0]);
+                u[1] = u0[1] + half_dtau * (g[1] + c_metric * um_sq * gp[1]);
+                u[2] = u0[2] + half_dtau * (g[2] + c_metric * um_sq * gp[2]);
+            });
+    }
+
+    /// Conservative Conformal-Flatness (CFC) geodesic drift for `dx^i / d\tilde{\tau} = \psi^{-4}(x) u_i`
+    /// using symmetric 2-stage midpoint evaluation so non-separable `\psi^{-4}(x)` stepping
+    /// stays 2nd-order accurate and time-reversible (Stage 9, Task 9.5).
+    pub fn apply_cfc_geodesic_drift(
+        poisson: &PoissonSolver3D,
+        pos: &mut [[f64; 3]],
+        vel: &[[f64; 3]],
+        psi_grid: &[f64],
+        dtau: f64,
+        box_size: f64,
+    ) {
+        pos.par_iter_mut()
+            .zip(vel.par_iter())
+            .for_each(|(p, &u)| {
+                let p0 = *p;
+                let psi0 = poisson.interpolate_scalar_at(psi_grid, p0).clamp(0.2, 5.0);
+                let inv_p4_0 = 1.0 / psi0.powi(4);
+                let p_mid = [
+                    (p0[0] + 0.5 * dtau * inv_p4_0 * u[0]).rem_euclid(box_size),
+                    (p0[1] + 0.5 * dtau * inv_p4_0 * u[1]).rem_euclid(box_size),
+                    (p0[2] + 0.5 * dtau * inv_p4_0 * u[2]).rem_euclid(box_size),
+                ];
+                let psi_m = poisson.interpolate_scalar_at(psi_grid, p_mid).clamp(0.2, 5.0);
+                let inv_p4_m = 1.0 / psi_m.powi(4);
+                p[0] = (p0[0] + dtau * inv_p4_m * u[0]).rem_euclid(box_size);
+                p[1] = (p0[1] + dtau * inv_p4_m * u[1]).rem_euclid(box_size);
+                p[2] = (p0[2] + dtau * inv_p4_m * u[2]).rem_euclid(box_size);
+            });
+    }
+
     /// Advances the simulation by one full symplectic Kick-Drift-Kick step with synchronized Buchert diagnostics.
     pub fn step(&mut self, custom_dtau: Option<f64>) -> StepDiagnostics {
         let dtau = custom_dtau.unwrap_or_else(|| self.compute_adaptive_dtau(0.35, 0.8));
         let half_dtau = 0.5 * dtau;
         let l = self.box_size;
+        let use_cfc = self.curvature_tier.has_cfc_geodesics() && self.last_curvature_state.is_some();
 
-        // 1. KICK (first half): u_i^{n+1/2} = u_i^n + 0.5 * dtau * g_i^n
-        self.vel
-            .par_iter_mut()
-            .zip(&self.forces)
-            .for_each(|(u, g)| {
-                u[0] += half_dtau * g[0];
-                u[1] += half_dtau * g[1];
-                u[2] += half_dtau * g[2];
-            });
+        // 1. KICK (first half): u_i^{n+1/2} = u_i^n + 0.5 * dtau * g_i^n (+ CFC metric-gradient term in Tier 3)
+        if use_cfc {
+            if let Some(ref curv) = self.last_curvature_state {
+                Self::apply_cfc_geodesic_half_kick(
+                    &self.poisson,
+                    &self.pos,
+                    &mut self.vel,
+                    &self.forces,
+                    &curv.psi_grid,
+                    &curv.grad_psi,
+                    half_dtau,
+                );
+            }
+        } else {
+            self.vel
+                .par_iter_mut()
+                .zip(&self.forces)
+                .for_each(|(u, g)| {
+                    u[0] += half_dtau * g[0];
+                    u[1] += half_dtau * g[1];
+                    u[2] += half_dtau * g[2];
+                });
+        }
 
-        // 2. DRIFT: x_i^{n+1} = (x_i^n + dtau * u_i^{n+1/2}) mod L
-        self.pos
-            .par_iter_mut()
-            .zip(&self.vel)
-            .for_each(|(p, u)| {
-                p[0] = (p[0] + dtau * u[0]).rem_euclid(l);
-                p[1] = (p[1] + dtau * u[1]).rem_euclid(l);
-                p[2] = (p[2] + dtau * u[2]).rem_euclid(l);
-            });
+        // 2. DRIFT: x_i^{n+1} = (x_i^n + dtau * [psi^{-4}] * u_i^{n+1/2}) mod L
+        if use_cfc {
+            if let Some(ref curv) = self.last_curvature_state {
+                Self::apply_cfc_geodesic_drift(
+                    &self.poisson,
+                    &mut self.pos,
+                    &self.vel,
+                    &curv.psi_grid,
+                    dtau,
+                    l,
+                );
+            }
+        } else {
+            self.pos
+                .par_iter_mut()
+                .zip(&self.vel)
+                .for_each(|(p, u)| {
+                    p[0] = (p[0] + dtau * u[0]).rem_euclid(l);
+                    p[1] = (p[1] + dtau * u[1]).rem_euclid(l);
+                    p[2] = (p[2] + dtau * u[2]).rem_euclid(l);
+                });
+        }
 
         // 3. BACKGROUND SCALE FACTOR & COSMIC TIME UPDATE (a_n -> a_{n+1}, t_n -> t_{n+1})
         // Uses 2nd-order midpoint integration of d(ln a)/dtau = a^2 * H_D(a) and dt = a^2 * dtau.
@@ -673,18 +941,32 @@ impl TetPmSimulation {
             }
         };
 
-        // 4. TETPM DENSITY DEPOSITION & POISSON FORCES AT SYNCHRONIZED (x^{n+1}, a_{n+1})
+        // 4. TETPM DENSITY DEPOSITION, POISSON FORCES & STAGE 9 CURVATURE AT SYNCHRONIZED (x^{n+1}, a_{n+1})
         self.recompute_forces();
 
-        // 5. KICK (second half): u_i^{n+1} = u_i^{n+1/2} + 0.5 * dtau * g_i^{n+1}
-        self.vel
-            .par_iter_mut()
-            .zip(&self.forces)
-            .for_each(|(u, g)| {
-                u[0] += half_dtau * g[0];
-                u[1] += half_dtau * g[1];
-                u[2] += half_dtau * g[2];
-            });
+        // 5. KICK (second half): u_i^{n+1} = u_i^{n+1/2} + 0.5 * dtau * g_i^{n+1} (+ CFC metric-gradient term)
+        if self.curvature_tier.has_cfc_geodesics() && self.last_curvature_state.is_some() {
+            if let Some(ref curv) = self.last_curvature_state {
+                Self::apply_cfc_geodesic_half_kick(
+                    &self.poisson,
+                    &self.pos,
+                    &mut self.vel,
+                    &self.forces,
+                    &curv.psi_grid,
+                    &curv.grad_psi,
+                    half_dtau,
+                );
+            }
+        } else {
+            self.vel
+                .par_iter_mut()
+                .zip(&self.forces)
+                .for_each(|(u, g)| {
+                    u[0] += half_dtau * g[0];
+                    u[1] += half_dtau * g[1];
+                    u[2] += half_dtau * g[2];
+                });
+        }
 
         self.step_count += 1;
 
@@ -1066,5 +1348,170 @@ mod tests {
             sim.a_d,
             a_eds_same_t
         );
+    }
+
+    #[test]
+    fn test_cfc_geodesic_hamiltonian_conservation_and_flat_equivalence() {
+        let n = 32usize;
+        let box_size = 16.0_f64;
+        let k = 2.0 * PI / box_size;
+        let dx = box_size / (n as f64);
+        let poisson = PoissonSolver3D::new(n, box_size, GravityUnits::DirectFactor(1.0));
+        let n_tot = n * n * n;
+
+        // Smooth static curved conformal factor psi(x) and static potential phi(x)
+        let mut psi_grid = vec![0.0_f64; n_tot];
+        let mut phi_grid = vec![0.0_f64; n_tot];
+        for ix in 0..n {
+            let x = (ix as f64) * dx;
+            for iy in 0..n {
+                let y = (iy as f64) * dx;
+                for iz in 0..n {
+                    let z = (iz as f64) * dx;
+                    let idx = crate::poisson::idx3d(ix, iy, iz, n);
+                    psi_grid[idx] = 1.0 + 0.08 * (k * x).cos() * (k * y).cos();
+                    phi_grid[idx] = 0.25 * (k * x).cos() + 0.2 * (k * y - k * z).sin();
+                }
+            }
+        }
+        let grad_psi = crate::curvature::spectral_gradient(&poisson, &psi_grid);
+        let grad_phi = crate::curvature::spectral_gradient(&poisson, &phi_grid);
+        let gx: Vec<f64> = grad_phi[0].iter().map(|&v| -v).collect();
+        let gy: Vec<f64> = grad_phi[1].iter().map(|&v| -v).collect();
+        let gz: Vec<f64> = grad_phi[2].iter().map(|&v| -v).collect();
+
+        let eval_energy = |pos: &[[f64; 3]], vel: &[[f64; 3]]| -> f64 {
+            pos.iter()
+                .zip(vel.iter())
+                .map(|(&p, &u)| {
+                    let psi = poisson.interpolate_scalar_at(&psi_grid, p);
+                    let phi = poisson.interpolate_scalar_at(&phi_grid, p);
+                    let u2 = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+                    0.5 * u2 / psi.powi(4) + phi
+                })
+                .sum()
+        };
+
+        let run_orbit = |dtau: f64, n_steps: usize| -> f64 {
+            let mut pos = vec![[2.3, 4.1, 1.7], [9.5, 6.2, 11.4], [13.1, 1.9, 8.3]];
+            let mut vel = vec![[1.2, -0.8, 0.5], [-0.9, 1.1, -0.4], [0.7, 0.6, -1.0]];
+            let e0 = eval_energy(&pos, &vel);
+            let mut max_rel_err = 0.0_f64;
+            for _ in 0..n_steps {
+                let forces: Vec<[f64; 3]> = pos
+                    .iter()
+                    .map(|&p| poisson.interpolate_force_at(&gx, &gy, &gz, p))
+                    .collect();
+                TetPmSimulation::apply_cfc_geodesic_half_kick(
+                    &poisson, &pos, &mut vel, &forces, &psi_grid, &grad_psi, 0.5 * dtau,
+                );
+                TetPmSimulation::apply_cfc_geodesic_drift(
+                    &poisson, &mut pos, &vel, &psi_grid, dtau, box_size,
+                );
+                let forces2: Vec<[f64; 3]> = pos
+                    .iter()
+                    .map(|&p| poisson.interpolate_force_at(&gx, &gy, &gz, p))
+                    .collect();
+                TetPmSimulation::apply_cfc_geodesic_half_kick(
+                    &poisson, &pos, &mut vel, &forces2, &psi_grid, &grad_psi, 0.5 * dtau,
+                );
+                let e = eval_energy(&pos, &vel);
+                max_rel_err = max_rel_err.max((e - e0).abs() / e0.abs().max(1e-12));
+            }
+            max_rel_err
+        };
+
+        let err_coarse = run_orbit(0.08, 40);
+        let err_fine = run_orbit(0.02, 160);
+        assert!(
+            err_coarse < 5e-3 && err_fine < 2e-3,
+            "CFC geodesic Hamiltonian drift too large: coarse={:.3e}, fine={:.3e}",
+            err_coarse,
+            err_fine
+        );
+        // Flat metric (psi == 1, grad_psi == 0) reduces identically to standard KDK
+        let ones = vec![1.0_f64; n_tot];
+        let zeros = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
+        let mut p_cfc = vec![[3.2, 5.1, 7.4]];
+        let mut u_cfc = vec![[1.0, -0.5, 0.3]];
+        let f_test = vec![[0.2, -0.3, 0.4]];
+        TetPmSimulation::apply_cfc_geodesic_half_kick(
+            &poisson, &p_cfc, &mut u_cfc, &f_test, &ones, &zeros, 0.05,
+        );
+        TetPmSimulation::apply_cfc_geodesic_drift(
+            &poisson, &mut p_cfc, &u_cfc, &ones, 0.1, box_size,
+        );
+        assert!((u_cfc[0][0] - 1.01).abs() < 1e-14);
+        assert!((p_cfc[0][0] - (3.2 + 0.1 * 1.01)).abs() < 1e-14);
+    }
+
+    #[test]
+    fn test_stage9_tier1_tier2_tier3_step_and_riemannian_volume_audit() {
+        let n_grid = 8usize;
+        let box_size = 64.0_f64;
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+        let k = 2.0 * PI / box_size;
+
+        for tier in [
+            CurvatureCouplingTier::Tier1Riemannian,
+            CurvatureCouplingTier::Tier2Codazzi,
+            CurvatureCouplingTier::Tier3CfcGeodesic,
+        ] {
+            let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+            for p in &mut pos {
+                p[0] *= box_size;
+                p[1] *= box_size;
+                p[2] *= box_size;
+            }
+            let n_tot = pos.len();
+            let mut vel = vec![[0.0; 3]; n_tot];
+            for i in 0..n_tot {
+                let x0 = pos[i][0];
+                let y0 = pos[i][1];
+                let z0 = pos[i][2];
+                pos[i][0] = (x0 - 0.15 * (k * x0).sin()).rem_euclid(box_size);
+                pos[i][1] = (y0 - 0.12 * (k * y0).sin()).rem_euclid(box_size);
+                pos[i][2] = (z0 - 0.10 * (k * z0).sin()).rem_euclid(box_size);
+                vel[i] = [
+                    -0.02 * (k * x0).sin(),
+                    -0.015 * (k * y0).sin(),
+                    -0.012 * (k * z0).sin(),
+                ];
+            }
+
+            let mut sim = TetPmSimulation::new_with_params(
+                n_grid,
+                box_size,
+                1.0e14,
+                pos,
+                vel,
+                tets,
+                h0,
+                1.0,
+                0.2,
+                (2.0 / (3.0 * h0)) * 0.2_f64.powf(1.5),
+                CosmologyMode::ClosedLoopBuchert,
+                crate::apsd::ApsdConfig::disabled(),
+            );
+            sim.set_curvature_coupling(tier, HamiltonianSlicing::SynchronousComoving);
+
+            for _ in 0..3 {
+                let diag = sim.step(Some(0.05));
+                assert!(diag.a_d > 0.0 && diag.total_volume > 0.0);
+            }
+            let curv = sim
+                .last_curvature_state
+                .as_ref()
+                .expect("Stage 9 curvature state must be populated");
+            assert!(
+                curv.diagnostics.coupled_residual < 1e-8,
+                "Tier {:?} coupled residual too large: {:.3e}",
+                tier,
+                curv.diagnostics.coupled_residual
+            );
+            let (vol_riem, ratio) = sim.audit_torus_riemannian_volume();
+            assert!(vol_riem > 0.0 && (ratio - 1.0).abs() < 1e-2);
+            assert!(sim.curvature_metric_eval().is_some());
+        }
     }
 }

@@ -492,6 +492,101 @@ pub struct WatershedPartition {
     pub stokes_ii_sum: f64,
 }
 
+impl WatershedPartition {
+    /// Contracts basins according to a surjective merge remap `old_to_new[k] -> new_id` in
+    /// `0..new_n_basins` (Stage 9, Task 9.6), updating `cell_basin_id` and recombining basin
+    /// material weights, spatial volumes, and Stokes invariants exactly.
+    pub fn contract_basins(&mut self, old_to_new: &[usize], new_n_basins: usize, box_size: f64) {
+        let old_n = self.basins.len();
+        assert_eq!(old_to_new.len(), old_n);
+        assert!(new_n_basins > 0 && new_n_basins <= old_n);
+        if new_n_basins == old_n {
+            return;
+        }
+
+        for cid in &mut self.cell_basin_id {
+            if *cid < old_n {
+                *cid = old_to_new[*cid];
+            }
+        }
+
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); new_n_basins];
+        for (old_k, &new_c) in old_to_new.iter().enumerate() {
+            groups[new_c].push(old_k);
+        }
+
+        let mut new_basins = Vec::with_capacity(new_n_basins);
+        let mut stokes_i = 0.0_f64;
+        let mut stokes_ii = 0.0_f64;
+        let tot_vol = self.total_volume.max(1e-30);
+        let inv_4pi_over_3 = 3.0 / (4.0 * std::f64::consts::PI);
+
+        for (new_c, members) in groups.iter().enumerate() {
+            if members.len() == 1 {
+                let mut b = self.basins[members[0]].clone();
+                b.id = new_c;
+                stokes_i += b.w_spatial_initial * b.i_av;
+                stokes_ii += b.w_spatial_initial * b.ii_av;
+                new_basins.push(b);
+                continue;
+            }
+            let mut cell_count = 0usize;
+            let mut vol = 0.0_f64;
+            let mut w_lag = 0.0_f64;
+            let mut i_num = 0.0_f64;
+            let mut ii_num = 0.0_f64;
+            let mut iii_num = 0.0_f64;
+            let mut sv2_num = 0.0_f64;
+
+            for &k in members {
+                let b = &self.basins[k];
+                cell_count += b.cell_count;
+                vol += b.volume;
+                w_lag += b.w_lagrangian;
+                i_num += b.volume * b.i_av;
+                ii_num += b.volume * b.ii_av;
+                iii_num += b.volume * b.iii_av;
+                sv2_num += b.volume * b.sigma_v * b.sigma_v;
+            }
+            let inv_v = 1.0 / vol.max(1e-30);
+            let i_av = i_num * inv_v;
+            let ii_av = ii_num * inv_v;
+            let iii_av = iii_num * inv_v;
+            let q_back = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
+            let sigma_v = (sv2_num * inv_v).max(0.0).sqrt();
+            let w_sp = vol / tot_vol;
+            let r_eff = (vol * inv_4pi_over_3).cbrt();
+            let l_eff_mpch = box_size * w_lag.cbrt() * H_EFF_REF;
+            let l_sp_mpch = vol.cbrt() * H_EFF_REF;
+
+            stokes_i += w_sp * i_av;
+            stokes_ii += w_sp * ii_av;
+
+            new_basins.push(WatershedBasin {
+                id: new_c,
+                is_void: i_av > 0.0,
+                cell_count,
+                volume: vol,
+                w_lagrangian: w_lag,
+                w_spatial_initial: w_sp,
+                i_av,
+                ii_av,
+                iii_av,
+                q_backreaction: q_back,
+                sigma_v,
+                r_eff,
+                r_eff_mpch: r_eff * H_EFF_REF,
+                l_eff_mpch,
+                l_spatial_initial_mpch: l_sp_mpch,
+            });
+        }
+
+        self.basins = new_basins;
+        self.stokes_i_sum = stokes_i;
+        self.stokes_ii_sum = stokes_ii;
+    }
+}
+
 #[inline]
 fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
     while parent[x] != x {

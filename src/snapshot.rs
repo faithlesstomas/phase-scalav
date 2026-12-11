@@ -17,6 +17,7 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::apsd::ApsdConfig;
+use crate::curvature::{CurvatureCouplingTier, HamiltonianSlicing};
 use crate::deposit::kuhn_tet_vertices_by_cell;
 use crate::hybrid::{DomainTracker, HybridStepRecord};
 use crate::integrator::{CosmologyMode, TetPmSimulation};
@@ -1341,6 +1342,7 @@ fn write_hdf5_internal(
             CosmologyMode::FlatLcdm => 4,
         };
         write_attr_u64(hdr.id, "cosmology_mode", mode_code)?;
+        write_attr_u64(hdr.id, "curvature_tier", sim.curvature_tier.to_code())?;
         write_attr_u64(hdr.id, "apsd_enabled", if sim.apsd.enabled { 1 } else { 0 })?;
         write_attr_f64(hdr.id, "apsd_edge_threshold", sim.apsd.edge_threshold)?;
         write_attr_u64(hdr.id, "apsd_max_depth", sim.apsd.max_depth as u64)?;
@@ -1401,6 +1403,35 @@ fn write_hdf5_internal(
                     &[n, n, n],
                     &sim.last_phi_grid,
                 )?;
+            }
+            if let Some(ref curv) = sim.last_curvature_state {
+                if curv.psi_grid.len() == total_cells {
+                    write_dataset_f64(ef.id, "conformal_factor_psi", &[n, n, n], &curv.psi_grid)?;
+                }
+                if curv.psi6_grid.len() == total_cells {
+                    write_dataset_f64(
+                        ef.id,
+                        "conformal_volume_psi6",
+                        &[n, n, n],
+                        &curv.psi6_grid,
+                    )?;
+                }
+                if curv.ricci_gyr2_grid.len() == total_cells {
+                    write_dataset_f64(
+                        ef.id,
+                        "ricci_scalar_3d_gyr2",
+                        &[n, n, n],
+                        &curv.ricci_gyr2_grid,
+                    )?;
+                }
+                if curv.tier.has_codazzi() && curv.codazzi_sigma2_grid.len() == total_cells {
+                    write_dataset_f64(
+                        ef.id,
+                        "codazzi_shear_sq_gyr2",
+                        &[n, n, n],
+                        &curv.codazzi_sigma2_grid,
+                    )?;
+                }
             }
 
             {
@@ -1480,6 +1511,7 @@ pub fn load_hdf5_snapshot(
     let n_grid = read_attr_u64(hdr.id, "n_grid")? as usize;
     let total_mass = read_attr_f64(hdr.id, "total_mass")?;
     let mode_code = read_attr_u64(hdr.id, "cosmology_mode")?;
+    let curv_tier_code = read_attr_u64(hdr.id, "curvature_tier").unwrap_or(0);
     let apsd_en = read_attr_u64(hdr.id, "apsd_enabled")? != 0;
     let apsd_thresh = read_attr_f64(hdr.id, "apsd_edge_threshold")?;
     let apsd_depth = read_attr_u64(hdr.id, "apsd_max_depth")? as usize;
@@ -1557,6 +1589,10 @@ pub fn load_hdf5_snapshot(
     sim.q_a2_integral = q_a2_integral;
     sim.q_prev = q_prev;
     sim.q_feedback_gyr2 = q_feedback_gyr2;
+    let restored_tier = CurvatureCouplingTier::from_code(curv_tier_code);
+    if restored_tier.has_lichnerowicz() {
+        sim.set_curvature_coupling(restored_tier, HamiltonianSlicing::SynchronousComoving);
+    }
 
     if h5.link_exists("CosmologyTrackers") {
         let ct = h5.open_group("CosmologyTrackers")?;
@@ -1709,6 +1745,34 @@ fn write_single_morph_slab(
     }
     write_dataset_f32(grp_id, "delta", &[n as u64, n as u64], &delta_2d)?;
     write_dataset_f32(grp_id, "phi", &[n as u64, n as u64], &phi_2d)?;
+
+    // Stage 9 Task 9.1: export slab-averaged conformal factor psi and local 3-Ricci scalar R [Gyr^-2]
+    if let Some(ref curv) = sim.last_curvature_state {
+        if curv.psi_grid.len() == total_cells && curv.ricci_gyr2_grid.len() == total_cells {
+            let mut psi_2d = vec![1.0_f32; n2];
+            let mut ricci_2d = vec![0.0_f32; n2];
+            for u in 0..n {
+                for v in 0..n {
+                    let mut p_sum = 0.0_f64;
+                    let mut r_sum = 0.0_f64;
+                    for s in 0..slab_cells {
+                        let w_idx = (k_start + s) % n;
+                        let idx3 = if normal_axis == 2 {
+                            (u * n + v) * n + w_idx
+                        } else {
+                            (u * n + w_idx) * n + v
+                        };
+                        p_sum += curv.psi_grid[idx3];
+                        r_sum += curv.ricci_gyr2_grid[idx3];
+                    }
+                    psi_2d[u * n + v] = (p_sum * inv_slab) as f32;
+                    ricci_2d[u * n + v] = (r_sum * inv_slab) as f32;
+                }
+            }
+            write_dataset_f32(grp_id, "conformal_factor_psi", &[n as u64, n as u64], &psi_2d)?;
+            write_dataset_f32(grp_id, "ricci_scalar_3d_gyr2", &[n as u64, n as u64], &ricci_2d)?;
+        }
+    }
 
     // 2. Parallel-filter particles touching the extended (slab_cells + 2) planes, then scatter CIC
     let inv_dx = 1.0 / dx_com_mpc;
@@ -2261,5 +2325,76 @@ mod tests {
         assert_eq!(r_sub.has_live_virial, true);
 
         let _ = std::fs::remove_file(&tmp_h5);
+    }
+
+    #[test]
+    fn test_hdf5_stage9_psi_and_ricci_export_in_snapshot_and_morph_slice() {
+        let n_grid = 8usize;
+        let box_size = 64.0_f64;
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+        let k = 2.0 * std::f64::consts::PI / box_size;
+
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        for p in &mut pos {
+            p[0] *= box_size;
+            p[1] *= box_size;
+            p[2] *= box_size;
+            p[0] = (p[0] - 0.1 * (k * p[0]).sin()).rem_euclid(box_size);
+        }
+        let vel = vec![[0.0; 3]; pos.len()];
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            0.25,
+            1.0,
+            CosmologyMode::ClosedLoopBuchert,
+            ApsdConfig::disabled(),
+        );
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        assert!(sim.last_curvature_state.is_some());
+
+        let snap_path = std::env::temp_dir().join("test_stage9_curv_snap.h5");
+        let slice_path = std::env::temp_dir().join("test_stage9_curv_slice.h5");
+
+        write_hdf5_snapshot(&snap_path, &sim, 1.0, 10.0, None, &[], None, None, false)
+            .expect("Failed to write Stage 9 HDF5 snapshot");
+        write_hdf5_morph_slice(&slice_path, &sim, 3.0, 0.25, 140.0, 1.0, 0.0, 0.0, 0.5, None, None)
+            .expect("Failed to write Stage 9 HDF5 morph slice");
+
+        // Verify datasets exist in snapshot and morph slice
+        {
+            let h5 = Hdf5File::open_read(&snap_path).unwrap();
+            let ef = h5.open_group("EulerianFields").unwrap();
+            assert!(ef.link_exists("conformal_factor_psi"));
+            assert!(ef.link_exists("conformal_volume_psi6"));
+            assert!(ef.link_exists("ricci_scalar_3d_gyr2"));
+            assert!(ef.link_exists("codazzi_shear_sq_gyr2"));
+            let psi_read = read_dataset_f64(ef.id, "conformal_factor_psi").unwrap();
+            assert_eq!(psi_read.len(), n_grid * n_grid * n_grid);
+            assert!((psi_read[0] - sim.last_curvature_state.as_ref().unwrap().psi_grid[0]).abs() < 1e-15);
+        }
+        {
+            let h5 = Hdf5File::open_read(&slice_path).unwrap();
+            let xy = h5.open_group("SlicesXY").unwrap();
+            assert!(xy.link_exists("conformal_factor_psi"));
+            assert!(xy.link_exists("ricci_scalar_3d_gyr2"));
+        }
+
+        // Verify restart restores curvature_tier and recomputes curvature state
+        let loaded = load_hdf5_snapshot(&snap_path, None, None).unwrap();
+        assert_eq!(loaded.sim.curvature_tier, CurvatureCouplingTier::Tier2Codazzi);
+        assert!(loaded.sim.last_curvature_state.is_some());
+
+        let _ = std::fs::remove_file(&snap_path);
+        let _ = std::fs::remove_file(&slice_path);
     }
 }

@@ -14,6 +14,8 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::boundary::LagrangianBoundaryMesh;
+#[cfg(test)]
+use crate::curvature::{CurvatureCouplingTier, HamiltonianSlicing, C2_MPC2_PER_GYR2};
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
 use crate::hybrid::{
@@ -3476,5 +3478,311 @@ mod analytic_tests {
             "Post-collapse Buchert integrability max err too large: {:.3e}",
             max_integ
         );
+    }
+
+    #[test]
+    fn test_stage9_bench12_etk_flrwsolver_psi6_to_1e5() {
+        // Stage 9 Task 9.2 & 9.4 validation against Benchmark 12 (Einstein Toolkit FLRWSolver 3D sinusoid):
+        // Verifies that nonlinear Lichnerowicz psi^6(x) matches FLRWSolver weak-field (1 - Phi/(2c^2))^6
+        // to < 1e-5 across all N^3 cells, and that Tier 2 coupled (psi, w) converges to < 1e-8.
+        let n_grid = 12usize;
+        let box_size = 100.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.01_f64;
+        let a_end = 0.25_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+        let k = 2.0 * PI / box_size;
+        let dx = box_size / (n_grid as f64);
+        let amp_axis = 0.008_f64;
+
+        let n_tot = n_grid * n_grid * n_grid;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let mut vel = vec![[0.0; 3]; n_tot];
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    let px = -(amp_axis / k) * (k * qx).sin();
+                    let py = -(amp_axis / k) * (k * qy).sin();
+                    let pz = -(amp_axis / k) * (k * qz).sin();
+                    pos[idx] = [
+                        (qx + px).rem_euclid(box_size),
+                        (qy + py).rem_euclid(box_size),
+                        (qz + pz).rem_euclid(box_size),
+                    ];
+                    vel[idx] = [
+                        a_init * h_init_kmsmpc * px * u_scale,
+                        a_init * h_init_kmsmpc * py * u_scale,
+                        a_init * h_init_kmsmpc * pz * u_scale,
+                    ];
+                }
+            }
+        }
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::ClosedLoopBuchert,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::ConformalNewtonian,
+        );
+
+        let mut max_psi6_diff = 0.0_f64;
+        let mut steps = 0usize;
+        while sim.a_d < a_end && steps < 250 {
+            steps += 1;
+            sim.step(None);
+            let curv = sim.last_curvature_state.as_ref().unwrap();
+            assert!(
+                curv.diagnostics.coupled_residual < 1e-8,
+                "Lichnerowicz residual exceeded 1e-8 at step {}: {:.3e}",
+                steps,
+                curv.diagnostics.coupled_residual
+            );
+            // Compare nonlinear Lichnerowicz psi^6(x) against FLRWSolver weak-field (1 - Phi/(2c^2))^6
+            // using continuum spectral Poisson potential (matching Lichnerowicz continuum k^2).
+            let (phi_cont, _, _, _) = sim
+                .poisson
+                .solve_poisson_and_forces(&sim.last_rho_grid, sim.a_d, false);
+            let inv_a2_c2 = 1.0 / (sim.a_d * sim.a_d * C2_MPC2_PER_GYR2);
+            for i in 0..n_tot {
+                let psi_wf = 1.0 - 0.5 * phi_cont[i] * inv_a2_c2;
+                let diff = (curv.psi6_grid[i] - psi_wf.powi(6)).abs();
+                if diff > max_psi6_diff {
+                    max_psi6_diff = diff;
+                }
+            }
+        }
+        assert!(sim.a_d >= a_end);
+        assert!(
+            max_psi6_diff < 1e-5,
+            "Stage 9 Lichnerowicz psi^6 disagreed with FLRWSolver weak-field beyond 1e-5: {:.3e}",
+            max_psi6_diff
+        );
+
+        // Also validate Tier 2 synchronous-comoving coupled (psi, w) on the evolved 3D sinusoid
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        let curv2 = sim.last_curvature_state.as_ref().unwrap();
+        assert!(
+            curv2.diagnostics.coupled_residual < 1e-8,
+            "Bench 12 Tier 2 coupled residual too large: {:.3e}",
+            curv2.diagnostics.coupled_residual
+        );
+        assert!(
+            curv2.diagnostics.hamiltonian_closure_residual < 1e-8,
+            "Bench 12 B&C08 Hamiltonian closure residual too large: {:.3e}",
+            curv2.diagnostics.hamiltonian_closure_residual
+        );
+    }
+
+    #[test]
+    fn test_stage9_bench8_ltb_and_bench10_szekeres1_riemannian_codazzi() {
+        // 1. Compensated LTB void with Stage 9 Tier 1 Riemannian Kuhn-Stokes weighting
+        let n_grid = 12usize;
+        let box_size = 100.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.05_f64;
+        let a_end = 0.35_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let dx = box_size / (n_grid as f64);
+        let center = 0.5 * box_size;
+        let r_core = 0.22 * box_size;
+        let r_comp = 0.42 * box_size;
+        let k0 = -3.0 * h0 * h0;
+        let h_bg_i = h0 / a_init.powf(1.5);
+        let k_profile = |q: f64| -> f64 {
+            if q <= r_core {
+                k0
+            } else if q >= r_comp {
+                0.0
+            } else {
+                let s = (q - r_core) / (r_comp - r_core);
+                k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+            }
+        };
+
+        let n_tot = n_grid * n_grid * n_grid;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let mut vel = vec![[0.0; 3]; n_tot];
+        let mut cell_basin_id = vec![1usize; n_tot];
+        let mut core_cnt = 0usize;
+
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    let rx = qx - center;
+                    let ry = qy - center;
+                    let rz = qz - center;
+                    let r = (rx * rx + ry * ry + rz * rz).sqrt();
+                    if r < r_core {
+                        cell_basin_id[idx] = 0;
+                        core_cnt += 1;
+                    }
+                    let (a_q, adot_q, _) = eval_exact_ltb_state(t_init, h0, k_profile(r));
+                    let ratio = a_q / a_init;
+                    let u_fac = a_init * (adot_q - h_bg_i * a_q);
+                    pos[idx] = [
+                        (center + rx * ratio).rem_euclid(box_size),
+                        (center + ry * ratio).rem_euclid(box_size),
+                        (center + rz * ratio).rem_euclid(box_size),
+                    ];
+                    vel[idx] = [rx * u_fac, ry * u_fac, rz * u_fac];
+                }
+            }
+        }
+        let w_core = (core_cnt as f64) / (n_tot as f64);
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            2,
+            cell_basin_id,
+            vec![w_core, 1.0 - w_core],
+            vec![true, false],
+        );
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+
+        let mut steps = 0usize;
+        while sim.a_d < a_end && steps < 150 {
+            steps += 1;
+            sim.step(None);
+        }
+        let h_box = sim.hubble_inv_gyr();
+        let b_states = bmesh.evaluate_basins_tetpm_with_virial_and_curvature(
+            &sim.pos,
+            &sim.vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            sim.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+            sim.curvature_metric_eval(),
+        );
+        // Verify exact periodic T^3 Riemannian volume accounting
+        let (vol_riem_torus, _) = sim.audit_torus_riemannian_volume();
+        let sum_basin_riem: f64 = b_states.iter().map(|s| s.v_raw_signed).sum();
+        assert!(
+            ((sum_basin_riem - vol_riem_torus) / vol_riem_torus).abs() < 1e-12,
+            "LTB Riemannian partition volume mismatch: {} vs {}",
+            sum_basin_riem,
+            vol_riem_torus
+        );
+        // Verify negative local 3-Ricci scalar in the LTB void core
+        assert!(
+            b_states[0].mean_ricci_gyr2 < 0.0,
+            "Expected negative 3-Ricci scalar in LTB void core, got {:+.3e}",
+            b_states[0].mean_ricci_gyr2
+        );
+        // Verify LTB core scale factor tracks exact parametric LTB solution within 5%
+        let (a_ex, _, _) = eval_exact_ltb_state(sim.t_cosmic_gyr, h0, k0);
+        let v_lag_core = w_core * box_size.powi(3);
+        let a_core_num = sim.a_d * (b_states[0].volume / v_lag_core).cbrt();
+        assert!(
+            (a_core_num - a_ex).abs() / a_ex < 0.05,
+            "LTB Riemannian a_core drifted from exact: num={:.5} vs exact={:.5}",
+            a_core_num,
+            a_ex
+        );
+
+        // 2. Anisotropic 3D Szekeres I dipole under Tier 3 CFC Geodesics + Codazzi shear
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        let k1 = 2.0 * PI / box_size;
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let h_i_kms = h0_kmsmpc / a_init.powf(1.5);
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    let px = -(0.04 / k1) * (k1 * qx).sin();
+                    let py = -(0.025 / k1) * (k1 * qy + 0.5 * (k1 * qx).sin()).sin();
+                    let pz = -(0.015 / k1) * (k1 * qz).sin();
+                    sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                    sheet.vx[idx] = a_init * h_i_kms * px;
+                    sheet.vy[idx] = a_init * h_i_kms * py;
+                    sheet.vz[idx] = a_init * h_i_kms * pz;
+                }
+            }
+        }
+        let pos_s: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel_s: Vec<[f64; 3]> = (0..n_tot)
+            .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+            .collect();
+        let mut sim_t3 = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos_s,
+            vel_s,
+            Vec::new(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::ClosedLoopBuchert,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_t3.set_curvature_coupling(
+            CurvatureCouplingTier::Tier3CfcGeodesic,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        for _ in 0..5 {
+            let d = sim_t3.step(Some(0.05));
+            assert!(d.q_torus_signed_gyr2.abs() < 1e-12);
+        }
+        let curv3 = sim_t3.last_curvature_state.as_ref().unwrap();
+        assert!(curv3.diagnostics.coupled_residual < 1e-8);
+        assert!(curv3.diagnostics.mean_sigma2_codazzi_gyr2 > 0.0);
+        assert!(curv3.diagnostics.l_grad_theta_mpc > 0.0 && curv3.diagnostics.l_delta_h_mpc > 0.0);
     }
 }

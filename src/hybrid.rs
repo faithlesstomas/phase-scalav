@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use crate::apsd::ApsdConfig;
 use crate::boundary::{BasinBoundaryState, LagrangianBoundaryMesh};
+use crate::curvature::{CurvatureCouplingTier, HamiltonianSlicing};
 #[cfg(test)]
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
@@ -22,8 +23,8 @@ use crate::vqza_native::{
     integrate_dust_domain, rkf45_step, t_eds_from_a,
 };
 use crate::watershed::{
-    DEFAULT_TWD_MIN_SCALE_MPC, H_EFF_REF, compute_watershed_partition_rg_topology_raw_invariants,
-    twd_min_cells_from_physical_scale,
+    DEFAULT_TWD_MIN_SCALE_MPC, H_EFF_REF, WatershedPartition,
+    compute_watershed_partition_rg_topology_raw_invariants, twd_min_cells_from_physical_scale,
 };
 
 /// Record for a single step in the unified cosmological history.
@@ -210,6 +211,24 @@ impl std::str::FromStr for ZSwitchSpec {
     }
 }
 
+/// Virial-branch latch policy for Phase 2 `TetpmDirect` domains (Stage 9, Task 9.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VirialLatchMode {
+    /// Legacy one-way latch (`was_vir || collapse_trigger`): once a domain enters virial
+    /// relaxation it remains in the virial ODE branch permanently.
+    Irreversible,
+    /// Reversible Riemannian-volume & multi-stream dispersion criteria: allows transiently
+    /// squeezed proto-voids that re-expand and become unbound (`2K/|W| > 2.2`, unfolded,
+    /// `v_raw > 0.65 * v_lag`, `H_k > 0`) to exit back to the live Gauss–Stokes direct branch.
+    ReversibleRiemannianDispersion,
+}
+
+impl Default for VirialLatchMode {
+    fn default() -> Self {
+        Self::Irreversible
+    }
+}
+
 /// Configuration for HDF5 phase-space snapshot dumps, checkpoint/restart, TWD scale, and physics modes.
 #[derive(Clone, Debug)]
 pub struct HybridSnapConfig {
@@ -251,6 +270,14 @@ pub struct HybridSnapConfig {
     /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source.
     /// Default: `false` (exact flat-T^3 Poisson; opt-in via `--local-curv-poisson true`).
     pub local_curv_poisson: bool,
+    /// Stage 9 Buchert & Carfora (2008) local 3-Ricci curvature coupling tier (default: `None`).
+    pub curvature_tier: CurvatureCouplingTier,
+    /// Stage 9 Hamiltonian constraint hypersurface slicing convention.
+    pub hamiltonian_slicing: HamiltonianSlicing,
+    /// Stage 9 Task 9.2 virial-branch latch mode (default: `Irreversible`).
+    pub virial_latch_mode: VirialLatchMode,
+    /// Stage 9 Task 9.6 Stokes-preserving late-time hierarchical domain merging at `z < 2` (default: `false`).
+    pub hierarchical_merge: bool,
 }
 
 impl Default for HybridSnapConfig {
@@ -269,6 +296,10 @@ impl Default for HybridSnapConfig {
             backreaction_source: BackreactionSource::Twd,
             backreaction_estimator: BackreactionEstimator::Total,
             local_curv_poisson: false,
+            curvature_tier: CurvatureCouplingTier::None,
+            hamiltonian_slicing: HamiltonianSlicing::SynchronousComoving,
+            virial_latch_mode: VirialLatchMode::Irreversible,
+            hierarchical_merge: false,
         }
     }
 }
@@ -304,6 +335,7 @@ pub struct SubdomainRaychaudhuri {
     pub virial_ratio_2k_w: f64,
     pub phi_well_depth: f64,
     pub has_live_virial: bool,
+    pub caustic_folded: bool,
 }
 
 /// Tracks boundary volume and BOB26 scalar averaging history for a given domain partition.
@@ -337,6 +369,14 @@ pub struct DomainTracker {
     pub h_d_prev_inv_gyr: f64,
     pub prev_t_gyr: f64,
     pub history: Vec<HybridStepRecord>,
+    /// Stage 9 Task 9.2 virial-branch latch mode.
+    pub virial_latch_mode: VirialLatchMode,
+    /// Cumulative number of domains un-latched from virial branch under `ReversibleRiemannianDispersion`.
+    pub virial_unlatch_count: usize,
+    /// Stage 9 Task 9.6 Stokes-preserving late-time hierarchical domain merging flag.
+    pub hierarchical_merge: bool,
+    /// Cumulative count of merged domain pairs.
+    pub total_hierarchical_merges: usize,
 }
 
 impl DomainTracker {
@@ -505,6 +545,7 @@ impl DomainTracker {
                     virial_ratio_2k_w: 2.0,
                     phi_well_depth: 0.0,
                     has_live_virial: false,
+                    caustic_folded: false,
                 };
                 (sub, a_0, adot_0, addot_0, kin_q_i, curv_r_i, w_sp)
             })
@@ -574,7 +615,360 @@ impl DomainTracker {
             h_d_prev_inv_gyr: h_i,
             prev_t_gyr: t_init,
             history: Vec::new(),
+            virial_latch_mode: VirialLatchMode::Irreversible,
+            virial_unlatch_count: 0,
+            hierarchical_merge: false,
+            total_hierarchical_merges: 0,
         }
+    }
+
+    /// Applies a Stokes-preserving hierarchical domain merge map `old_to_new[k] -> new_id` (Task 9.6),
+    /// conserving total Lagrangian mass (`sum w_k`), total Eulerian/Riemannian volume (`sum w_k a_k^3`),
+    /// global Buchert Hubble rate (`H_D = sum lambda_k H_k`), and global backreaction
+    /// (`Q_D = sum lambda_k Q_k + 6 sum lambda_k (H_k - H_D)^2`) identically across the merge event.
+    pub fn apply_hierarchical_merge(
+        &mut self,
+        old_to_new: &[usize],
+        new_n: usize,
+        t_curr: f64,
+        evolution_mode: DomainEvolutionMode,
+    ) {
+        let old_n = self.subdomains.len();
+        assert_eq!(old_to_new.len(), old_n);
+        assert!(new_n > 0 && new_n <= old_n);
+        if new_n == old_n {
+            return;
+        }
+
+        self.boundary_mesh.merge_basins(old_to_new, new_n);
+
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); new_n];
+        for (old_k, &new_c) in old_to_new.iter().enumerate() {
+            groups[new_c].push(old_k);
+        }
+
+        let box_vol = self.boundary_mesh.box_size.powi(3);
+        let a_init = self.a_init;
+        let a_const_lag = self.a_const_lag;
+        let t_max_scan = (1.6 * self.t1_gyr).max(26.0);
+        let xi_max = (a_eds_from_t(t_max_scan, self.t1_gyr) - a_init) / a_init;
+
+        let mut new_subdomains = Vec::with_capacity(new_n);
+        let mut new_a_sub = Vec::with_capacity(new_n);
+        let mut new_adot_sub = Vec::with_capacity(new_n);
+        let mut new_addot_sub = Vec::with_capacity(new_n);
+        let mut new_h_sub = Vec::with_capacity(new_n);
+        let mut new_q_sub = Vec::with_capacity(new_n);
+        let mut new_r_curv_sub = Vec::with_capacity(new_n);
+        let mut new_omega_r_sub = Vec::with_capacity(new_n);
+        let mut new_rho_ratio_sub = Vec::with_capacity(new_n);
+        let mut new_l_eff_sub = Vec::with_capacity(new_n);
+        let mut new_min_vol_halo = Vec::with_capacity(new_n);
+        let mut new_is_vir = Vec::with_capacity(new_n);
+
+        let mut l_eff_weighted_mpch = 0.0_f64;
+
+        for members in &groups {
+            if members.len() == 1 {
+                let k = members[0];
+                let sub = self.subdomains[k];
+                l_eff_weighted_mpch += sub.w_lag * sub.l_eff_mpch;
+                new_subdomains.push(sub);
+                new_a_sub.push(self.a_sub[k]);
+                new_adot_sub.push(self.adot_sub[k]);
+                new_addot_sub.push(self.addot_sub[k]);
+                new_h_sub.push(self.h_sub_kmsmpc[k]);
+                new_q_sub.push(self.q_sub_gyr2[k]);
+                new_r_curv_sub.push(self.r_curv_sub_gyr2[k]);
+                new_omega_r_sub.push(self.omega_r_sub[k]);
+                new_rho_ratio_sub.push(self.rho_ratio_sub[k]);
+                new_l_eff_sub.push(self.l_eff_sub_mpch[k]);
+                new_min_vol_halo.push(self.min_vol_halo[k]);
+                new_is_vir.push(self.is_virialised[k]);
+                continue;
+            }
+
+            let mut w_c = 0.0_f64;
+            let mut v_rel_c = 0.0_f64;
+            let mut vh_sum = 0.0_f64;
+            let mut vq_sum = 0.0_f64;
+            let mut vr_sum = 0.0_f64;
+            let mut wt_turn_sum = 0.0_f64;
+            let mut wa_turn_sum = 0.0_f64;
+            let mut wt_coll_sum = 0.0_f64;
+            let mut wa_vir_base_sum = 0.0_f64;
+            let mut wa_vir_safe_sum = 0.0_f64;
+            let mut w_gate_w_sum = 0.0_f64;
+            let mut w_turn_weight = 0.0_f64;
+            let mut wt_gate_vir_sum = 0.0_f64;
+            let mut w_vir_weight = 0.0_f64;
+            let mut w_invi = 0.0_f64;
+            let mut w_invii = 0.0_f64;
+            let mut w_inviii = 0.0_f64;
+            let mut w_aconst = 0.0_f64;
+            let mut addot_num = 0.0_f64;
+            let mut any_vir = false;
+            let mut all_vir = true;
+            let mut any_coll = false;
+            let mut any_caustic_folded = false;
+            let mut min_vol_sum = 0.0_f64;
+
+            for &k in members {
+                let s = &self.subdomains[k];
+                let wk = s.w_lag;
+                let ak = self.a_sub[k].max(1e-8);
+                let vk = wk * ak * ak * ak;
+                let hk = self.adot_sub[k] / ak;
+                w_c += wk;
+                v_rel_c += vk;
+                vh_sum += vk * hk;
+                vq_sum += vk * self.q_sub_gyr2[k];
+                vr_sum += vk * self.r_curv_sub_gyr2[k];
+                addot_num += wk * ak * ak * self.addot_sub[k];
+                w_invi += wk * s.inv_i;
+                w_invii += wk * s.inv_ii;
+                w_inviii += wk * s.inv_iii;
+                w_aconst += wk * s.a_const;
+                if s.caustic_folded {
+                    any_caustic_folded = true;
+                }
+                if s.will_collapse {
+                    any_coll = true;
+                    wt_turn_sum += wk * s.t_turn;
+                    wa_turn_sum += wk * s.a_turn;
+                    wt_coll_sum += wk * s.t_coll_exact;
+                    wa_vir_base_sum += wk * s.a_vir_base;
+                    wa_vir_safe_sum += wk * s.a_vir_safe;
+                    w_gate_w_sum += wk * s.gate_w;
+                    w_turn_weight += wk;
+                }
+                if self.is_virialised[k] {
+                    any_vir = true;
+                    wt_gate_vir_sum += wk * s.t_gate;
+                    w_vir_weight += wk;
+                } else {
+                    all_vir = false;
+                }
+                min_vol_sum += self.min_vol_halo[k];
+            }
+
+            let inv_wc = 1.0 / w_c.max(1e-30);
+            let a_c = (v_rel_c * inv_wc).cbrt().max(1e-8);
+            let h_c = vh_sum / v_rel_c.max(1e-30);
+            let adot_c = a_c * h_c;
+
+            // Exact Buchert-Carfora multiscale identity:
+            //   Q_c = sum lambda_k Q_k + 6 sum lambda_k (H_k - H_c)^2
+            //   a''_c = (sum w_k a_k^2 a''_k + (1/3) * v_shear_sum) / (w_c a_c^2)
+            let mut v_shear_sum = 0.0_f64;
+            for &k in members {
+                let wk = self.subdomains[k].w_lag;
+                let ak = self.a_sub[k].max(1e-8);
+                let vk = wk * ak * ak * ak;
+                let hk = self.adot_sub[k] / ak;
+                let dh = hk - h_c;
+                v_shear_sum += vk * 6.0 * dh * dh;
+            }
+            let q_c = (vq_sum + v_shear_sum) / v_rel_c.max(1e-30);
+            let addot_c = (addot_num + (1.0 / 3.0) * v_shear_sum) / (w_c * a_c * a_c).max(1e-30);
+            let r_curv_c = vr_sum / v_rel_c.max(1e-30);
+
+            let inv_i = w_invi * inv_wc;
+            let inv_ii = w_invii * inv_wc;
+            let inv_iii = w_inviii * inv_wc;
+            let two_thirds = 2.0 / 3.0;
+            let gamma_1 = 2.0 * inv_ii - two_thirds * inv_i * inv_i;
+            let gamma_2 = 6.0 * inv_iii - two_thirds * inv_i * inv_ii;
+            let gamma_3 = 2.0 * inv_i * inv_iii - two_thirds * inv_ii * inv_ii;
+            let a_const = w_aconst * inv_wc;
+            let xi_sc = find_first_caustic_xi(inv_i, inv_ii, inv_iii, xi_max * 1.05);
+            let l_eff_mpc = (w_c * box_vol).cbrt();
+            let l_eff_mpch = l_eff_mpc * H_EFF_REF;
+
+            let will_collapse = any_coll || any_vir || h_c < 0.0 || inv_i < 0.0;
+            let t_turn = if w_turn_weight > 0.0 {
+                let t_mean = wt_turn_sum / w_turn_weight;
+                if any_vir || h_c <= 0.0 {
+                    t_mean.min(t_curr)
+                } else {
+                    t_mean
+                }
+            } else if any_vir || h_c <= 0.0 {
+                t_curr
+            } else {
+                t_curr + 1e3
+            };
+            let a_turn_mean = if w_turn_weight > 0.0 {
+                wa_turn_sum / w_turn_weight
+            } else {
+                a_c * 1.05
+            };
+            let a_turn = a_turn_mean.max(a_c).max(0.6 * a_init);
+            let a_vir_base = if w_turn_weight > 0.0 {
+                (wa_vir_base_sum / w_turn_weight).max(0.5 * a_init)
+            } else {
+                (0.5 * a_turn).max(0.5 * a_init)
+            };
+            let a_vir_safe = if w_turn_weight > 0.0 {
+                (wa_vir_safe_sum / w_turn_weight)
+                    .clamp(0.35 * a_init, 1.25 * a_turn.max(a_vir_base * 1.5))
+            } else {
+                a_vir_base.clamp(0.35 * a_init, 0.85 * a_turn)
+            };
+            let a_const_eff = match evolution_mode {
+                DomainEvolutionMode::TetpmDirect => a_const_lag,
+                DomainEvolutionMode::Rza2 => a_const,
+            };
+            let omega_vir = ((2.0 * a_const_eff) / (3.0 * a_vir_safe.powi(3))).sqrt();
+            let gate_w = if w_turn_weight > 0.0 {
+                (w_gate_w_sum / w_turn_weight).max(0.05)
+            } else {
+                (0.5 / omega_vir.max(0.25)).clamp(0.15, 1.2)
+            };
+            let t_gate = if w_vir_weight > 0.0 {
+                wt_gate_vir_sum / w_vir_weight
+            } else if any_vir {
+                t_turn
+            } else {
+                t_curr
+            };
+            let t_coll_exact = if w_turn_weight > 0.0 {
+                wt_coll_sum / w_turn_weight
+            } else if all_vir {
+                t_curr
+            } else {
+                t_curr + 0.5 * gate_w
+            };
+
+            let sub_c = SubdomainRaychaudhuri {
+                w_lag: w_c,
+                inv_i,
+                inv_ii,
+                inv_iii,
+                l_eff_mpc,
+                l_eff_mpch,
+                gamma_1,
+                gamma_2,
+                gamma_3,
+                a_const,
+                xi_sc,
+                will_collapse,
+                t_coll_exact,
+                t_turn,
+                a_turn,
+                a_vir_base,
+                a_vir_safe,
+                omega_vir,
+                t_gate,
+                gate_w,
+                pi_trace_pec: 0.0,
+                pi_aniso: 0.0,
+                virial_ratio_2k_w: 1.0,
+                phi_well_depth: 0.0,
+                has_live_virial: false,
+                caustic_folded: any_caustic_folded,
+            };
+
+            l_eff_weighted_mpch += w_c * l_eff_mpch;
+            let h_d_sq = (self.h_d_prev_inv_gyr * self.h_d_prev_inv_gyr).max(1e-30);
+            new_subdomains.push(sub_c);
+            new_a_sub.push(a_c);
+            new_adot_sub.push(adot_c);
+            new_addot_sub.push(addot_c);
+            new_h_sub.push(h_c * KMS_PER_MPCGYR);
+            new_q_sub.push(q_c);
+            new_r_curv_sub.push(r_curv_c);
+            new_omega_r_sub.push(-r_curv_c / (6.0 * h_d_sq));
+            new_rho_ratio_sub.push((self.a_d_curr / a_c).powi(3));
+            new_l_eff_sub.push(l_eff_mpch);
+            new_min_vol_halo.push(min_vol_sum);
+            new_is_vir.push(any_vir);
+        }
+
+        self.subdomains = new_subdomains;
+        self.a_sub = new_a_sub;
+        self.adot_sub = new_adot_sub;
+        self.addot_sub = new_addot_sub;
+        self.h_sub_kmsmpc = new_h_sub;
+        self.q_sub_gyr2 = new_q_sub;
+        self.r_curv_sub_gyr2 = new_r_curv_sub;
+        self.omega_r_sub = new_omega_r_sub;
+        self.rho_ratio_sub = new_rho_ratio_sub;
+        self.l_eff_sub_mpch = new_l_eff_sub;
+        self.min_vol_halo = new_min_vol_halo;
+        self.is_virialised = new_is_vir;
+        self.l_eff_weighted_mpch = l_eff_weighted_mpch;
+    }
+
+    /// Detects and contracts gravitationally bound adjacent sub-domains at `z < 2` via exact
+    /// parallel-axis two-body binding (`2K_{A U B}/|W_{A U B}| <= 2.0`), strictly protecting
+    /// expanding cosmological voids (Stage 9, Task 9.6).
+    ///
+    /// Optionally contracts an associated `WatershedPartition` in lockstep.
+    /// Returns the number of merged domain pairs (`0` if none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_hierarchical_merge(
+        &mut self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: &[[f64; 3]],
+        phi_grid: &[f64],
+        poisson: &crate::poisson::PoissonSolver3D,
+        a_box: f64,
+        h_box_inv_gyr: f64,
+        h0_inv_gyr: f64,
+        omega_m: f64,
+        t_curr: f64,
+        evolution_mode: DomainEvolutionMode,
+        ws_part: Option<&mut WatershedPartition>,
+    ) -> usize {
+        let nb = self.subdomains.len();
+        if nb <= 2 {
+            return 0;
+        }
+        let eligible: Vec<bool> = (0..nb)
+            .map(|k| {
+                let s = &self.subdomains[k];
+                let is_protected_void = self.boundary_mesh.is_void[k]
+                    && (evolution_mode == DomainEvolutionMode::Rza2
+                        || !s.caustic_folded
+                        || self.rho_ratio_sub[k] < 2.0);
+                if is_protected_void {
+                    return false;
+                }
+                self.is_virialised[k]
+                    || s.will_collapse
+                    || s.inv_i < 0.0
+                    || s.caustic_folded
+            })
+            .collect();
+
+        let Some((old_to_new, new_n, n_merges)) = self.boundary_mesh.compute_hierarchical_merge_map(
+            pos,
+            vel,
+            forces,
+            phi_grid,
+            poisson,
+            a_box,
+            h_box_inv_gyr,
+            h0_inv_gyr,
+            omega_m,
+            &eligible,
+            2.0,
+            0.05,
+        ) else {
+            return 0;
+        };
+
+        let box_size = self.boundary_mesh.box_size;
+        self.apply_hierarchical_merge(&old_to_new, new_n, t_curr, evolution_mode);
+        if let Some(part) = ws_part {
+            if part.basins.len() == old_to_new.len() {
+                part.contract_basins(&old_to_new, new_n, box_size);
+            }
+        }
+        self.total_hierarchical_merges += n_merges;
+        n_merges
     }
 }
 
@@ -1004,6 +1398,7 @@ pub(crate) fn prepare_virial_and_triggers(
 
             sub.pi_trace_pec = (3.0 * st.pi_disp.max(0.0)) * inv_a_box * inv_a_box;
             sub.pi_aniso = st.pi_aniso;
+            sub.caustic_folded = st.caustic_folded;
             if st.potential_energy_spec.abs() > 0.0 || st.kinetic_energy_spec > 0.0 {
                 sub.virial_ratio_2k_w = st.virial_ratio_2k_w;
                 sub.phi_well_depth = st.phi_well_depth;
@@ -1013,10 +1408,10 @@ pub(crate) fn prepare_virial_and_triggers(
             // V_lag is unperturbed Lagrangian volume carrying uniform cell mass,
             // so rho_k / rho_bar = V_lag / V_k directly in both TetpmDirect and Rza2.
             let rho_ratio_live = v_lag / st.volume.max(1e-30);
+            let h_k_live = h_box_inv_gyr + st.i_av / 3.0;
 
             let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
                 let is_compressed = st.v_raw_signed < 0.5 * v_lag;
-                let h_k_live = h_box_inv_gyr + st.i_av / 3.0;
                 // Exact spherical EdS/LTB turnaround density ratio (3*pi/4)^2 = 5.5517:
                 // smoothly activates Vlasov-Jeans dispersion support once a collapsing halo turns around.
                 let past_turnaround_contracting =
@@ -1038,7 +1433,31 @@ pub(crate) fn prepare_virial_and_triggers(
             } else {
                 false
             };
-            use_virial_direct[k] = was_vir || collapse_trigger;
+
+            // Stage 9 Task 9.2: optional reversible Riemannian-volume & multi-stream dispersion
+            // un-latching so transiently squeezed proto-voids do not remain permanently trapped
+            // in the post-collapse virial ODE branch once they re-expand and unbind.
+            let unlatch_now = evolution_mode == DomainEvolutionMode::TetpmDirect
+                && tracker.virial_latch_mode == VirialLatchMode::ReversibleRiemannianDispersion
+                && was_vir
+                && !collapse_trigger
+                && !st.caustic_folded
+                && st.v_raw_signed > 0.65 * v_lag
+                && st.folded_area_frac < 0.15
+                && h_k_live > 0.0
+                && rho_ratio_live < 2.0
+                && (!sub.has_live_virial
+                    || st.virial_ratio_2k_w > 2.2
+                    || st.potential_energy_spec >= 0.0
+                    || st.phi_well_depth >= 0.0);
+
+            if unlatch_now {
+                use_virial_direct[k] = false;
+                tracker.is_virialised[k] = false;
+                tracker.virial_unlatch_count += 1;
+            } else {
+                use_virial_direct[k] = was_vir || collapse_trigger;
+            }
 
             let entered_virial_now =
                 evolution_mode == DomainEvolutionMode::TetpmDirect && collapse_trigger && !was_vir;
@@ -1217,8 +1636,16 @@ fn integrate_subdomain_states(
             }
 
             if n_vir > 0 && n_unvir > 0 && v_unvir_raw > 1e-30 {
-                let a_box3 = a_box * a_box * a_box;
-                let v_unvir_target = (a_box3 - v_vir).max(1e-12 * a_box3);
+                // Preserve exact Riemannian volume excess nu_global = (sum_k V_k^Riem) / L^3
+                // when Stage 9 Riemannian weighting is active (identically 1.0 in flat T^3).
+                let sum_raw_signed: f64 = states.iter().map(|s| s.v_raw_signed).sum();
+                let nu_global = if sum_raw_signed > 0.0 && box_vol > 1e-30 {
+                    (sum_raw_signed / box_vol).clamp(0.5, 2.0)
+                } else {
+                    1.0
+                };
+                let a_box3_eff = a_box * a_box * a_box * nu_global;
+                let v_unvir_target = (a_box3_eff - v_vir).max(1e-12 * a_box3_eff);
                 let s_v = v_unvir_target / v_unvir_raw;
                 let s_a = s_v.cbrt();
 
@@ -1236,7 +1663,7 @@ fn integrate_subdomain_states(
                     }
                 }
 
-                let vdot_box = 3.0 * a_box3 * h_box_inv_gyr;
+                let vdot_box = 3.0 * a_box3_eff * h_box_inv_gyr;
                 let vdot_unvir_target = vdot_box - vdot_vir;
                 let delta_h_unvir =
                     (vdot_unvir_target - vdot_unvir_raw) / (3.0 * v_unvir_scaled).max(1e-30);
@@ -1967,7 +2394,7 @@ pub fn run_hybrid_simulation_with_snapshots(
         })
         .collect();
 
-    let (ws_part, mut ws_tracker) = if enable_twd {
+    let (ws_part, ws_tracker) = if enable_twd {
         if snap_cfg.twd_smooth_mpc > 0.0 {
             println!(
                 "  [TWD TOPOLOGICAL PARTITION] Gaussian filter R_G = {:.4} Mpc ({:.4} Mpc/h_eff) applied EXCLUSIVELY to watershed basin topology (both 3D TetPM N-body ICs and RZA2 basin invariants remain 100% unsmoothed)",
@@ -1998,7 +2425,7 @@ pub fn run_hybrid_simulation_with_snapshots(
             })
             .collect();
         let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
-        let ws_tr = DomainTracker::new_with_spatial_weights(
+        let mut ws_tr = DomainTracker::new_with_spatial_weights(
             "watershed".to_string(),
             0,
             ws_bmesh,
@@ -2008,6 +2435,8 @@ pub fn run_hybrid_simulation_with_snapshots(
             h0_matter_inv_gyr,
             box_size,
         );
+        ws_tr.virial_latch_mode = snap_cfg.virial_latch_mode;
+        ws_tr.hierarchical_merge = snap_cfg.hierarchical_merge;
         let (void_w_sum, void_l_sum, halo_w_sum, halo_l_sum) = ws_p.basins.iter().fold(
             (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
             |(vw, vl, hw, hl), b| {
@@ -2061,8 +2490,15 @@ pub fn run_hybrid_simulation_with_snapshots(
         (None, None)
     };
 
+    // Apply Stage 9 virial latch mode to all CLD trackers too
+    for tr in &mut trackers {
+        tr.virial_latch_mode = snap_cfg.virial_latch_mode;
+    }
+
     // Track which target redshifts in `--z-snap` have already been saved
     let mut z_snap_done = vec![false; snap_cfg.z_snap_targets.len()];
+
+    let (mut ws_part, mut ws_tracker) = (ws_part, ws_tracker);
 
     let (mut sim, mut first_sc, start_step) = if let Some(ref ckpt_path) = snap_cfg.restart_from {
         // Free initial PhaseSpaceSheet (72 B/cell = 9.7 GiB at 512^3) before loading HDF5 snapshot!
@@ -2088,6 +2524,11 @@ pub fn run_hybrid_simulation_with_snapshots(
                 "  [RESTART NOTICE] Preserving checkpoint cosmology {:?} (CLI configured {:?})",
                 loaded.sim.cosmology_mode, snap_cfg.cosmology_mode
             );
+        }
+        if snap_cfg.curvature_tier.has_lichnerowicz() {
+            loaded
+                .sim
+                .set_curvature_coupling(snap_cfg.curvature_tier, snap_cfg.hamiltonian_slicing);
         }
         if loaded.sim.cosmology_mode == CosmologyMode::Backreaction
             && snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect
@@ -2239,6 +2680,16 @@ pub fn run_hybrid_simulation_with_snapshots(
             snap_cfg.cosmology_mode,
             apsd,
         );
+        if snap_cfg.curvature_tier.has_lichnerowicz() {
+            sim_init.set_curvature_coupling(snap_cfg.curvature_tier, snap_cfg.hamiltonian_slicing);
+            println!(
+                "  [STAGE 9 CURVATURE] Enabled {:?} ({:?}) | virial_latch={:?} | hierarchical_merge={}",
+                snap_cfg.curvature_tier,
+                snap_cfg.hamiltonian_slicing,
+                snap_cfg.virial_latch_mode,
+                snap_cfg.hierarchical_merge
+            );
+        }
 
         if snap_cfg.cosmology_mode == CosmologyMode::Backreaction {
             if let Some(src_tracker) = select_source_tracker(
@@ -2427,7 +2878,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                         "Active backreaction source TWD tracker was not initialized".to_string()
                     })?;
                     let t_start_step = ws.prev_t_gyr;
-                    let src_b_states = ws.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                    let curv_eval = sim.curvature_metric_eval();
+                    let src_b_states = ws.boundary_mesh.evaluate_basins_tetpm_with_virial_and_curvature(
                         &sim.pos,
                         &sim.vel,
                         &sim.forces,
@@ -2437,6 +2889,7 @@ pub fn run_hybrid_simulation_with_snapshots(
                         h_box_inv_gyr,
                         sim.h0_inv_gyr,
                         sim.omega_m,
+                        curv_eval,
                     );
                     let src_use_vir = prepare_virial_and_triggers(
                         ws,
@@ -2490,7 +2943,8 @@ pub fn run_hybrid_simulation_with_snapshots(
                     )?;
                     let src = &mut trackers[src_idx];
                     let t_start_step = src.prev_t_gyr;
-                    let src_b_states = src.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                    let curv_eval = sim.curvature_metric_eval();
+                    let src_b_states = src.boundary_mesh.evaluate_basins_tetpm_with_virial_and_curvature(
                         &sim.pos,
                         &sim.vel,
                         &sim.forces,
@@ -2500,6 +2954,7 @@ pub fn run_hybrid_simulation_with_snapshots(
                         h_box_inv_gyr,
                         sim.h0_inv_gyr,
                         sim.omega_m,
+                        curv_eval,
                     );
                     let src_use_vir = prepare_virial_and_triggers(
                         src,
@@ -2546,21 +3001,25 @@ pub fn run_hybrid_simulation_with_snapshots(
             let _ = q_pred;
 
             // Update remaining passive trackers using the synchronized background Hubble rate h_sync
+            let curv_eval_sync = sim.curvature_metric_eval();
             for tracker in &mut trackers {
                 if tracker.history.last().is_some_and(|r| r.step == step) {
                     continue;
                 }
-                let b_states = tracker.boundary_mesh.evaluate_basins_tetpm_with_virial(
-                    &sim.pos,
-                    &sim.vel,
-                    &sim.forces,
-                    &sim.last_phi_grid,
-                    &sim.poisson,
-                    diag.a_d,
-                    h_sync,
-                    sim.h0_inv_gyr,
-                    sim.omega_m,
-                );
+                let b_states = tracker
+                    .boundary_mesh
+                    .evaluate_basins_tetpm_with_virial_and_curvature(
+                        &sim.pos,
+                        &sim.vel,
+                        &sim.forces,
+                        &sim.last_phi_grid,
+                        &sim.poisson,
+                        diag.a_d,
+                        h_sync,
+                        sim.h0_inv_gyr,
+                        sim.omega_m,
+                        curv_eval_sync,
+                    );
                 advance_tracker_to_time(
                     tracker,
                     Some(&b_states),
@@ -2580,17 +3039,20 @@ pub fn run_hybrid_simulation_with_snapshots(
             }
             if let Some(ref mut ws) = ws_tracker {
                 if !ws.history.last().is_some_and(|r| r.step == step) {
-                    let ws_b_states = ws.boundary_mesh.evaluate_basins_tetpm_with_virial(
-                        &sim.pos,
-                        &sim.vel,
-                        &sim.forces,
-                        &sim.last_phi_grid,
-                        &sim.poisson,
-                        diag.a_d,
-                        h_sync,
-                        sim.h0_inv_gyr,
-                        sim.omega_m,
-                    );
+                    let ws_b_states = ws
+                        .boundary_mesh
+                        .evaluate_basins_tetpm_with_virial_and_curvature(
+                            &sim.pos,
+                            &sim.vel,
+                            &sim.forces,
+                            &sim.last_phi_grid,
+                            &sim.poisson,
+                            diag.a_d,
+                            h_sync,
+                            sim.h0_inv_gyr,
+                            sim.omega_m,
+                            curv_eval_sync,
+                        );
                     advance_tracker_to_time(
                         ws,
                         Some(&ws_b_states),
@@ -2640,18 +3102,22 @@ pub fn run_hybrid_simulation_with_snapshots(
             (h_sync, iq_ref, om_m_ref, om_r_ref, om_q_ref, q_final)
         } else {
             // Non-Backreaction modes: update all CLD and TWD trackers cleanly
+            let curv_eval_nb = sim.curvature_metric_eval();
             for tracker in &mut trackers {
-                let b_states = tracker.boundary_mesh.evaluate_basins_tetpm_with_virial(
-                    &sim.pos,
-                    &sim.vel,
-                    &sim.forces,
-                    &sim.last_phi_grid,
-                    &sim.poisson,
-                    diag.a_d,
-                    h_box_inv_gyr,
-                    sim.h0_inv_gyr,
-                    sim.omega_m,
-                );
+                let b_states = tracker
+                    .boundary_mesh
+                    .evaluate_basins_tetpm_with_virial_and_curvature(
+                        &sim.pos,
+                        &sim.vel,
+                        &sim.forces,
+                        &sim.last_phi_grid,
+                        &sim.poisson,
+                        diag.a_d,
+                        h_box_inv_gyr,
+                        sim.h0_inv_gyr,
+                        sim.omega_m,
+                        curv_eval_nb,
+                    );
                 advance_tracker_to_time(
                     tracker,
                     Some(&b_states),
@@ -2670,17 +3136,20 @@ pub fn run_hybrid_simulation_with_snapshots(
                 );
             }
             if let Some(ref mut ws) = ws_tracker {
-                let ws_b_states = ws.boundary_mesh.evaluate_basins_tetpm_with_virial(
-                    &sim.pos,
-                    &sim.vel,
-                    &sim.forces,
-                    &sim.last_phi_grid,
-                    &sim.poisson,
-                    diag.a_d,
-                    h_box_inv_gyr,
-                    sim.h0_inv_gyr,
-                    sim.omega_m,
-                );
+                let ws_b_states = ws
+                    .boundary_mesh
+                    .evaluate_basins_tetpm_with_virial_and_curvature(
+                        &sim.pos,
+                        &sim.vel,
+                        &sim.forces,
+                        &sim.last_phi_grid,
+                        &sim.poisson,
+                        diag.a_d,
+                        h_box_inv_gyr,
+                        sim.h0_inv_gyr,
+                        sim.omega_m,
+                        curv_eval_nb,
+                    );
                 advance_tracker_to_time(
                     ws,
                     Some(&ws_b_states),
@@ -2707,6 +3176,32 @@ pub fn run_hybrid_simulation_with_snapshots(
                 0.0,
             )
         };
+
+        // Stage 9 Task 9.6: Stokes-preserving late-time hierarchical domain merging at z < 2
+        if snap_cfg.hierarchical_merge && z_curr < 2.0 {
+            if let Some(ref mut ws) = ws_tracker {
+                let n_merged = ws.try_hierarchical_merge(
+                    &sim.pos,
+                    &sim.vel,
+                    &sim.forces,
+                    &sim.last_phi_grid,
+                    &sim.poisson,
+                    diag.a_d,
+                    h_box_eff_inv_gyr,
+                    sim.h0_inv_gyr,
+                    sim.omega_m,
+                    diag.t_cosmic_gyr,
+                    snap_cfg.evolution_mode,
+                    ws_part.as_mut(),
+                );
+                if n_merged > 0 {
+                    println!(
+                        "  [HIERARCHICAL MERGE] Step {} (z={:.3}): merged {} bound pairs -> {} basins (L_TB={:.2} Mpc/h_eff)",
+                        step, z_curr, n_merged, ws.subdomains.len(), ws.l_eff_weighted_mpch
+                    );
+                }
+            }
+        }
 
         let v_box = box_size * box_size * box_size;
         let twd_rec_opt = ws_tracker.as_ref().and_then(|w| w.history.last());
@@ -5001,6 +5496,205 @@ mod tests {
             agg.om_q_eff.abs() < 1e-12,
             "Initial Om_Q must cancel to 0 via Stokes, got {}",
             agg.om_q_eff
+        );
+    }
+
+    #[test]
+    fn test_reversible_virial_latch_unlatches_expanding_proto_void_while_keeping_bound_halo() {
+        let n_grid = 8usize;
+        let box_size = 16.0_f64;
+        let box_vol = box_size.powi(3);
+        let h0 = 70.0 * COSM_H_0_INV_GYR;
+        let a_init = 0.05_f64;
+
+        let bmesh = LagrangianBoundaryMesh::from_cubic_partition(
+            n_grid,
+            box_size,
+            2,
+            &[-0.08, -0.05, 0.04, 0.03, 0.02, 0.02, 0.01, 0.01],
+        );
+        let dom_inputs: Vec<DomainInput> = [-0.08, -0.05, 0.04, 0.03, 0.02, 0.02, 0.01, 0.01]
+            .iter()
+            .map(|&iv| DomainInput {
+                w_lagrangian: 0.125,
+                i_av: iv,
+                ii_av: 0.0,
+                iii_av: 0.0,
+                sigma_v_kms: 10.0,
+                l_eff_mpc: 8.0,
+            })
+            .collect();
+
+        let mut tr_irrev = DomainTracker::new(
+            "irrev".to_string(),
+            2,
+            bmesh.clone(),
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        let mut tr_rev = DomainTracker::new(
+            "rev".to_string(),
+            2,
+            bmesh,
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        tr_rev.virial_latch_mode = VirialLatchMode::ReversibleRiemannianDispersion;
+
+        // Pretend both basin 0 (bound halo) and basin 2 (transiently squeezed proto-void)
+        // were previously latched into virial mode.
+        tr_irrev.is_virialised[0] = true;
+        tr_irrev.is_virialised[2] = true;
+        tr_rev.is_virialised[0] = true;
+        tr_rev.is_virialised[2] = true;
+
+        let v_lag = 0.125 * box_vol;
+        let mut b_states = vec![BasinBoundaryState::default(); 8];
+        for (k, st) in b_states.iter_mut().enumerate() {
+            if k == 0 {
+                // Collapsed, gravitationally bound halo -> must STAY virialized
+                st.volume = 0.05 * v_lag;
+                st.v_raw_signed = -0.02 * v_lag;
+                st.caustic_folded = true;
+                st.folded_area_frac = 0.6;
+                st.kinetic_energy_spec = 10.0;
+                st.potential_energy_spec = -20.0;
+                st.virial_ratio_2k_w = 1.0;
+                st.phi_well_depth = -5.0;
+            } else {
+                // Re-expanding, unbound proto-void -> must UN-LATCH in reversible mode
+                st.volume = 1.1 * v_lag;
+                st.v_raw_signed = 1.1 * v_lag;
+                st.caustic_folded = false;
+                st.folded_area_frac = 0.02;
+                st.i_av = 0.05;
+                st.kinetic_energy_spec = 15.0;
+                st.potential_energy_spec = 2.0;
+                st.virial_ratio_2k_w = 99.0;
+                st.phi_well_depth = 3.0;
+            }
+        }
+
+        let u_irrev = prepare_virial_and_triggers(
+            &mut tr_irrev,
+            Some(&b_states),
+            4.0,
+            4.2,
+            0.5,
+            0.2,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        let u_rev = prepare_virial_and_triggers(
+            &mut tr_rev,
+            Some(&b_states),
+            4.0,
+            4.2,
+            0.5,
+            0.2,
+            DomainEvolutionMode::TetpmDirect,
+        );
+
+        assert!(u_irrev[0] && u_irrev[2], "Irreversible mode must keep both latched");
+        assert!(u_rev[0], "Reversible mode must keep collapsed bound halo virialized");
+        assert!(
+            !u_rev[2] && !tr_rev.is_virialised[2],
+            "Reversible mode must un-latch expanding unbound proto-void"
+        );
+        assert_eq!(tr_rev.virial_unlatch_count, 1);
+    }
+
+    #[test]
+    fn test_apply_hierarchical_merge_preserves_buchert_ad_hd_and_qd() {
+        let n_grid = 8usize;
+        let box_size = 20.0_f64;
+        let h0 = 70.0 * COSM_H_0_INV_GYR;
+        let a_init = 0.05_f64;
+
+        let bmesh = LagrangianBoundaryMesh::from_cubic_partition(
+            n_grid,
+            box_size,
+            2,
+            &[-0.08, -0.06, -0.04, -0.02, 0.05, 0.05, 0.05, 0.05],
+        );
+        let dom_inputs: Vec<DomainInput> = [-0.08, -0.06, -0.04, -0.02, 0.05, 0.05, 0.05, 0.05]
+            .iter()
+            .map(|&iv| DomainInput {
+                w_lagrangian: 0.125,
+                i_av: iv,
+                ii_av: 0.001,
+                iii_av: 0.0,
+                sigma_v_kms: 15.0,
+                l_eff_mpc: 10.0,
+            })
+            .collect();
+
+        let mut tr = DomainTracker::new(
+            "merge_cont".to_string(),
+            2,
+            bmesh,
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        // Set distinct nonlinear domain states prior to merging pairs (0,1) and (2,3)
+        for k in 0..8 {
+            tr.a_sub[k] = 0.3 + 0.08 * (k as f64);
+            let h_k = 0.05 + 0.02 * (k as f64);
+            tr.adot_sub[k] = tr.a_sub[k] * h_k;
+            tr.addot_sub[k] = -0.01 * tr.a_sub[k] + 0.002 * (k as f64);
+            tr.q_sub_gyr2[k] = 0.004 * (k as f64) - 0.005;
+            tr.r_curv_sub_gyr2[k] = 0.02 - 0.006 * (k as f64);
+        }
+
+        let eval_global = |tracker: &DomainTracker| -> (f64, f64, f64) {
+            let evolved: Vec<(f64, f64, f64, f64, f64, bool)> = (0..tracker.subdomains.len())
+                .map(|k| {
+                    (
+                        tracker.a_sub[k],
+                        tracker.adot_sub[k],
+                        tracker.addot_sub[k],
+                        tracker.q_sub_gyr2[k],
+                        tracker.r_curv_sub_gyr2[k],
+                        tracker.is_virialised[k],
+                    )
+                })
+                .collect();
+            let agg = aggregate_bob26_domains(&tracker.subdomains, tracker.gm_const, &evolved);
+            (agg.a_eff, agg.h_eff_inv_gyr, agg.q_total_box)
+        };
+
+        let (a_before, h_before, q_before) = eval_global(&tr);
+        let w_before: f64 = tr.subdomains.iter().map(|s| s.w_lag).sum();
+
+        tr.apply_hierarchical_merge(&[0, 0, 1, 1, 2, 3, 4, 5], 6, 8.0, DomainEvolutionMode::TetpmDirect);
+
+        let (a_after, h_after, q_after) = eval_global(&tr);
+        let w_after: f64 = tr.subdomains.iter().map(|s| s.w_lag).sum();
+
+        assert_eq!(tr.subdomains.len(), 6);
+        assert!((w_after - w_before).abs() < 1e-14);
+        assert!(
+            (a_after - a_before).abs() / a_before < 1e-13,
+            "a_D jumped across merge: {} vs {}",
+            a_after,
+            a_before
+        );
+        assert!(
+            (h_after - h_before).abs() / h_before < 1e-13,
+            "H_D jumped across merge: {} vs {}",
+            h_after,
+            h_before
+        );
+        assert!(
+            (q_after - q_before).abs() < 1e-13,
+            "Q_D jumped across merge: {} vs {}",
+            q_after,
+            q_before
         );
     }
 }

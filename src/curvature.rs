@@ -1,0 +1,2323 @@
+//! Principled Local 3-Ricci Curvature Coupling via Buchert & Carfora (2008) Constraints.
+//!
+//! Implements Stage 9 of the `phase-scalav` physics roadmap in three verifiable tiers:
+//!
+//! - **Tier 1 (Task 9.1)**: Nonlinear Lichnerowicz / GR Hamiltonian constraint solver on the
+//!   conformally flat periodic 3-torus metric $g_{ij}(t, \mathbf{x}) = a_{\mathcal{D}}^2(t)\,\psi^4(t, \mathbf{x})\,\delta_{ij}$:
+//!   $$\nabla^2 \psi = -\frac{\psi^5}{8}\frac{a_{\mathcal{D}}^2}{c^2}\left(16\pi G \rho_{\mathrm{eff}} - \frac{2}{3}\theta^2 + 2\sigma^2\right)$$
+//!   solved via FFT-preconditioned Newton–GMRES reusing `PoissonSolver3D`, yielding both the
+//!   conformal volume element $\sqrt{\det g_{ij}}/a_{\mathcal{D}}^3 = \psi^6(\mathbf{x})$ and the
+//!   local 3-Ricci scalar $\mathcal{R}(\mathbf{x}) = -8 c^2 a_{\mathcal{D}}^{-2}\psi^{-5}\nabla^2\psi$
+//!   (in $\mathrm{Gyr}^{-2}$ matching Buchert's Hamiltonian constraint).
+//!
+//! - **Tier 2 (Tasks 9.3–9.4)**: Analytic conformal 3-Ricci tensor $R_{ij}[\psi]$ and matrix-free
+//!   spectrally preconditioned Conjugate Gradient (PCG) solver for the Buchert & Carfora (2008,
+//!   Eqs. 47–48) elliptic Codazzi momentum-constraint operator governing longitudinal shear:
+//!   $$\Delta^a{}_b w^b \equiv \left(\Delta\delta^a{}_b + \frac{1}{3}\nabla^a\nabla_b + R^a{}_b[\psi]\right) w^b = \frac{2}{3}\nabla_b\theta - \frac{8\pi G}{c^2} J_b,$$
+//!   coupled with the Lichnerowicz Hamiltonian constraint in a self-consistent $(\psi, \mathbf{w})$
+//!   fixed-point loop (residual $< 10^{-8}$), plus B&C08 curvature-bound and correlation-length
+//!   diagnostics ($L_{\nabla\theta,\nabla\theta}$ vs. $L_{\delta H_{\mathcal{E}}}$).
+//!
+//! - **Tier 3 diagnostics (Task 9.5)**: Conformal gradient $\nabla\psi$ for conservative CFC
+//!   geodesic Kick–Drift–Kick stepping in `src/integrator.rs` and discrete Buchert & Carfora
+//!   (2002, 2003) volume-matching / Ricci-flow dressing diagnostics on domain boundaries.
+
+use rayon::prelude::*;
+use rustfft::num_complex::Complex64;
+use std::f64::consts::PI;
+
+use crate::poisson::{idx3d, GravityUnits, PoissonSolver3D};
+use crate::vqza_native::KMS_PER_MPCGYR;
+
+/// Speed of light in internal cosmological length/time units [Mpc / Gyr].
+pub const C_MPC_PER_GYR: f64 = 299_792.458 / KMS_PER_MPCGYR;
+/// Squared speed of light [(Mpc / Gyr)^2].
+pub const C2_MPC2_PER_GYR2: f64 = C_MPC_PER_GYR * C_MPC_PER_GYR;
+
+/// Selectable Buchert & Carfora (2008) local 3-Ricci curvature coupling tier (Stage 9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurvatureCouplingTier {
+    /// Standard flat Euclidean T^3 TetPM (v0.10.2 baseline).
+    None,
+    /// Tier 1: Nonlinear Lichnerowicz Hamiltonian constraint + Riemannian psi^6 volume weighting.
+    Tier1Riemannian,
+    /// Tier 2: Tier 1 + analytic 3-Ricci tensor R_ij[psi] + coupled Codazzi shear solver.
+    Tier2Codazzi,
+    /// Tier 3: Tier 2 + conservative CFC geodesic Kick-Drift-Kick stepping & Ricci-flow diagnostics.
+    Tier3CfcGeodesic,
+}
+
+impl Default for CurvatureCouplingTier {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl CurvatureCouplingTier {
+    #[inline]
+    pub fn has_lichnerowicz(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub fn has_codazzi(self) -> bool {
+        matches!(self, Self::Tier2Codazzi | Self::Tier3CfcGeodesic)
+    }
+
+    #[inline]
+    pub fn has_cfc_geodesics(self) -> bool {
+        matches!(self, Self::Tier3CfcGeodesic)
+    }
+
+    pub fn to_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Tier1Riemannian => 1,
+            Self::Tier2Codazzi => 2,
+            Self::Tier3CfcGeodesic => 3,
+        }
+    }
+
+    pub fn from_code(code: u64) -> Self {
+        match code {
+            1 => Self::Tier1Riemannian,
+            2 => Self::Tier2Codazzi,
+            3 => Self::Tier3CfcGeodesic,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Hypersurface slicing convention for the GR Hamiltonian constraint source term.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HamiltonianSlicing {
+    /// Full Buchert & Carfora (2008) comoving/synchronous dust Hamiltonian source:
+    /// `16*pi*G*rho - (2/3)*theta^2 + 2*sigma^2`.
+    SynchronousComoving,
+    /// Zero-shear conformal Newtonian / longitudinal gauge source (`16*pi*G*(rho - <rho>)`,
+    /// matching Einstein Toolkit `FLRWSolver` weak-field conformal metric `psi = 1 - Phi/(2c^2)`).
+    ConformalNewtonian,
+}
+
+impl Default for HamiltonianSlicing {
+    fn default() -> Self {
+        Self::SynchronousComoving
+    }
+}
+
+/// Eulerian kinematic and momentum fields on the `N^3` mesh derived from the `TetPM` sheet.
+#[derive(Clone, Debug)]
+pub struct EulerianKinematicsMesh {
+    /// Total expansion scalar `theta = 3*H_D + theta_pec` [Gyr^-1].
+    pub theta_gyr1: Vec<f64>,
+    /// Peculiar expansion scalar `theta_pec = (1/a_D^2) div(u)` [Gyr^-1].
+    pub theta_pec_gyr1: Vec<f64>,
+    /// Flat-space Eulerian shear invariant `sigma^2 = (1/2) sigma_ij sigma^ij` [Gyr^-2].
+    pub sigma2_flat_gyr2: Vec<f64>,
+    /// Flat-space Eulerian symmetric trace-free shear components `[sxx, sxy, sxz, syy, syz, szz]` [Gyr^-1].
+    pub sigma_flat_components: [Vec<f64>; 6],
+    /// Relativistic momentum-density source `-(8*pi*G / c^2) * J_b` [Mpc^-1 Gyr^-1] for b in {x, y, z}.
+    pub momentum_source_8pig_j: [Vec<f64>; 3],
+}
+
+/// Result of solving the nonlinear Lichnerowicz / GR Hamiltonian constraint (Task 9.1).
+#[derive(Clone, Debug)]
+pub struct LichnerowiczSolution {
+    /// Conformal factor `psi(x)` normalized to `<psi>_{T^3} = 1`.
+    pub psi: Vec<f64>,
+    /// Riemannian 3-volume element `psi^6(x) = sqrt(det g_ij) / a_D^3`.
+    pub psi6: Vec<f64>,
+    /// Spectral Laplacian `nabla^2 psi` [Mpc^-2].
+    pub lap_psi: Vec<f64>,
+    /// Spectral gradient `(d_x psi, d_y psi, d_z psi)` [Mpc^-1].
+    pub grad_psi: [Vec<f64>; 3],
+    /// Geometric local 3-Ricci scalar `R_geom(x) = -8 a_D^-2 psi^-5 nabla^2 psi` [Mpc^-2].
+    pub ricci_geom_mpc2: Vec<f64>,
+    /// Cosmological local 3-Ricci scalar `R(x) = c^2 R_geom(x)` [Gyr^-2].
+    pub ricci_gyr2: Vec<f64>,
+    /// Absorbed `k = 0` periodic torus compatibility mean `<psi^5 S>_{T^3}` [Mpc^-2].
+    pub absorbed_zero_mode: f64,
+    /// Relative L2 PDE residual `||nabla^2 psi + psi^5 S - <psi^5 S>||_2 / (||S - <S>||_2 + 1e-30)`.
+    pub relative_residual: f64,
+    /// Number of outer Newton iterations performed.
+    pub newton_iters: usize,
+    /// Total number of forward/inverse FFT solve passes executed.
+    pub fft_passes: usize,
+}
+
+/// Symmetric 3-Ricci tensor `R_ij[psi]` of the conformally flat 3-metric `g_ij = a_D^2 psi^4 delta_ij` (Task 9.3).
+/// Components are stored in Voigt order `[R_xx, R_xy, R_xz, R_yy, R_yz, R_zz]` in units of `[Mpc^-2]`.
+#[derive(Clone, Debug)]
+pub struct ConformalRicciTensor {
+    pub r_xx: Vec<f64>,
+    pub r_xy: Vec<f64>,
+    pub r_xz: Vec<f64>,
+    pub r_yy: Vec<f64>,
+    pub r_yz: Vec<f64>,
+    pub r_zz: Vec<f64>,
+    /// Maximum pointwise trace consistency error `max |g^{ij} R_ij - (-8 a^-2 psi^-5 nabla^2 psi)|` [Mpc^-2].
+    pub max_trace_err_mpc2: f64,
+}
+
+/// Solution of the Buchert & Carfora (2008, Eqs. 47–48) elliptic Codazzi momentum-constraint equation (Task 9.4).
+#[derive(Clone, Debug)]
+pub struct CodazziShearSolution {
+    /// Longitudinal shear vector potential `w^a = (w_x, w_y, w_z)` [Mpc Gyr^-1].
+    pub w: [Vec<f64>; 3],
+    /// Longitudinal shear tensor `(sigma^parallel)^a_b = (L_flat w)^a_b` in Voigt order `[xx, xy, xz, yy, yz, zz]` [Gyr^-1].
+    pub sigma_long_components: [Vec<f64>; 6],
+    /// Longitudinal Ricci-coupled shear invariant `sigma_long^2 = (1/2) sigma^parallel_ab sigma^parallel^ab` [Gyr^-2].
+    pub sigma2_long_gyr2: Vec<f64>,
+    /// Total Ricci-coupled shear invariant `sigma_total^2 = (1/2) (sigma^parallel_Codazzi + sigma^perp)^2` [Gyr^-2].
+    pub sigma2_total_gyr2: Vec<f64>,
+    /// Relative L2 residual of the Codazzi PDE `||Delta^a_b w^b - rhs_b||_2 / (||rhs||_2 + 1e-30)`.
+    pub relative_residual: f64,
+    /// Number of PCG iterations performed.
+    pub pcg_iters: usize,
+}
+
+/// Buchert & Carfora (2008) curvature-bound, correlation-length, and volume-excess diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BuchertCarforaDiagnostics {
+    /// Global Riemannian volume excess `<psi^6>_{T^3} - 1`.
+    pub mean_psi6_minus_1: f64,
+    /// Maximum pointwise conformal volume distortion `max |psi^6 - 1|`.
+    pub max_abs_psi6_minus_1: f64,
+    /// Riemannian-weighted mean 3-Ricci scalar `<R>_{psi^6}` [Gyr^-2].
+    pub mean_ricci_riem_gyr2: f64,
+    /// RMS 3-Ricci scalar fluctuation `sqrt(<(R - <R>)^2>_{psi^6})` [Gyr^-2].
+    pub rms_ricci_gyr2: f64,
+    /// Expansion-gradient correlation length `L_{nabla theta, nabla theta} = sqrt(<theta_pec^2> / <|nabla theta|^2>)` [Mpc].
+    pub l_grad_theta_mpc: f64,
+    /// Local Hubble fluctuation correlation scale `L_{delta H_E} = sqrt(<delta H^2> / <|nabla delta H|^2>)` [Mpc].
+    pub l_delta_h_mpc: f64,
+    /// Shear correlation length `L_sigma` [Mpc].
+    pub l_sigma_mpc: f64,
+    /// Dimensionless Riemannian Hamiltonian closure residual on `T^3`:
+    /// `|<R>_{psi^6} + (2/3)<theta^2>_{psi^6} - 2<sigma^2>_{psi^6} - 16*pi*G*<rho>_{psi^6}| / (6 H_D^2)`.
+    pub hamiltonian_closure_residual: f64,
+    /// Mean Codazzi Ricci-coupled shear invariant `<sigma_Codazzi^2>_{psi^6}` [Gyr^-2].
+    pub mean_sigma2_codazzi_gyr2: f64,
+    /// Mean shear shift `<sigma_Codazzi^2 - sigma_flat^2>_{psi^6}` [Gyr^-2].
+    pub mean_delta_sigma2_gyr2: f64,
+    /// Coupled Hamiltonian–Codazzi outer loop iterations and final residual.
+    pub coupled_iters: usize,
+    pub coupled_residual: f64,
+}
+
+/// Discrete Buchert & Carfora (2002, 2003) volume-matching / Ricci-flow dressing diagnostics (Task 9.5).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RicciFlowDressingDiagnostics {
+    /// Global Riemannian-to-Euclidean volume dressing factor `nu_D = V_Riem(D) / V_Eucl(D)`.
+    pub nu_global: f64,
+    /// Mean volume dressing factor across underdense void domains (`delta < 0`).
+    pub nu_voids: f64,
+    /// Mean volume dressing factor across overdense domains (`delta >= 0`).
+    pub nu_halos: f64,
+    /// Bare matter density parameter `Omega_m^bare`.
+    pub om_m_bare: f64,
+    /// Ricci-flow volume-dressed matter density parameter `Omega_m^dressed = Omega_m^bare / nu_D`.
+    pub om_m_dressed: f64,
+    /// Curvature-dressing shift `Delta Omega_R^{BC} = Omega_m^bare * (1 - 1 / nu_D)`.
+    pub delta_om_r_bc: f64,
+    /// Geodesic-ball second-order Ricci volume excess `-(1/30) <R_geom> R_eff^2`.
+    pub geodesic_ball_volume_excess: f64,
+}
+
+/// Complete live local curvature state cached on `TetPmSimulation` at the synchronized step.
+#[derive(Clone, Debug)]
+pub struct CurvatureFieldState {
+    pub tier: CurvatureCouplingTier,
+    pub slicing: HamiltonianSlicing,
+    /// Conformal factor `psi(x)` (`N^3`).
+    pub psi_grid: Vec<f64>,
+    /// Conformal volume weight `psi^6(x)` (`N^3`).
+    pub psi6_grid: Vec<f64>,
+    /// Spectral gradient `(d_x psi, d_y psi, d_z psi)` (`3 x N^3`) for CFC geodesic stepping.
+    pub grad_psi: [Vec<f64>; 3],
+    /// Local 3-Ricci scalar `R(x)` [Gyr^-2] (`N^3`).
+    pub ricci_gyr2_grid: Vec<f64>,
+    /// Local Ricci-coupled shear invariant `sigma_Codazzi^2(x)` [Gyr^-2] (`N^3`, populated in Tier >= 2).
+    pub codazzi_sigma2_grid: Vec<f64>,
+    /// Pointwise Ricci-induced shear shift `sigma_Codazzi^2 - sigma_flat^2` [Gyr^-2] (`N^3`, populated in Tier >= 2).
+    pub delta_sigma2_grid: Vec<f64>,
+    /// Summary B&C08 diagnostics for the current step.
+    pub diagnostics: BuchertCarforaDiagnostics,
+    /// Discrete B&C02/03 Ricci-flow volume-matching diagnostics.
+    pub dressing: RicciFlowDressingDiagnostics,
+}
+
+#[inline]
+fn wave_index(i: usize, n: usize) -> f64 {
+    if i <= n / 2 {
+        i as f64
+    } else {
+        i as f64 - n as f64
+    }
+}
+
+/// Computes `16 * pi * G * rho(x) / a_d^3` in [Gyr^-2] matching `PoissonSolver3D::units`.
+pub fn compute_16pi_g_rho_gyr2(
+    rho: &[f64],
+    a_d: f64,
+    units: GravityUnits,
+) -> (Vec<f64>, f64) {
+    let n_tot = rho.len();
+    let rho_mean = (rho.par_iter().sum::<f64>() / (n_tot.max(1) as f64)).max(1e-30);
+    let a3 = a_d.max(1e-8).powi(3);
+    let (prefac, normalize) = match units {
+        GravityUnits::Cosmological {
+            h0_inv_gyr,
+            omega_m,
+        } => (6.0 * h0_inv_gyr * h0_inv_gyr * omega_m / a3, true),
+        GravityUnits::DirectFactor(four_pi_g) => (4.0 * four_pi_g / a3, false),
+    };
+    let inv_mean = 1.0 / rho_mean;
+    let out: Vec<f64> = if normalize {
+        rho.par_iter().map(|&r| prefac * (r * inv_mean)).collect()
+    } else {
+        rho.par_iter().map(|&r| prefac * r).collect()
+    };
+    (out, rho_mean)
+}
+
+/// Applies the spectral inverse Laplacian `(-k^2)^-1` (zeroing `k = 0`) to a real 3D field.
+pub fn spectral_inverse_laplacian(
+    poisson: &PoissonSolver3D,
+    rhs: &[f64],
+    use_discrete_greens: bool,
+) -> Vec<f64> {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    assert_eq!(rhs.len(), n_tot);
+    let mut buf: Vec<Complex64> = rhs.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    poisson.fft_3d_forward(&mut buf);
+
+    let dk = 2.0 * PI / poisson.box_size;
+    let dx = poisson.dx;
+    let plane = n * n;
+    buf.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = wave_index(ix, n) * dk;
+            let sx = (0.5 * kx * dx).sin();
+            for iy in 0..n {
+                let ky = wave_index(iy, n) * dk;
+                let sy = (0.5 * ky * dx).sin();
+                let row = iy * n;
+                for iz in 0..n {
+                    if ix == 0 && iy == 0 && iz == 0 {
+                        pl[row + iz] = Complex64::default();
+                        continue;
+                    }
+                    let kz = wave_index(iz, n) * dk;
+                    let k2 = if use_discrete_greens {
+                        let sz = (0.5 * kz * dx).sin();
+                        (4.0 / (dx * dx)) * (sx * sx + sy * sy + sz * sz)
+                    } else {
+                        kx * kx + ky * ky + kz * kz
+                    };
+                    pl[row + iz] = -pl[row + iz] / k2;
+                }
+            }
+        });
+
+    poisson.fft_3d_inverse(&mut buf);
+    buf.into_par_iter().map(|c| c.re).collect()
+}
+
+/// Computes spectral Laplacian `nabla^2 f` of a real 3D periodic field.
+pub fn spectral_laplacian(
+    poisson: &PoissonSolver3D,
+    field: &[f64],
+    use_discrete_greens: bool,
+) -> Vec<f64> {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    assert_eq!(field.len(), n_tot);
+    let mut buf: Vec<Complex64> = field.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    poisson.fft_3d_forward(&mut buf);
+
+    let dk = 2.0 * PI / poisson.box_size;
+    let dx = poisson.dx;
+    let plane = n * n;
+    buf.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = wave_index(ix, n) * dk;
+            let sx = (0.5 * kx * dx).sin();
+            for iy in 0..n {
+                let ky = wave_index(iy, n) * dk;
+                let sy = (0.5 * ky * dx).sin();
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = wave_index(iz, n) * dk;
+                    let k2 = if use_discrete_greens {
+                        let sz = (0.5 * kz * dx).sin();
+                        (4.0 / (dx * dx)) * (sx * sx + sy * sy + sz * sz)
+                    } else {
+                        kx * kx + ky * ky + kz * kz
+                    };
+                    pl[row + iz] *= -k2;
+                }
+            }
+        });
+
+    poisson.fft_3d_inverse(&mut buf);
+    buf.into_par_iter().map(|c| c.re).collect()
+}
+
+/// Computes spectral gradient `(d_x f, d_y f, d_z f)` of a real 3D periodic field.
+/// Zeroes the Nyquist plane (`k_i = N/2`) so first derivatives of real grids remain purely real
+/// and skew-adjoint (`(i k_a)^dagger = -i k_a`).
+pub fn spectral_gradient(poisson: &PoissonSolver3D, field: &[f64]) -> [Vec<f64>; 3] {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    assert_eq!(field.len(), n_tot);
+    let mut f_hat: Vec<Complex64> = field.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    poisson.fft_3d_forward(&mut f_hat);
+
+    let dk = 2.0 * PI / poisson.box_size;
+    let half_n = n / 2;
+    let plane = n * n;
+    let i_unit = Complex64::new(0.0, 1.0);
+    let mut work = vec![Complex64::default(); n_tot];
+
+    let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    for axis in 0..3 {
+        work.par_chunks_exact_mut(plane)
+            .zip(f_hat.par_chunks_exact(plane))
+            .enumerate()
+            .for_each(|(ix, (dst, src))| {
+                let kx = if n % 2 == 0 && ix == half_n {
+                    0.0
+                } else {
+                    wave_index(ix, n) * dk
+                };
+                for iy in 0..n {
+                    let ky = if n % 2 == 0 && iy == half_n {
+                        0.0
+                    } else {
+                        wave_index(iy, n) * dk
+                    };
+                    let row = iy * n;
+                    for iz in 0..n {
+                        let kz = if n % 2 == 0 && iz == half_n {
+                            0.0
+                        } else {
+                            wave_index(iz, n) * dk
+                        };
+                        let k_comp = match axis {
+                            0 => kx,
+                            1 => ky,
+                            _ => kz,
+                        };
+                        dst[row + iz] = (i_unit * k_comp) * src[row + iz];
+                    }
+                }
+            });
+        poisson.fft_3d_inverse(&mut work);
+        out[axis] = work.par_iter().map(|c| c.re).collect();
+    }
+    out
+}
+
+/// Computes spectral gradient `(d_x f, d_y f, d_z f)` and 6 symmetric Hessian components
+/// `[d_xx, d_xy, d_xz, d_yy, d_yz, d_zz]` from a single forward FFT of `field`.
+pub fn spectral_gradient_and_hessian(
+    poisson: &PoissonSolver3D,
+    field: &[f64],
+) -> ([Vec<f64>; 3], [Vec<f64>; 6]) {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    assert_eq!(field.len(), n_tot);
+    let mut f_hat: Vec<Complex64> = field.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    poisson.fft_3d_forward(&mut f_hat);
+
+    let dk = 2.0 * PI / poisson.box_size;
+    let half_n = n / 2;
+    let plane = n * n;
+    let i_unit = Complex64::new(0.0, 1.0);
+    let mut work = vec![Complex64::default(); n_tot];
+
+    let k_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            if n % 2 == 0 && i == half_n {
+                0.0
+            } else {
+                wave_index(i, n) * dk
+            }
+        })
+        .collect();
+    let k_1d_raw: Vec<f64> = (0..n).map(|i| wave_index(i, n) * dk).collect();
+
+    let mut grad = [Vec::new(), Vec::new(), Vec::new()];
+    for axis in 0..3 {
+        work.par_chunks_exact_mut(plane)
+            .zip(f_hat.par_chunks_exact(plane))
+            .enumerate()
+            .for_each(|(ix, (dst, src))| {
+                for iy in 0..n {
+                    let row = iy * n;
+                    for iz in 0..n {
+                        let k_c = match axis {
+                            0 => k_1d[ix],
+                            1 => k_1d[iy],
+                            _ => k_1d[iz],
+                        };
+                        dst[row + iz] = (i_unit * k_c) * src[row + iz];
+                    }
+                }
+            });
+        poisson.fft_3d_inverse(&mut work);
+        grad[axis] = work.par_iter().map(|c| c.re).collect();
+    }
+
+    // Voigt pairs: (0,0), (0,1), (0,2), (1,1), (1,2), (2,2)
+    let pairs = [(0usize, 0usize), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)];
+    let mut hess = [
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    for (p_idx, &(a, b)) in pairs.iter().enumerate() {
+        let diag = a == b;
+        work.par_chunks_exact_mut(plane)
+            .zip(f_hat.par_chunks_exact(plane))
+            .enumerate()
+            .for_each(|(ix, (dst, src))| {
+                for iy in 0..n {
+                    let row = iy * n;
+                    for iz in 0..n {
+                        let ka = if diag {
+                            match a {
+                                0 => k_1d_raw[ix],
+                                1 => k_1d_raw[iy],
+                                _ => k_1d_raw[iz],
+                            }
+                        } else {
+                            match a {
+                                0 => k_1d[ix],
+                                1 => k_1d[iy],
+                                _ => k_1d[iz],
+                            }
+                        };
+                        let kb = if diag {
+                            ka
+                        } else {
+                            match b {
+                                0 => k_1d[ix],
+                                1 => k_1d[iy],
+                                _ => k_1d[iz],
+                            }
+                        };
+                        dst[row + iz] = -(ka * kb) * src[row + iz];
+                    }
+                }
+            });
+        poisson.fft_3d_inverse(&mut work);
+        hess[p_idx] = work.par_iter().map(|c| c.re).collect();
+    }
+
+    (grad, hess)
+}
+
+/// Deposits Eulerian velocity, expansion `theta`, flat shear `sigma_ij`, and relativistic
+/// momentum source `-(8*pi*G / c^2) J_b` onto the `N^3` grid from `TetPM` particles.
+pub fn compute_eulerian_kinematics_on_mesh(
+    poisson: &PoissonSolver3D,
+    pos: &[[f64; 3]],
+    vel: &[[f64; 3]],
+    rho_grid: &[f64],
+    a_d: f64,
+    h_d_inv_gyr: f64,
+) -> EulerianKinematicsMesh {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    assert_eq!(rho_grid.len(), n_tot);
+    assert_eq!(pos.len(), vel.len());
+
+    let l = poisson.box_size;
+    let inv_dx = (n as f64) / l;
+    let a_safe = a_d.max(1e-8);
+    let inv_a2 = 1.0 / (a_safe * a_safe);
+
+    // 1. CIC deposit canonical supercomoving velocity u = a^2 dx/dt onto Eulerian grid
+    let mut w_sum = vec![0.0_f64; n_tot];
+    let mut ux_sum = vec![0.0_f64; n_tot];
+    let mut uy_sum = vec![0.0_f64; n_tot];
+    let mut uz_sum = vec![0.0_f64; n_tot];
+
+    for (p, u) in pos.iter().zip(vel.iter()) {
+        let fx = p[0].rem_euclid(l) * inv_dx;
+        let fy = p[1].rem_euclid(l) * inv_dx;
+        let fz = p[2].rem_euclid(l) * inv_dx;
+        let ix0 = (fx.floor() as usize) % n;
+        let iy0 = (fy.floor() as usize) % n;
+        let iz0 = (fz.floor() as usize) % n;
+        let ix1 = (ix0 + 1) % n;
+        let iy1 = (iy0 + 1) % n;
+        let iz1 = (iz0 + 1) % n;
+        let tx = fx - fx.floor();
+        let ty = fy - fy.floor();
+        let tz = fz - fz.floor();
+
+        let corners = [
+            (idx3d(ix0, iy0, iz0, n), (1.0 - tx) * (1.0 - ty) * (1.0 - tz)),
+            (idx3d(ix0, iy0, iz1, n), (1.0 - tx) * (1.0 - ty) * tz),
+            (idx3d(ix0, iy1, iz0, n), (1.0 - tx) * ty * (1.0 - tz)),
+            (idx3d(ix0, iy1, iz1, n), (1.0 - tx) * ty * tz),
+            (idx3d(ix1, iy0, iz0, n), tx * (1.0 - ty) * (1.0 - tz)),
+            (idx3d(ix1, iy0, iz1, n), tx * (1.0 - ty) * tz),
+            (idx3d(ix1, iy1, iz0, n), tx * ty * (1.0 - tz)),
+            (idx3d(ix1, iy1, iz1, n), tx * ty * tz),
+        ];
+        for (idx, w) in corners {
+            w_sum[idx] += w;
+            ux_sum[idx] += w * u[0];
+            uy_sum[idx] += w * u[1];
+            uz_sum[idx] += w * u[2];
+        }
+    }
+
+    // Fill any empty deep-void cells smoothly using Gaussian-filtered fallback so velocity
+    // derivatives never suffer zero-density discontinuities.
+    let has_empty = w_sum.iter().any(|&w| w <= 1e-10);
+    let (w_sm, ux_sm, uy_sm, uz_sm) = if has_empty {
+        let r_fill = 1.5 * poisson.dx;
+        (
+            poisson.smooth_field_gaussian(&w_sum, r_fill),
+            poisson.smooth_field_gaussian(&ux_sum, r_fill),
+            poisson.smooth_field_gaussian(&uy_sum, r_fill),
+            poisson.smooth_field_gaussian(&uz_sum, r_fill),
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let mut ux_grid = vec![0.0_f64; n_tot];
+    let mut uy_grid = vec![0.0_f64; n_tot];
+    let mut uz_grid = vec![0.0_f64; n_tot];
+    for i in 0..n_tot {
+        if w_sum[i] > 1e-10 {
+            let inv_w = 1.0 / w_sum[i];
+            ux_grid[i] = ux_sum[i] * inv_w;
+            uy_grid[i] = uy_sum[i] * inv_w;
+            uz_grid[i] = uz_sum[i] * inv_w;
+        } else if has_empty && w_sm[i] > 1e-12 {
+            let inv_w = 1.0 / w_sm[i];
+            ux_grid[i] = ux_sm[i] * inv_w;
+            uy_grid[i] = uy_sm[i] * inv_w;
+            uz_grid[i] = uz_sm[i] * inv_w;
+        }
+    }
+
+    // 2. Physical peculiar velocity gradient tensor V^i_j = (1 / a_D^2) d_j u^i [Gyr^-1]
+    let gux = spectral_gradient(poisson, &ux_grid);
+    let guy = spectral_gradient(poisson, &uy_grid);
+    let guz = spectral_gradient(poisson, &uz_grid);
+
+    let mut theta_pec_gyr1 = vec![0.0_f64; n_tot];
+    let mut theta_gyr1 = vec![0.0_f64; n_tot];
+    let mut sigma2_flat_gyr2 = vec![0.0_f64; n_tot];
+    let mut sxx = vec![0.0_f64; n_tot];
+    let mut sxy = vec![0.0_f64; n_tot];
+    let mut sxz = vec![0.0_f64; n_tot];
+    let mut syy = vec![0.0_f64; n_tot];
+    let mut syz = vec![0.0_f64; n_tot];
+    let mut szz = vec![0.0_f64; n_tot];
+
+    let three_h = 3.0 * h_d_inv_gyr;
+    for i in 0..n_tot {
+        let vxx = gux[0][i] * inv_a2;
+        let vxy = gux[1][i] * inv_a2;
+        let vxz = gux[2][i] * inv_a2;
+        let vyx = guy[0][i] * inv_a2;
+        let vyy = guy[1][i] * inv_a2;
+        let vyz = guy[2][i] * inv_a2;
+        let vzx = guz[0][i] * inv_a2;
+        let vzy = guz[1][i] * inv_a2;
+        let vzz = guz[2][i] * inv_a2;
+
+        let tp = vxx + vyy + vzz;
+        let third_tp = tp / 3.0;
+        let a_xx = vxx - third_tp;
+        let a_yy = vyy - third_tp;
+        let a_zz = vzz - third_tp;
+        let a_xy = 0.5 * (vxy + vyx);
+        let a_xz = 0.5 * (vxz + vzx);
+        let a_yz = 0.5 * (vyz + vzy);
+
+        theta_pec_gyr1[i] = tp;
+        theta_gyr1[i] = three_h + tp;
+        sxx[i] = a_xx;
+        sxy[i] = a_xy;
+        sxz[i] = a_xz;
+        syy[i] = a_yy;
+        syz[i] = a_yz;
+        szz[i] = a_zz;
+        sigma2_flat_gyr2[i] = 0.5
+            * (a_xx * a_xx
+                + a_yy * a_yy
+                + a_zz * a_zz
+                + 2.0 * (a_xy * a_xy + a_xz * a_xz + a_yz * a_yz));
+    }
+
+    // 3. Relativistic momentum density source -(8*pi*G / c^2) J_b [Mpc^-1 Gyr^-1]:
+    //    8*pi*G*rho = 0.5 * (16*pi*G*rho), and covariant peculiar velocity is a_D * v_pec = u.
+    let (sixteen_pi_g_rho, _) = compute_16pi_g_rho_gyr2(rho_grid, a_safe, poisson.units);
+    let mut jx = vec![0.0_f64; n_tot];
+    let mut jy = vec![0.0_f64; n_tot];
+    let mut jz = vec![0.0_f64; n_tot];
+    let inv_2c2 = 0.5 / C2_MPC2_PER_GYR2;
+    for i in 0..n_tot {
+        let coeff = -sixteen_pi_g_rho[i] * inv_2c2;
+        jx[i] = coeff * ux_grid[i];
+        jy[i] = coeff * uy_grid[i];
+        jz[i] = coeff * uz_grid[i];
+    }
+
+    EulerianKinematicsMesh {
+        theta_gyr1,
+        theta_pec_gyr1,
+        sigma2_flat_gyr2,
+        sigma_flat_components: [sxx, sxy, sxz, syy, syz, szz],
+        momentum_source_8pig_j: [jx, jy, jz],
+    }
+}
+
+/// Solves the nonlinear Lichnerowicz / GR Hamiltonian constraint on periodic `T^3` (Task 9.1):
+///
+/// $$\nabla^2 \psi + \psi^5 S(\mathbf{x}) - \langle \psi^5 S \rangle_{\mathbb{T}^3} = 0, \qquad \langle \psi \rangle_{\mathbb{T}^3} = 1$$
+///
+/// where `source_s_mpc2[i] = (a_D^2 / (8 c^2)) * (16*pi*G*rho_eff - (2/3)*theta^2 + 2*sigma^2)` in `Mpc^-2`.
+///
+/// Uses FFT-preconditioned Newton–GMRES (reusing `PoissonSolver3D`), converging in 2–4 FFT passes
+/// in weak-field / quasi-nonlinear regimes and remaining robust even for strong nonlinear conformal
+/// factors (`|psi - 1| ~ 0.1`).
+pub fn solve_lichnerowicz_from_source(
+    poisson: &PoissonSolver3D,
+    source_s_mpc2: &[f64],
+    a_d: f64,
+    initial_psi: Option<&[f64]>,
+    tol: f64,
+    max_newton_iters: usize,
+) -> LichnerowiczSolution {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    assert_eq!(source_s_mpc2.len(), n_tot);
+
+    let inv_n_tot = 1.0 / (n_tot as f64);
+    let s_mean: f64 = source_s_mpc2.par_iter().sum::<f64>() * inv_n_tot;
+    let s_norm: f64 = source_s_mpc2
+        .par_iter()
+        .map(|&s| {
+            let d = s - s_mean;
+            d * d
+        })
+        .sum::<f64>()
+        .sqrt();
+
+    let mut psi: Vec<f64> = if let Some(init) = initial_psi {
+        if init.len() == n_tot {
+            init.to_vec()
+        } else {
+            vec![1.0_f64; n_tot]
+        }
+    } else {
+        vec![1.0_f64; n_tot]
+    };
+
+    // Enforce gauge normalization <psi> = 1
+    let init_mean: f64 = psi.par_iter().sum::<f64>() * inv_n_tot;
+    if (init_mean - 1.0).abs() > 1e-15 {
+        let shift = 1.0 - init_mean;
+        psi.par_iter_mut().for_each(|v| *v = (*v + shift).clamp(0.2, 5.0));
+    }
+
+    let mut fft_passes = 0usize;
+    let mut newton_iters = 0usize;
+    let mut lap_psi = vec![0.0_f64; n_tot];
+
+    if s_norm < 1e-30 {
+        let grad_psi = [
+            vec![0.0_f64; n_tot],
+            vec![0.0_f64; n_tot],
+            vec![0.0_f64; n_tot],
+        ];
+        return LichnerowiczSolution {
+            psi: vec![1.0_f64; n_tot],
+            psi6: vec![1.0_f64; n_tot],
+            lap_psi,
+            grad_psi,
+            ricci_geom_mpc2: vec![0.0_f64; n_tot],
+            ricci_gyr2: vec![0.0_f64; n_tot],
+            absorbed_zero_mode: s_mean,
+            relative_residual: 0.0,
+            newton_iters: 0,
+            fft_passes: 0,
+        };
+    }
+
+    let max_gmres = 8usize;
+    let mut res = vec![0.0_f64; n_tot];
+
+    for iter in 0..max_newton_iters.max(1) {
+        lap_psi = spectral_laplacian(poisson, &psi, false);
+        fft_passes += 1;
+
+        let psi5_s_mean: f64 = psi
+            .par_iter()
+            .zip(source_s_mpc2.par_iter())
+            .map(|(&p, &s)| p.powi(5) * s)
+            .sum::<f64>()
+            * inv_n_tot;
+
+        let res_norm_sq: f64 = res
+            .par_iter_mut()
+            .enumerate()
+            .map(|(i, r_out)| {
+                let r = lap_psi[i] + psi[i].powi(5) * source_s_mpc2[i] - psi5_s_mean;
+                *r_out = r;
+                r * r
+            })
+            .sum();
+        let rel_res = res_norm_sq.sqrt() / (s_norm + 1e-30);
+        if rel_res <= tol {
+            break;
+        }
+        newton_iters = iter + 1;
+
+        // Left-preconditioned linearized Newton system:
+        //   (I + nabla^{-2} [5 psi^4 S * . - <5 psi^4 S * .>]) delta_psi = -nabla^{-2} res
+        let neg_res: Vec<f64> = res.par_iter().map(|&r| -r).collect();
+        let rhs_p = spectral_inverse_laplacian(poisson, &neg_res, false);
+        fft_passes += 1;
+
+        let beta = rhs_p.par_iter().map(|&v| v * v).sum::<f64>().sqrt();
+        if beta < 1e-30 {
+            break;
+        }
+
+        // Fast-path check: in cosmological weak-field (|5 psi^4 S| / k^2 << 1),
+        // the first preconditioned Richardson/Picard step `delta_psi = rhs_p` is already
+        // accurate to O(Phi/c^2) ~ 1e-5; run lightweight GMRES(<=8) on the preconditioned
+        // operator to get quadratic Newton convergence even in strong fields.
+        let jac_coeff: Vec<f64> = psi
+            .par_iter()
+            .zip(source_s_mpc2.par_iter())
+            .map(|(&p, &s)| 5.0 * p.powi(4) * s)
+            .collect();
+
+        let apply_precond_jac = |v: &[f64], passes: &mut usize| -> Vec<f64> {
+            let mut prod: Vec<f64> = jac_coeff
+                .par_iter()
+                .zip(v.par_iter())
+                .map(|(&c, &vi)| c * vi)
+                .collect();
+            let p_mean = prod.par_iter().sum::<f64>() * inv_n_tot;
+            prod.par_iter_mut().for_each(|x| *x -= p_mean);
+            let inv_lap_prod = spectral_inverse_laplacian(poisson, &prod, false);
+            *passes += 1;
+            v.par_iter()
+                .zip(inv_lap_prod.par_iter())
+                .map(|(&vi, &li)| vi + li)
+                .collect()
+        };
+
+        // Check if single preconditioned step already solves linearized Newton equation to 1e-3
+        let j_rhs = apply_precond_jac(&rhs_p, &mut fft_passes);
+        let lin_err_sq: f64 = j_rhs
+            .par_iter()
+            .zip(rhs_p.par_iter())
+            .map(|(&jv, &rv)| {
+                let d = jv - rv;
+                d * d
+            })
+            .sum();
+
+        let delta_psi = if lin_err_sq.sqrt() <= 1e-3 * beta {
+            rhs_p
+        } else {
+            // Arnoldi / GMRES(m) on preconditioned Newton Jacobian
+            let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_gmres + 1);
+            basis.push(rhs_p.par_iter().map(|&v| v / beta).collect());
+            let mut h_mat = vec![vec![0.0_f64; max_gmres]; max_gmres + 1];
+            let mut cs = vec![0.0_f64; max_gmres];
+            let mut sn = vec![0.0_f64; max_gmres];
+            let mut g = vec![0.0_f64; max_gmres + 1];
+            g[0] = beta;
+
+            let mut k_used = 0usize;
+            for j in 0..max_gmres {
+                let mut w = if j == 0 {
+                    j_rhs.par_iter().map(|&v| v / beta).collect()
+                } else {
+                    apply_precond_jac(&basis[j], &mut fft_passes)
+                };
+                for i in 0..=j {
+                    let hij: f64 = w
+                        .par_iter()
+                        .zip(basis[i].par_iter())
+                        .map(|(&wi, &bi)| wi * bi)
+                        .sum();
+                    h_mat[i][j] = hij;
+                    w.par_iter_mut()
+                        .zip(basis[i].par_iter())
+                        .for_each(|(wi, &bi)| *wi -= hij * bi);
+                }
+                let h_next = w.par_iter().map(|&x| x * x).sum::<f64>().sqrt();
+                h_mat[j + 1][j] = h_next;
+                if h_next > 1e-30 {
+                    basis.push(w.into_par_iter().map(|x| x / h_next).collect());
+                } else {
+                    basis.push(vec![0.0_f64; n_tot]);
+                }
+
+                // Apply previous Givens rotations
+                for i in 0..j {
+                    let tmp = cs[i] * h_mat[i][j] + sn[i] * h_mat[i + 1][j];
+                    h_mat[i + 1][j] = -sn[i] * h_mat[i][j] + cs[i] * h_mat[i + 1][j];
+                    h_mat[i][j] = tmp;
+                }
+                let denom = (h_mat[j][j] * h_mat[j][j] + h_mat[j + 1][j] * h_mat[j + 1][j]).sqrt();
+                if denom > 1e-30 {
+                    cs[j] = h_mat[j][j] / denom;
+                    sn[j] = h_mat[j + 1][j] / denom;
+                } else {
+                    cs[j] = 1.0;
+                    sn[j] = 0.0;
+                }
+                h_mat[j][j] = cs[j] * h_mat[j][j] + sn[j] * h_mat[j + 1][j];
+                h_mat[j + 1][j] = 0.0;
+                let g_next = -sn[j] * g[j];
+                g[j] *= cs[j];
+                g[j + 1] = g_next;
+
+                k_used = j + 1;
+                if g[j + 1].abs() <= (tol * 0.1).max(1e-12) * beta {
+                    break;
+                }
+            }
+
+            // Back-substitution for GMRES weights y
+            let mut y = vec![0.0_f64; k_used];
+            for i in (0..k_used).rev() {
+                let mut sum = g[i];
+                for j in (i + 1)..k_used {
+                    sum -= h_mat[i][j] * y[j];
+                }
+                y[i] = if h_mat[i][i].abs() > 1e-30 {
+                    sum / h_mat[i][i]
+                } else {
+                    0.0
+                };
+            }
+
+            let mut dp = vec![0.0_f64; n_tot];
+            for j in 0..k_used {
+                let yj = y[j];
+                dp.par_iter_mut()
+                    .zip(basis[j].par_iter())
+                    .for_each(|(d, &b)| *d += yj * b);
+            }
+            dp
+        };
+
+        // Backtracking positivity guard so psi stays strictly positive
+        let mut alpha = 1.0_f64;
+        for _ in 0..6 {
+            let min_cand = psi
+                .par_iter()
+                .zip(delta_psi.par_iter())
+                .map(|(&p, &dp)| p + alpha * dp)
+                .reduce(|| f64::INFINITY, f64::min);
+            if min_cand > 0.25 {
+                break;
+            }
+            alpha *= 0.5;
+        }
+
+        psi.par_iter_mut()
+            .zip(delta_psi.par_iter())
+            .for_each(|(p, &dp)| *p = (*p + alpha * dp).clamp(0.2, 5.0));
+
+        // Re-enforce exact <psi> = 1 gauge normalization
+        let mean_now = psi.par_iter().sum::<f64>() * inv_n_tot;
+        let shift = 1.0 - mean_now;
+        if shift.abs() > 1e-15 {
+            psi.par_iter_mut().for_each(|p| *p = (*p + shift).clamp(0.2, 5.0));
+        }
+    }
+
+    // Final synchronized Laplacian, gradient, psi^6, and local 3-Ricci scalar
+    lap_psi = spectral_laplacian(poisson, &psi, false);
+    let psi5_s_mean: f64 = psi
+        .par_iter()
+        .zip(source_s_mpc2.par_iter())
+        .map(|(&p, &s)| p.powi(5) * s)
+        .sum::<f64>()
+        * inv_n_tot;
+    let absorbed_zero_mode = psi5_s_mean;
+    let final_res_sq: f64 = lap_psi
+        .par_iter()
+        .enumerate()
+        .map(|(i, &lp)| {
+            let r = lp + psi[i].powi(5) * source_s_mpc2[i] - psi5_s_mean;
+            r * r
+        })
+        .sum();
+    let rel_res = final_res_sq.sqrt() / (s_norm + 1e-30);
+
+    let grad_psi = spectral_gradient(poisson, &psi);
+    let a2 = a_d.max(1e-8).powi(2);
+    let inv_a2 = 1.0 / a2;
+
+    let psi6: Vec<f64> = psi.par_iter().map(|&p| p.powi(6)).collect();
+    let ricci_geom_mpc2: Vec<f64> = psi
+        .par_iter()
+        .zip(lap_psi.par_iter())
+        .map(|(&p, &lp)| -8.0 * inv_a2 * lp / p.powi(5).max(1e-12))
+        .collect();
+    let ricci_gyr2: Vec<f64> = ricci_geom_mpc2
+        .par_iter()
+        .map(|&rg| C2_MPC2_PER_GYR2 * rg)
+        .collect();
+
+    LichnerowiczSolution {
+        psi,
+        psi6,
+        lap_psi,
+        grad_psi,
+        ricci_geom_mpc2,
+        ricci_gyr2,
+        absorbed_zero_mode,
+        relative_residual: rel_res,
+        newton_iters,
+        fft_passes,
+    }
+}
+
+/// Builds the GR Hamiltonian source `S(x) = (a_D^2 / (8 c^2)) * (16*pi*G*rho_eff - (2/3)*theta^2 + 2*sigma^2)`
+/// [Mpc^-2] and solves the nonlinear Lichnerowicz constraint (Task 9.1).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_lichnerowicz_hamiltonian(
+    poisson: &PoissonSolver3D,
+    rho_grid: &[f64],
+    theta_gyr1: &[f64],
+    sigma2_gyr2: &[f64],
+    a_d: f64,
+    slicing: HamiltonianSlicing,
+    initial_psi: Option<&[f64]>,
+    tol: f64,
+) -> LichnerowiczSolution {
+    let n_tot = rho_grid.len();
+    assert_eq!(n_tot, poisson.n_grid * poisson.n_grid * poisson.n_grid);
+    let (sixteen_pi_g_rho, _) = compute_16pi_g_rho_gyr2(rho_grid, a_d, poisson.units);
+    let scale = (a_d * a_d) / (8.0 * C2_MPC2_PER_GYR2);
+
+    let source_s_mpc2: Vec<f64> = match slicing {
+        HamiltonianSlicing::SynchronousComoving => {
+            assert_eq!(theta_gyr1.len(), n_tot);
+            assert_eq!(sigma2_gyr2.len(), n_tot);
+            (0..n_tot)
+                .into_par_iter()
+                .map(|i| {
+                    let th = theta_gyr1[i];
+                    let rhs_gyr2 = sixteen_pi_g_rho[i] - (2.0 / 3.0) * th * th + 2.0 * sigma2_gyr2[i];
+                    scale * rhs_gyr2
+                })
+                .collect()
+        }
+        HamiltonianSlicing::ConformalNewtonian => sixteen_pi_g_rho
+            .par_iter()
+            .map(|&r16| scale * r16)
+            .collect(),
+    };
+
+    solve_lichnerowicz_from_source(poisson, &source_s_mpc2, a_d, initial_psi, tol, 8)
+}
+
+/// Evaluates the exact analytic conformal 3-Ricci tensor `R_ij[psi]` (Task 9.3):
+///
+/// $$R_{ij}[\psi] = -2\frac{\partial_i\partial_j\psi}{\psi} + 6\frac{\partial_i\psi\,\partial_j\psi}{\psi^2} - \delta_{ij}\left(2\frac{\nabla^2\psi}{\psi} + 2\frac{|\nabla\psi|^2}{\psi^2}\right)$$
+///
+/// and verifies the exact trace identity `g^{ij} R_ij == -8 a_D^-2 psi^-5 nabla^2 psi`.
+pub fn compute_conformal_ricci_tensor(
+    poisson: &PoissonSolver3D,
+    psi: &[f64],
+    a_d: f64,
+) -> ConformalRicciTensor {
+    let n_tot = psi.len();
+    assert_eq!(n_tot, poisson.n_grid * poisson.n_grid * poisson.n_grid);
+    let (grad, hess) = spectral_gradient_and_hessian(poisson, psi);
+
+    let mut r_xx = vec![0.0_f64; n_tot];
+    let mut r_xy = vec![0.0_f64; n_tot];
+    let mut r_xz = vec![0.0_f64; n_tot];
+    let mut r_yy = vec![0.0_f64; n_tot];
+    let mut r_yz = vec![0.0_f64; n_tot];
+    let mut r_zz = vec![0.0_f64; n_tot];
+
+    let inv_a2 = 1.0 / a_d.max(1e-8).powi(2);
+    let mut max_trace_err = 0.0_f64;
+
+    for i in 0..n_tot {
+        let p = psi[i].max(1e-8);
+        let inv_p = 1.0 / p;
+        let inv_p2 = inv_p * inv_p;
+
+        let px = grad[0][i];
+        let py = grad[1][i];
+        let pz = grad[2][i];
+        let grad_sq = px * px + py * py + pz * pz;
+
+        let hxx = hess[0][i];
+        let hxy = hess[1][i];
+        let hxz = hess[2][i];
+        let hyy = hess[3][i];
+        let hyz = hess[4][i];
+        let hzz = hess[5][i];
+        let lap = hxx + hyy + hzz;
+
+        let iso = 2.0 * lap * inv_p + 2.0 * grad_sq * inv_p2;
+
+        let cxx = -2.0 * hxx * inv_p + 6.0 * px * px * inv_p2 - iso;
+        let cyy = -2.0 * hyy * inv_p + 6.0 * py * py * inv_p2 - iso;
+        let czz = -2.0 * hzz * inv_p + 6.0 * pz * pz * inv_p2 - iso;
+        let cxy = -2.0 * hxy * inv_p + 6.0 * px * py * inv_p2;
+        let cxz = -2.0 * hxz * inv_p + 6.0 * px * pz * inv_p2;
+        let cyz = -2.0 * hyz * inv_p + 6.0 * py * pz * inv_p2;
+
+        r_xx[i] = cxx;
+        r_xy[i] = cxy;
+        r_xz[i] = cxz;
+        r_yy[i] = cyy;
+        r_yz[i] = cyz;
+        r_zz[i] = czz;
+
+        let tr_ricci = inv_a2 * (cxx + cyy + czz) / p.powi(4);
+        let r_scalar = -8.0 * inv_a2 * lap / p.powi(5);
+        max_trace_err = max_trace_err.max((tr_ricci - r_scalar).abs());
+    }
+
+    ConformalRicciTensor {
+        r_xx,
+        r_xy,
+        r_xz,
+        r_yy,
+        r_yz,
+        r_zz,
+        max_trace_err_mpc2: max_trace_err,
+    }
+}
+
+/// Evaluates the flat trace-free conformal Killing shear tensor
+/// `(L_flat w)^a_b = d_a w^b + d_b w^a - (2/3) delta^a_b d_c w^c` in Voigt order
+/// `[xx, xy, xz, yy, yz, zz]`.
+///
+/// By York's (1973) exact conformal invariance identity for `g_ij = a_D^2 psi^4 delta_ij`,
+/// the mixed physical longitudinal shear tensor `(sigma^parallel)^a_b` equals `(L_flat w)^a_b`
+/// identically!
+pub fn eval_conformal_killing_shear(
+    poisson: &PoissonSolver3D,
+    w: &[Vec<f64>; 3],
+) -> [Vec<f64>; 6] {
+    let n_tot = poisson.n_grid * poisson.n_grid * poisson.n_grid;
+    let gwx = spectral_gradient(poisson, &w[0]);
+    let gwy = spectral_gradient(poisson, &w[1]);
+    let gwz = spectral_gradient(poisson, &w[2]);
+
+    let mut sxx = vec![0.0_f64; n_tot];
+    let mut sxy = vec![0.0_f64; n_tot];
+    let mut sxz = vec![0.0_f64; n_tot];
+    let mut syy = vec![0.0_f64; n_tot];
+    let mut syz = vec![0.0_f64; n_tot];
+    let mut szz = vec![0.0_f64; n_tot];
+
+    for i in 0..n_tot {
+        let div = gwx[0][i] + gwy[1][i] + gwz[2][i];
+        let two_thirds_div = (2.0 / 3.0) * div;
+        sxx[i] = 2.0 * gwx[0][i] - two_thirds_div;
+        syy[i] = 2.0 * gwy[1][i] - two_thirds_div;
+        szz[i] = 2.0 * gwz[2][i] - two_thirds_div;
+        sxy[i] = gwx[1][i] + gwy[0][i];
+        sxz[i] = gwx[2][i] + gwz[0][i];
+        syz[i] = gwy[2][i] + gwz[1][i];
+    }
+
+    [sxx, sxy, sxz, syy, syz, szz]
+}
+
+/// Applies the symmetric positive definite density-weighted Codazzi operator
+/// `B(w)_b = -d_a [psi^6 (L_flat w)^a_b]` in a matrix-free fashion.
+///
+/// Because `nabla_a (sigma^parallel)^a_b = psi^-6 d_a [psi^6 (L_flat w)^a_b]`,
+/// solving `B(w)_b = -psi^6 rhs_b` is algebraically identical to solving
+/// Buchert & Carfora (2008, Eqs. 47–48):
+/// `(\Delta \delta^a_b + (1/3) \nabla^a \nabla_b + R^a_b[\psi]) w^b = rhs_b`,
+/// while keeping `B` strictly symmetric positive definite in the Euclidean inner product for PCG.
+fn apply_weighted_codazzi_spd(
+    poisson: &PoissonSolver3D,
+    psi6: &[f64],
+    w: &[Vec<f64>; 3],
+) -> [Vec<f64>; 3] {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    let s = eval_conformal_killing_shear(poisson, w);
+
+    // Multiply each symmetric tensor component by psi^6 and compute -d_a (psi^6 s^a_b)
+    // using spectral derivatives (strictly skew-adjoint to `eval_conformal_killing_shear`).
+    let mut prod = vec![0.0_f64; n_tot];
+    let mut out = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
+
+    // Voigt indices: 0=xx, 1=xy, 2=xz, 3=yy, 4=yz, 5=zz
+    // Row b = 0: d_x(psi6 s_xx) + d_y(psi6 s_xy) + d_z(psi6 s_xz)
+    // Row b = 1: d_x(psi6 s_xy) + d_y(psi6 s_yy) + d_z(psi6 s_yz)
+    // Row b = 2: d_x(psi6 s_xz) + d_y(psi6 s_yz) + d_z(psi6 s_zz)
+    let spectral_deriv_axis = |field: &[f64], axis: usize| -> Vec<f64> {
+        let mut buf: Vec<Complex64> = field.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+        poisson.fft_3d_forward(&mut buf);
+        let dk = 2.0 * PI / poisson.box_size;
+        let half_n = n / 2;
+        let plane = n * n;
+        let i_unit = Complex64::new(0.0, 1.0);
+        let k_1d: Vec<f64> = (0..n)
+            .map(|i| {
+                if n % 2 == 0 && i == half_n {
+                    0.0
+                } else {
+                    wave_index(i, n) * dk
+                }
+            })
+            .collect();
+        buf.par_chunks_exact_mut(plane)
+            .enumerate()
+            .for_each(|(ix, pl)| {
+                for iy in 0..n {
+                    let row = iy * n;
+                    for iz in 0..n {
+                        let k_c = match axis {
+                            0 => k_1d[ix],
+                            1 => k_1d[iy],
+                            _ => k_1d[iz],
+                        };
+                        pl[row + iz] *= i_unit * k_c;
+                    }
+                }
+            });
+        poisson.fft_3d_inverse(&mut buf);
+        buf.into_par_iter().map(|c| c.re).collect()
+    };
+
+    // Reuse each component's psi^6 * s_ab product across both (a,b) and (b,a)
+    // 1. Diagonal components: (0,0)->0, (1,1)->3, (2,2)->5
+    for &(comp, axis) in &[(0usize, 0usize), (3, 1), (5, 2)] {
+        prod.par_iter_mut()
+            .enumerate()
+            .for_each(|(i, p)| *p = psi6[i] * s[comp][i]);
+        let d = spectral_deriv_axis(&prod, axis);
+        out[axis]
+            .par_iter_mut()
+            .zip(d.par_iter())
+            .for_each(|(o, &dv)| *o -= dv);
+    }
+
+    // 2. Off-diagonal symmetric components: xy(1), xz(2), yz(4)
+    for &(comp, a, b) in &[(1usize, 0usize, 1usize), (2, 0, 2), (4, 1, 2)] {
+        prod.par_iter_mut()
+            .enumerate()
+            .for_each(|(i, p)| *p = psi6[i] * s[comp][i]);
+        // Contributes -d_b(psi6 s_ab) to out[a] and -d_a(psi6 s_ab) to out[b]
+        let db = spectral_deriv_axis(&prod, b);
+        let da = spectral_deriv_axis(&prod, a);
+        out[a]
+            .par_iter_mut()
+            .zip(db.par_iter())
+            .for_each(|(o, &dv)| *o -= dv);
+        out[b]
+            .par_iter_mut()
+            .zip(da.par_iter())
+            .for_each(|(o, &dv)| *o -= dv);
+    }
+
+    out
+}
+
+/// Evaluates the explicit expanded Buchert & Carfora (2008, Eq. 47) Codazzi operator
+/// `Delta^a_b w^b = (tilde_Delta delta^c_b + (1/3) nabla_b nabla^c + tilde_R^c_b[psi]) w_c`
+/// directly from `ConformalRicciTensor` and Christoffel symbols of `tilde_g = psi^4 delta_ij`.
+///
+/// Provided for analytical verification against the exact conformal-divergence identity
+/// `psi^-6 d_a [psi^6 (L_flat w)^a_b]`.
+pub fn apply_codazzi_operator_explicit_ricci(
+    poisson: &PoissonSolver3D,
+    psi: &[f64],
+    ricci: &ConformalRicciTensor,
+    w: &[Vec<f64>; 3],
+) -> [Vec<f64>; 3] {
+    let n_tot = psi.len();
+    let g_psi = spectral_gradient(poisson, psi);
+    let mut d_chi = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
+    for i in 0..n_tot {
+        let inv_p = 1.0 / psi[i].max(1e-8);
+        d_chi[0][i] = g_psi[0][i] * inv_p;
+        d_chi[1][i] = g_psi[1][i] * inv_p;
+        d_chi[2][i] = g_psi[2][i] * inv_p;
+    }
+
+    // Covariant divergence: div_g W = d_c W^c + 6 d_c(chi) W^c
+    let gw = [
+        spectral_gradient(poisson, &w[0]),
+        spectral_gradient(poisson, &w[1]),
+        spectral_gradient(poisson, &w[2]),
+    ];
+    let mut div_g = vec![0.0_f64; n_tot];
+    for i in 0..n_tot {
+        div_g[i] = (gw[0][0][i] + gw[1][1][i] + gw[2][2][i])
+            + 6.0 * (d_chi[0][i] * w[0][i] + d_chi[1][i] * w[1][i] + d_chi[2][i] * w[2][i]);
+    }
+    let g_div = spectral_gradient(poisson, &div_g);
+
+    // First covariant derivative tensor T_{a, b} = nabla_a W_b for W_b = psi^4 w^b
+    let mut t = vec![vec![0.0_f64; n_tot]; 9];
+    for i in 0..n_tot {
+        let p4 = psi[i].powi(4);
+        let dchi_dot_w = d_chi[0][i] * w[0][i] + d_chi[1][i] * w[1][i] + d_chi[2][i] * w[2][i];
+        for a in 0..3 {
+            for b in 0..3 {
+                let dab = if a == b { 1.0 } else { 0.0 };
+                let val = p4
+                    * (gw[b][a][i]
+                        + 2.0 * d_chi[a][i] * w[b][i]
+                        - 2.0 * d_chi[b][i] * w[a][i]
+                        + 2.0 * dab * dchi_dot_w);
+                t[a * 3 + b][i] = val;
+            }
+        }
+    }
+
+    // Spectral coordinate derivatives d_c T_{a, b} for contracted c == a:
+    // tilde_Delta W_b = psi^-4 sum_a nabla_a T_{a, b}
+    //                 = psi^-4 sum_a [d_a T_{a, b} - Gamma^d_{a a} T_{d, b} - Gamma^d_{a b} T_{a, d}]
+    let mut out = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
+    let mut d_t_diag = vec![vec![0.0_f64; n_tot]; 9];
+    for a in 0..3 {
+        for b in 0..3 {
+            let gt = spectral_gradient(poisson, &t[a * 3 + b]);
+            d_t_diag[a * 3 + b] = gt[a].clone();
+        }
+    }
+
+    let r_mat = |i: usize, b: usize, c: usize| -> f64 {
+        match (b, c) {
+            (0, 0) => ricci.r_xx[i],
+            (0, 1) | (1, 0) => ricci.r_xy[i],
+            (0, 2) | (2, 0) => ricci.r_xz[i],
+            (1, 1) => ricci.r_yy[i],
+            (1, 2) | (2, 1) => ricci.r_yz[i],
+            (2, 2) => ricci.r_zz[i],
+            _ => 0.0,
+        }
+    };
+
+    for i in 0..n_tot {
+        let p4 = psi[i].powi(4).max(1e-12);
+        let inv_p4 = 1.0 / p4;
+        let dc = [d_chi[0][i], d_chi[1][i], d_chi[2][i]];
+
+        let gamma = |d: usize, a: usize, b: usize| -> f64 {
+            let da = if d == a { 1.0 } else { 0.0 };
+            let db = if d == b { 1.0 } else { 0.0 };
+            let ab = if a == b { 1.0 } else { 0.0 };
+            2.0 * (da * dc[b] + db * dc[a] - ab * dc[d])
+        };
+
+        for b in 0..3 {
+            let mut lap_wb = 0.0_f64;
+            for a in 0..3 {
+                let mut term = d_t_diag[a * 3 + b][i];
+                for d in 0..3 {
+                    term -= gamma(d, a, a) * t[d * 3 + b][i];
+                    term -= gamma(d, a, b) * t[a * 3 + d][i];
+                }
+                lap_wb += term;
+            }
+            lap_wb *= inv_p4;
+
+            // (1/3) nabla_b (div_g W)
+            let grad_div_b = (1.0 / 3.0) * g_div[b][i];
+
+            // tilde_R^c_b W_c = (psi^-4 R_{cb}) (psi^4 w^c) = R_{cb} w^c
+            let ricci_wb = r_mat(i, b, 0) * w[0][i]
+                + r_mat(i, b, 1) * w[1][i]
+                + r_mat(i, b, 2) * w[2][i];
+
+            out[b][i] = lap_wb + grad_div_b + ricci_wb;
+        }
+    }
+
+    out
+}
+
+/// Applies the exact symmetric positive definite Fourier preconditioner
+/// `M^{-1} = (-\Delta \delta_{ab} - (1/3) \partial_a \partial_b)^{-1}` on periodic `T^3`
+/// (zeroing `k = 0`).
+fn apply_flat_codazzi_preconditioner(
+    poisson: &PoissonSolver3D,
+    r: &[Vec<f64>; 3],
+) -> [Vec<f64>; 3] {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    let mut rx: Vec<Complex64> = r[0].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mut ry: Vec<Complex64> = r[1].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mut rz: Vec<Complex64> = r[2].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+
+    poisson.fft_3d_forward(&mut rx);
+    poisson.fft_3d_forward(&mut ry);
+    poisson.fft_3d_forward(&mut rz);
+
+    let dk = 2.0 * PI / poisson.box_size;
+    let half_n = n / 2;
+    let k_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            if n % 2 == 0 && i == half_n {
+                0.0
+            } else {
+                wave_index(i, n) * dk
+            }
+        })
+        .collect();
+
+    let plane = n * n;
+    rx.par_chunks_exact_mut(plane)
+        .zip(ry.par_chunks_exact_mut(plane))
+        .zip(rz.par_chunks_exact_mut(plane))
+        .enumerate()
+        .for_each(|(ix, ((plx, ply), plz))| {
+            let kx = k_1d[ix];
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let k2 = kx * kx + ky * ky + kz * kz;
+                    let idx = row + iz;
+                    if k2 <= 1e-30 {
+                        plx[idx] = Complex64::default();
+                        ply[idx] = Complex64::default();
+                        plz[idx] = Complex64::default();
+                        continue;
+                    }
+                    let inv_k2 = 1.0 / k2;
+                    let k_dot_r = plx[idx] * kx + ply[idx] * ky + plz[idx] * kz;
+                    let factor = 0.25 * inv_k2 * k_dot_r;
+                    plx[idx] = (plx[idx] - factor * kx) * inv_k2;
+                    ply[idx] = (ply[idx] - factor * ky) * inv_k2;
+                    plz[idx] = (plz[idx] - factor * kz) * inv_k2;
+                }
+            }
+        });
+
+    poisson.fft_3d_inverse(&mut rx);
+    poisson.fft_3d_inverse(&mut ry);
+    poisson.fft_3d_inverse(&mut rz);
+
+    let mut out = [Vec::with_capacity(n_tot), Vec::with_capacity(n_tot), Vec::with_capacity(n_tot)];
+    out[0] = rx.into_par_iter().map(|c| c.re).collect();
+    out[1] = ry.into_par_iter().map(|c| c.re).collect();
+    out[2] = rz.into_par_iter().map(|c| c.re).collect();
+    out
+}
+
+#[inline]
+fn vec3_dot(a: &[Vec<f64>; 3], b: &[Vec<f64>; 3]) -> f64 {
+    (0..3)
+        .map(|d| {
+            a[d].par_iter()
+                .zip(b[d].par_iter())
+                .map(|(&x, &y)| x * y)
+                .sum::<f64>()
+        })
+        .sum()
+}
+
+/// Solves the Buchert & Carfora (2008, Eqs. 47–48) elliptic Codazzi momentum-constraint equation
+/// via matrix-free Spectrally Preconditioned Conjugate Gradient (Task 9.4):
+///
+/// $$\left(\Delta\delta^a{}_b + \frac{1}{3}\nabla^a\nabla_b + R^a{}_b[\psi]\right) w^b = \frac{2}{3}\nabla_b\theta - \frac{8\pi G}{c^2} J_b$$
+///
+/// Optionally preserves the divergence-free transverse shear component `sigma_perp` measured on the
+/// Eulerian mesh (`sigma_flat - sigma_long_flat`) when reconstructing total `sigma2_total_gyr2`.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_codazzi_momentum_constraint(
+    poisson: &PoissonSolver3D,
+    psi6: &[f64],
+    theta_gyr1: &[f64],
+    momentum_source_8pig_j: Option<&[Vec<f64>; 3]>,
+    sigma_flat_components: Option<&[Vec<f64>; 6]>,
+    initial_w: Option<&[Vec<f64>; 3]>,
+    tol: f64,
+    max_iters: usize,
+) -> CodazziShearSolution {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    assert_eq!(psi6.len(), n_tot);
+    assert_eq!(theta_gyr1.len(), n_tot);
+
+    // 1. Build physical RHS: rhs_b = (2/3) d_b theta - (8*pi*G / c^2) J_b
+    let grad_theta = spectral_gradient(poisson, theta_gyr1);
+    let mut b_vec = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
+    let inv_n_tot = 1.0 / (n_tot as f64);
+
+    for d in 0..3 {
+        if let Some(j_src) = momentum_source_8pig_j {
+            b_vec[d]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, out)| {
+                    // SPD system is -d_a[psi^6 (L_flat w)^a_b] = -psi^6 * rhs_b
+                    let rhs_d = (2.0 / 3.0) * grad_theta[d][i] + j_src[d][i];
+                    *out = -psi6[i] * rhs_d;
+                });
+        } else {
+            b_vec[d]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, out)| {
+                    *out = -psi6[i] * ((2.0 / 3.0) * grad_theta[d][i]);
+                });
+        }
+        // Project onto zero-mean range of divergence operator on periodic T^3
+        let mean_d = b_vec[d].par_iter().sum::<f64>() * inv_n_tot;
+        b_vec[d].par_iter_mut().for_each(|v| *v -= mean_d);
+    }
+
+    let b_norm = vec3_dot(&b_vec, &b_vec).sqrt();
+    if b_norm < 1e-30 {
+        let zero_s = [
+            vec![0.0_f64; n_tot],
+            vec![0.0_f64; n_tot],
+            vec![0.0_f64; n_tot],
+            vec![0.0_f64; n_tot],
+            vec![0.0_f64; n_tot],
+            vec![0.0_f64; n_tot],
+        ];
+        return CodazziShearSolution {
+            w: [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]],
+            sigma_long_components: zero_s,
+            sigma2_long_gyr2: vec![0.0; n_tot],
+            sigma2_total_gyr2: vec![0.0; n_tot],
+            relative_residual: 0.0,
+            pcg_iters: 0,
+        };
+    }
+
+    // 2. Initialize w (or start from zero / warm start)
+    let mut w = if let Some(w0) = initial_w {
+        if w0[0].len() == n_tot {
+            [w0[0].clone(), w0[1].clone(), w0[2].clone()]
+        } else {
+            [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]]
+        }
+    } else {
+        [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]]
+    };
+
+    // r = b - B(w)
+    let mut r = if initial_w.is_some() {
+        let bw = apply_weighted_codazzi_spd(poisson, psi6, &w);
+        let mut r0 = [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]];
+        for d in 0..3 {
+            r0[d]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, rv)| *rv = b_vec[d][i] - bw[d][i]);
+        }
+        r0
+    } else {
+        [b_vec[0].clone(), b_vec[1].clone(), b_vec[2].clone()]
+    };
+
+    // Symmetric congruent spectral preconditioner: M^{-1}(r) = psi^{-3} M_flat^{-1} (psi^{-3} r)
+    // Strictly SPD in the Euclidean inner product and clusters eigenvalues tightly around 1.0
+    // even for large spatial variations in psi^6(x).
+    let inv_psi3: Vec<f64> = psi6
+        .par_iter()
+        .map(|&p6| 1.0 / p6.max(1e-12).sqrt())
+        .collect();
+    let apply_precond = |rin: &[Vec<f64>; 3]| -> [Vec<f64>; 3] {
+        let mut scaled = [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]];
+        for d in 0..3 {
+            scaled[d]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, s)| *s = inv_psi3[i] * rin[d][i]);
+        }
+        let mut mid = apply_flat_codazzi_preconditioner(poisson, &scaled);
+        for d in 0..3 {
+            mid[d]
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(i, m)| *m *= inv_psi3[i]);
+        }
+        mid
+    };
+
+    let mut z = apply_precond(&r);
+    let mut p = [z[0].clone(), z[1].clone(), z[2].clone()];
+    let mut rz_old = vec3_dot(&r, &z);
+    let mut rel_res = vec3_dot(&r, &r).sqrt() / b_norm;
+    let mut pcg_iters = 0usize;
+
+    for iter in 0..max_iters.max(1) {
+        if rel_res <= tol {
+            break;
+        }
+        let ap = apply_weighted_codazzi_spd(poisson, psi6, &p);
+        let pap = vec3_dot(&p, &ap);
+        if pap <= 1e-35 {
+            break;
+        }
+        let alpha = rz_old / pap;
+        for d in 0..3 {
+            w[d].par_iter_mut()
+                .zip(p[d].par_iter())
+                .for_each(|(wi, &pi)| *wi += alpha * pi);
+            r[d].par_iter_mut()
+                .zip(ap[d].par_iter())
+                .for_each(|(ri, &api)| *ri -= alpha * api);
+        }
+        pcg_iters = iter + 1;
+        rel_res = vec3_dot(&r, &r).sqrt() / b_norm;
+        if rel_res <= tol {
+            break;
+        }
+
+        z = apply_precond(&r);
+        let rz_new = vec3_dot(&r, &z);
+        let beta = rz_new / rz_old.max(1e-35);
+        for d in 0..3 {
+            p[d].par_iter_mut()
+                .zip(z[d].par_iter())
+                .for_each(|(pi, &zi)| *pi = zi + beta * *pi);
+        }
+        rz_old = rz_new;
+    }
+
+    // Zero mean of w (conformal Killing translation gauge)
+    for d in 0..3 {
+        let mw = w[d].par_iter().sum::<f64>() * inv_n_tot;
+        w[d].par_iter_mut().for_each(|v| *v -= mw);
+    }
+
+    let sigma_long = eval_conformal_killing_shear(poisson, &w);
+    let sigma2_long_gyr2: Vec<f64> = (0..n_tot)
+        .into_par_iter()
+        .map(|i| {
+            let xx = sigma_long[0][i];
+            let xy = sigma_long[1][i];
+            let xz = sigma_long[2][i];
+            let yy = sigma_long[3][i];
+            let yz = sigma_long[4][i];
+            let zz = sigma_long[5][i];
+            0.5 * (xx * xx + yy * yy + zz * zz + 2.0 * (xy * xy + xz * xz + yz * yz))
+        })
+        .collect();
+
+    // If full Eulerian shear tensor is provided, isolate its flat transverse component
+    // sigma_perp = sigma_flat - L_flat(w_flat) and combine with Ricci-coupled sigma_long
+    // so vortical/multi-stream transverse shear is preserved alongside longitudinal Ricci shear.
+    let sigma2_total_gyr2 = if let Some(s_flat) = sigma_flat_components {
+        let mut flat_rhs = [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]];
+        for d in 0..3 {
+            if let Some(j_src) = momentum_source_8pig_j {
+                flat_rhs[d]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(i, out)| *out = -((2.0 / 3.0) * grad_theta[d][i] + j_src[d][i]));
+            } else {
+                flat_rhs[d]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(i, out)| *out = -(2.0 / 3.0) * grad_theta[d][i]);
+            }
+        }
+        let w_flat = apply_flat_codazzi_preconditioner(poisson, &flat_rhs);
+        let s_long_flat = eval_conformal_killing_shear(poisson, &w_flat);
+        (0..n_tot)
+            .into_par_iter()
+            .map(|i| {
+                let xx = sigma_long[0][i] + (s_flat[0][i] - s_long_flat[0][i]);
+                let xy = sigma_long[1][i] + (s_flat[1][i] - s_long_flat[1][i]);
+                let xz = sigma_long[2][i] + (s_flat[2][i] - s_long_flat[2][i]);
+                let yy = sigma_long[3][i] + (s_flat[3][i] - s_long_flat[3][i]);
+                let yz = sigma_long[4][i] + (s_flat[4][i] - s_long_flat[4][i]);
+                let zz = sigma_long[5][i] + (s_flat[5][i] - s_long_flat[5][i]);
+                0.5 * (xx * xx + yy * yy + zz * zz + 2.0 * (xy * xy + xz * xz + yz * yz))
+            })
+            .collect()
+    } else {
+        sigma2_long_gyr2.clone()
+    };
+
+    CodazziShearSolution {
+        w,
+        sigma_long_components: sigma_long,
+        sigma2_long_gyr2,
+        sigma2_total_gyr2,
+        relative_residual: rel_res,
+        pcg_iters,
+    }
+}
+
+/// Evaluates discrete Buchert & Carfora (2002, 2003) volume-matching / Ricci-flow dressing
+/// diagnostics on the current 3D mesh state (Task 9.5).
+pub fn compute_ricci_flow_dressing_diagnostics(
+    psi6: &[f64],
+    rho_grid: &[f64],
+    ricci_geom_mpc2: &[f64],
+    box_size: f64,
+    om_m_bare: f64,
+) -> RicciFlowDressingDiagnostics {
+    let n_tot = psi6.len();
+    if n_tot == 0 || rho_grid.len() != n_tot {
+        return RicciFlowDressingDiagnostics::default();
+    }
+    let rho_mean = (rho_grid.par_iter().sum::<f64>() / (n_tot as f64)).max(1e-30);
+    let mut sum_p6 = 0.0_f64;
+    let mut sum_p6_void = 0.0_f64;
+    let mut cnt_void = 0usize;
+    let mut sum_p6_halo = 0.0_f64;
+    let mut cnt_halo = 0usize;
+    let mut sum_r_geom_p6 = 0.0_f64;
+
+    for i in 0..n_tot {
+        let p6 = psi6[i];
+        sum_p6 += p6;
+        if i < ricci_geom_mpc2.len() {
+            sum_r_geom_p6 += p6 * ricci_geom_mpc2[i];
+        }
+        if rho_grid[i] < rho_mean {
+            sum_p6_void += p6;
+            cnt_void += 1;
+        } else {
+            sum_p6_halo += p6;
+            cnt_halo += 1;
+        }
+    }
+
+    let nu_global = sum_p6 / (n_tot as f64);
+    let nu_voids = if cnt_void > 0 {
+        sum_p6_void / (cnt_void as f64)
+    } else {
+        nu_global
+    };
+    let nu_halos = if cnt_halo > 0 {
+        sum_p6_halo / (cnt_halo as f64)
+    } else {
+        nu_global
+    };
+    let om_m_dressed = om_m_bare / nu_global.max(1e-12);
+    let delta_om_r_bc = om_m_bare - om_m_dressed;
+
+    // Effective sphere radius of the periodic box: (4*pi/3) R_eff^3 = L^3
+    let r_eff = ((3.0 / (4.0 * PI)) * box_size.powi(3)).cbrt();
+    let mean_r_geom = sum_r_geom_p6 / sum_p6.max(1e-30);
+    let geodesic_ball_volume_excess = -(1.0 / 30.0) * mean_r_geom * r_eff * r_eff;
+
+    RicciFlowDressingDiagnostics {
+        nu_global,
+        nu_voids,
+        nu_halos,
+        om_m_bare,
+        om_m_dressed,
+        delta_om_r_bc,
+        geodesic_ball_volume_excess,
+    }
+}
+
+/// Solves the complete Stage 9 local curvature problem at the current `TetPM` state according to
+/// the active `CurvatureCouplingTier` (Tier 1: Lichnerowicz only; Tier 2/3: coupled `(\psi, w)`
+/// Hamiltonian–Codazzi constraint loop with residual `< 1e-8`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_stage9_curvature_state(
+    poisson: &PoissonSolver3D,
+    pos: &[[f64; 3]],
+    vel: &[[f64; 3]],
+    rho_grid: &[f64],
+    a_d: f64,
+    h_d_inv_gyr: f64,
+    om_m_bare: f64,
+    tier: CurvatureCouplingTier,
+    slicing: HamiltonianSlicing,
+    prev_psi: Option<&[f64]>,
+) -> CurvatureFieldState {
+    let n_tot = poisson.n_grid * poisson.n_grid * poisson.n_grid;
+    let kin = compute_eulerian_kinematics_on_mesh(poisson, pos, vel, rho_grid, a_d, h_d_inv_gyr);
+    let (sixteen_pi_g_rho, _) = compute_16pi_g_rho_gyr2(rho_grid, a_d, poisson.units);
+
+    let tol_inner = 1e-10;
+    let tol_coupled = 1e-8;
+
+    let mut lich = solve_lichnerowicz_hamiltonian(
+        poisson,
+        rho_grid,
+        &kin.theta_gyr1,
+        &kin.sigma2_flat_gyr2,
+        a_d,
+        slicing,
+        prev_psi,
+        tol_inner,
+    );
+
+    let mut codazzi_sigma2_grid = kin.sigma2_flat_gyr2.clone();
+    let mut delta_sigma2_grid = vec![0.0_f64; n_tot];
+    let mut coupled_iters = 1usize;
+    let mut coupled_residual = lich.relative_residual;
+
+    if tier.has_codazzi() {
+        let mut prev_w: Option<[Vec<f64>; 3]> = None;
+        for outer in 0..8 {
+            let cod = solve_codazzi_momentum_constraint(
+                poisson,
+                &lich.psi6,
+                &kin.theta_gyr1,
+                Some(&kin.momentum_source_8pig_j),
+                Some(&kin.sigma_flat_components),
+                prev_w.as_ref(),
+                tol_inner,
+                32,
+            );
+            let next_lich = solve_lichnerowicz_hamiltonian(
+                poisson,
+                rho_grid,
+                &kin.theta_gyr1,
+                &cod.sigma2_total_gyr2,
+                a_d,
+                slicing,
+                Some(&lich.psi),
+                tol_inner,
+            );
+
+            let psi_diff = next_lich
+                .psi
+                .par_iter()
+                .zip(lich.psi.par_iter())
+                .map(|(&a, &b)| (a - b).abs())
+                .reduce(|| 0.0, f64::max);
+
+            coupled_iters = outer + 1;
+            coupled_residual = next_lich
+                .relative_residual
+                .max(cod.relative_residual)
+                .max(psi_diff);
+
+            lich = next_lich;
+            codazzi_sigma2_grid = cod.sigma2_total_gyr2;
+            prev_w = Some(cod.w);
+
+            if coupled_residual < tol_coupled {
+                break;
+            }
+        }
+
+        delta_sigma2_grid = codazzi_sigma2_grid
+            .par_iter()
+            .zip(kin.sigma2_flat_gyr2.par_iter())
+            .map(|(&sc, &sf)| sc - sf)
+            .collect();
+    }
+
+    // Compute Buchert & Carfora (2008) diagnostics & correlation lengths
+    let sum_p6: f64 = lich.psi6.par_iter().sum();
+    let inv_sum_p6 = 1.0 / sum_p6.max(1e-30);
+    let mean_psi6_minus_1 = sum_p6 / (n_tot as f64) - 1.0;
+    let max_abs_psi6_minus_1 = lich
+        .psi6
+        .par_iter()
+        .map(|&p6| (p6 - 1.0).abs())
+        .reduce(|| 0.0, f64::max);
+
+    let mean_ricci_riem_gyr2 = lich
+        .psi6
+        .par_iter()
+        .zip(lich.ricci_gyr2.par_iter())
+        .map(|(&p6, &r)| p6 * r)
+        .sum::<f64>()
+        * inv_sum_p6;
+
+    let rms_ricci_gyr2 = (lich
+        .psi6
+        .par_iter()
+        .zip(lich.ricci_gyr2.par_iter())
+        .map(|(&p6, &r)| {
+            let d = r - mean_ricci_riem_gyr2;
+            p6 * d * d
+        })
+        .sum::<f64>()
+        * inv_sum_p6)
+        .sqrt();
+
+    let mean_sigma2_codazzi_gyr2 = lich
+        .psi6
+        .par_iter()
+        .zip(codazzi_sigma2_grid.par_iter())
+        .map(|(&p6, &s2)| p6 * s2)
+        .sum::<f64>()
+        * inv_sum_p6;
+
+    let mean_delta_sigma2_gyr2 = lich
+        .psi6
+        .par_iter()
+        .zip(delta_sigma2_grid.par_iter())
+        .map(|(&p6, &ds2)| p6 * ds2)
+        .sum::<f64>()
+        * inv_sum_p6;
+
+    // Correlation lengths L_{nabla theta, nabla theta}, L_{delta H_E}, and L_sigma (B&C08)
+    let grad_theta_pec = spectral_gradient(poisson, &kin.theta_pec_gyr1);
+    let theta_pec_sq: f64 = kin.theta_pec_gyr1.par_iter().map(|&t| t * t).sum();
+    let grad_theta_sq: f64 = (0..n_tot)
+        .into_par_iter()
+        .map(|i| {
+            grad_theta_pec[0][i].powi(2)
+                + grad_theta_pec[1][i].powi(2)
+                + grad_theta_pec[2][i].powi(2)
+        })
+        .sum();
+    let l_grad_theta_mpc = if grad_theta_sq > 1e-30 {
+        (theta_pec_sq / grad_theta_sq).sqrt()
+    } else {
+        poisson.box_size
+    };
+
+    // Local Hubble fluctuation delta H_E = theta_pec / 3 (Eulerian) -> L_{delta H_E}
+    // For curved metric, include conformal Hubble contrast weighted by psi^2:
+    let delta_h_field: Vec<f64> = kin
+        .theta_pec_gyr1
+        .par_iter()
+        .zip(lich.psi.par_iter())
+        .map(|(&tp, &p)| (tp / 3.0) / (p * p).max(1e-6))
+        .collect();
+    let dh_mean = delta_h_field.par_iter().sum::<f64>() / (n_tot as f64);
+    let grad_dh = spectral_gradient(poisson, &delta_h_field);
+    let dh_var: f64 = delta_h_field.par_iter().map(|&v| (v - dh_mean).powi(2)).sum();
+    let grad_dh_sq: f64 = (0..n_tot)
+        .into_par_iter()
+        .map(|i| grad_dh[0][i].powi(2) + grad_dh[1][i].powi(2) + grad_dh[2][i].powi(2))
+        .sum();
+    let l_delta_h_mpc = if grad_dh_sq > 1e-30 {
+        (dh_var / grad_dh_sq).sqrt()
+    } else {
+        poisson.box_size
+    };
+
+    let sigma_amp: Vec<f64> = codazzi_sigma2_grid.par_iter().map(|&s2| s2.max(0.0).sqrt()).collect();
+    let s_mean = sigma_amp.par_iter().sum::<f64>() / (n_tot as f64);
+    let grad_s = spectral_gradient(poisson, &sigma_amp);
+    let s_var: f64 = sigma_amp.par_iter().map(|&v| (v - s_mean).powi(2)).sum();
+    let grad_s_sq: f64 = (0..n_tot)
+        .into_par_iter()
+        .map(|i| grad_s[0][i].powi(2) + grad_s[1][i].powi(2) + grad_s[2][i].powi(2))
+        .sum();
+    let l_sigma_mpc = if grad_s_sq > 1e-30 {
+        (s_var / grad_s_sq).sqrt()
+    } else {
+        poisson.box_size
+    };
+
+    // Riemannian Hamiltonian closure residual on T^3 (accounting for homogeneous zero-mode R_0)
+    let r0_gyr2 = 8.0 * C2_MPC2_PER_GYR2 * lich.absorbed_zero_mode / a_d.max(1e-8).powi(2);
+    let ham_res_abs = (0..n_tot)
+        .into_par_iter()
+        .map(|i| {
+            let p6 = lich.psi6[i];
+            let r_eff = lich.ricci_gyr2[i] + r0_gyr2 / lich.psi[i].powi(5).max(1e-12);
+            let lhs = match slicing {
+                HamiltonianSlicing::SynchronousComoving => {
+                    r_eff + (2.0 / 3.0) * kin.theta_gyr1[i].powi(2) - 2.0 * codazzi_sigma2_grid[i]
+                        - sixteen_pi_g_rho[i]
+                }
+                HamiltonianSlicing::ConformalNewtonian => r_eff - sixteen_pi_g_rho[i],
+            };
+            p6 * lhs
+        })
+        .sum::<f64>()
+        .abs()
+        * inv_sum_p6;
+    let hamiltonian_closure_residual = ham_res_abs / (6.0 * h_d_inv_gyr * h_d_inv_gyr).max(1e-30);
+
+    let dressing = compute_ricci_flow_dressing_diagnostics(
+        &lich.psi6,
+        rho_grid,
+        &lich.ricci_geom_mpc2,
+        poisson.box_size,
+        om_m_bare,
+    );
+
+    let diagnostics = BuchertCarforaDiagnostics {
+        mean_psi6_minus_1,
+        max_abs_psi6_minus_1,
+        mean_ricci_riem_gyr2,
+        rms_ricci_gyr2,
+        l_grad_theta_mpc,
+        l_delta_h_mpc,
+        l_sigma_mpc,
+        hamiltonian_closure_residual,
+        mean_sigma2_codazzi_gyr2,
+        mean_delta_sigma2_gyr2,
+        coupled_iters,
+        coupled_residual,
+    };
+
+    CurvatureFieldState {
+        tier,
+        slicing,
+        psi_grid: lich.psi,
+        psi6_grid: lich.psi6,
+        grad_psi: lich.grad_psi,
+        ricci_gyr2_grid: lich.ricci_gyr2,
+        codazzi_sigma2_grid,
+        delta_sigma2_grid,
+        diagnostics,
+        dressing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lichnerowicz_nonlinear_manufactured_solution_to_machine_precision() {
+        let n = 16usize;
+        let box_size = 64.0_f64;
+        let k = 2.0 * PI / box_size;
+        let a_d = 0.5_f64;
+        let eps = 0.12_f64; // Strongly nonlinear: psi^5 varies by >75% across the torus!
+
+        let poisson = PoissonSolver3D::new(n, box_size, GravityUnits::default());
+        let n_tot = n * n * n;
+        let dx = box_size / (n as f64);
+
+        let mut psi_exact = vec![0.0_f64; n_tot];
+        let mut lap_exact = vec![0.0_f64; n_tot];
+        let mut source_s = vec![0.0_f64; n_tot];
+
+        for ix in 0..n {
+            let x = (ix as f64) * dx;
+            for iy in 0..n {
+                let y = (iy as f64) * dx;
+                for iz in 0..n {
+                    let z = (iz as f64) * dx;
+                    let idx = idx3d(ix, iy, iz, n);
+                    let f = (k * x).cos() * (k * y).cos() * (k * z).cos();
+                    let p = 1.0 + eps * f;
+                    let lp = -3.0 * k * k * eps * f;
+                    psi_exact[idx] = p;
+                    lap_exact[idx] = lp;
+                    // Exact PDE: nabla^2 psi + psi^5 S = 0  =>  S = -lap_exact / p^5
+                    source_s[idx] = -lp / p.powi(5);
+                }
+            }
+        }
+
+        let sol = solve_lichnerowicz_from_source(&poisson, &source_s, a_d, None, 1e-12, 12);
+        assert!(
+            sol.relative_residual < 1e-11,
+            "Lichnerowicz residual too large: {:.3e}",
+            sol.relative_residual
+        );
+        assert!(
+            sol.absorbed_zero_mode.abs() < 1e-12,
+            "Manufactured zero-integral source had non-zero absorbed mode: {:.3e}",
+            sol.absorbed_zero_mode
+        );
+
+        let max_psi_err = sol
+            .psi
+            .iter()
+            .zip(psi_exact.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_psi_err < 1e-10,
+            "Nonlinear Lichnerowicz psi error too large: {:.3e}",
+            max_psi_err
+        );
+
+        // Verify local 3-Ricci scalar R = -8 a^-2 psi^-5 nabla^2 psi = +8 a^-2 S
+        let max_ricci_err = sol
+            .ricci_geom_mpc2
+            .iter()
+            .zip(source_s.iter())
+            .map(|(&r, &s)| (r - 8.0 * s / (a_d * a_d)).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_ricci_err < 1e-10,
+            "Ricci scalar mismatch: {:.3e}",
+            max_ricci_err
+        );
+    }
+
+    #[test]
+    fn test_conformal_ricci_tensor_exact_trace_and_analytic_components() {
+        let n = 16usize;
+        let box_size = 50.0_f64;
+        let k = 2.0 * PI / box_size;
+        let a_d = 0.4_f64;
+        let poisson = PoissonSolver3D::new(n, box_size, GravityUnits::default());
+        let n_tot = n * n * n;
+        let dx = box_size / (n as f64);
+
+        // Non-separable 3D conformal factor with non-zero mixed Hessian terms
+        let mut psi = vec![0.0_f64; n_tot];
+        for ix in 0..n {
+            let x = (ix as f64) * dx;
+            for iy in 0..n {
+                let y = (iy as f64) * dx;
+                for iz in 0..n {
+                    let z = (iz as f64) * dx;
+                    psi[idx3d(ix, iy, iz, n)] = 1.0
+                        + 0.05 * (k * x + k * y).cos()
+                        + 0.04 * (k * y - k * z).sin()
+                        + 0.03 * (2.0 * k * z + k * x).cos();
+                }
+            }
+        }
+
+        let ricci = compute_conformal_ricci_tensor(&poisson, &psi, a_d);
+        assert!(
+            ricci.max_trace_err_mpc2 < 1e-12,
+            "g^{{ij}} R_ij != R_scalar: max_err = {:.3e}",
+            ricci.max_trace_err_mpc2
+        );
+
+        // Verify exact analytic off-diagonal R_xy at an arbitrary interior point
+        let ix = 3usize;
+        let iy = 5usize;
+        let iz = 7usize;
+        let x = (ix as f64) * dx;
+        let y = (iy as f64) * dx;
+        let z = (iz as f64) * dx;
+        let p = 1.0
+            + 0.05 * (k * x + k * y).cos()
+            + 0.04 * (k * y - k * z).sin()
+            + 0.03 * (2.0 * k * z + k * x).cos();
+        let px = -0.05 * k * (k * x + k * y).sin() - 0.03 * k * (2.0 * k * z + k * x).sin();
+        let py = -0.05 * k * (k * x + k * y).sin() + 0.04 * k * (k * y - k * z).cos();
+        let pxy = -0.05 * k * k * (k * x + k * y).cos();
+        let rxy_exact = -2.0 * pxy / p + 6.0 * px * py / (p * p);
+        let rxy_num = ricci.r_xy[idx3d(ix, iy, iz, n)];
+        assert!(
+            (rxy_num - rxy_exact).abs() < 1e-11,
+            "R_xy mismatch: num={:.6e} vs exact={:.6e}",
+            rxy_num,
+            rxy_exact
+        );
+    }
+
+    #[test]
+    fn test_codazzi_explicit_ricci_operator_matches_conformal_divergence_and_pcg_converges() {
+        let n = 16usize;
+        let box_size = 40.0_f64;
+        let k = 2.0 * PI / box_size;
+        let a_d = 1.0_f64;
+        let poisson = PoissonSolver3D::new(n, box_size, GravityUnits::default());
+        let n_tot = n * n * n;
+        let dx = box_size / (n as f64);
+
+        // Smooth curved metric psi(x) and smooth vector field w(x) (low modes to avoid aliasing)
+        let mut psi = vec![0.0_f64; n_tot];
+        let mut w_true = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
+        let mut theta = vec![0.0_f64; n_tot];
+        for ix in 0..n {
+            let x = (ix as f64) * dx;
+            for iy in 0..n {
+                let y = (iy as f64) * dx;
+                for iz in 0..n {
+                    let z = (iz as f64) * dx;
+                    let idx = idx3d(ix, iy, iz, n);
+                    psi[idx] = 1.0 + 0.04 * (k * x).cos() - 0.03 * (k * y).sin() + 0.02 * (k * z).cos();
+                    w_true[0][idx] = 0.5 * (k * x).sin() + 0.2 * (k * y).cos();
+                    w_true[1][idx] = -0.4 * (k * y).cos() + 0.3 * (k * z).sin();
+                    w_true[2][idx] = 0.3 * (k * z).sin() - 0.25 * (k * x).cos();
+                    theta[idx] = 0.2
+                        + 0.05 * (k * x).cos() * (k * y).cos()
+                        + 0.03 * (k * z).sin();
+                }
+            }
+        }
+        let psi6: Vec<f64> = psi.iter().map(|&p| p.powi(6)).collect();
+        let ricci = compute_conformal_ricci_tensor(&poisson, &psi, a_d);
+
+        // 1. Verify exact B&C08 Eq. 47 identity:
+        //    (tilde_Delta + 1/3 nabla nabla + tilde_R[psi]) w == psi^-6 d_a [psi^6 L_flat(w)]
+        let op_explicit = apply_codazzi_operator_explicit_ricci(&poisson, &psi, &ricci, &w_true);
+        let op_spd = apply_weighted_codazzi_spd(&poisson, &psi6, &w_true);
+
+        let mut max_op_err = 0.0_f64;
+        let mut max_op_norm = 0.0_f64;
+        for d in 0..3 {
+            for i in 0..n_tot {
+                let op_div = -op_spd[d][i] / psi6[i];
+                max_op_err = max_op_err.max((op_explicit[d][i] - op_div).abs());
+                max_op_norm = max_op_norm.max(op_div.abs());
+            }
+        }
+        assert!(
+            max_op_err / max_op_norm.max(1e-12) < 1e-6,
+            "Explicit Ricci Codazzi operator disagreed with conformal-divergence form: rel_err={:.3e}",
+            max_op_err / max_op_norm.max(1e-12)
+        );
+
+        // 2. Verify spectrally preconditioned PCG converges to < 1e-10 in <= 12 iterations
+        let sol = solve_codazzi_momentum_constraint(
+            &poisson,
+            &psi6,
+            &theta,
+            None,
+            None,
+            None,
+            1e-10,
+            25,
+        );
+        assert!(
+            sol.relative_residual < 1e-10,
+            "Codazzi PCG failed to reach 1e-10: {:.3e}",
+            sol.relative_residual
+        );
+        assert!(
+            sol.pcg_iters <= 12,
+            "Expected fast spectral PCG convergence (<=12 iters), took {}",
+            sol.pcg_iters
+        );
+        assert!(sol.sigma2_long_gyr2.iter().all(|&v| v.is_finite() && v >= 0.0));
+
+        // 3. Verify exact flat-limit 1D plane wave identity: 2 * sigma^2 == (2/3) * theta_pec^2
+        let ones = vec![1.0_f64; n_tot];
+        let mut theta_1d = vec![0.0_f64; n_tot];
+        for ix in 0..n {
+            let x = (ix as f64) * dx;
+            let val = 0.08 * (k * x).cos();
+            for iy in 0..n {
+                for iz in 0..n {
+                    theta_1d[idx3d(ix, iy, iz, n)] = val;
+                }
+            }
+        }
+        let sol_1d = solve_codazzi_momentum_constraint(
+            &poisson,
+            &ones,
+            &theta_1d,
+            None,
+            None,
+            None,
+            1e-12,
+            10,
+        );
+        assert!(sol_1d.pcg_iters <= 2, "Flat-space preconditioner must be exact in 1-2 iters");
+        for i in 0..n_tot {
+            let q_1d = (2.0 / 3.0) * theta_1d[i].powi(2) - 2.0 * sol_1d.sigma2_long_gyr2[i];
+            assert!(
+                q_1d.abs() < 1e-12,
+                "1D flat Codazzi backreaction must vanish identically, got {:.3e}",
+                q_1d
+            );
+        }
+    }
+
+    #[test]
+    fn test_coupled_hamiltonian_codazzi_loop_and_bc08_diagnostics() {
+        let n = 16usize;
+        let box_size = 100.0_f64;
+        let k = 2.0 * PI / box_size;
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+        let a_d = 0.25_f64;
+        let h_d = h0 / a_d.powf(1.5);
+        let dx = box_size / (n as f64);
+
+        let poisson = PoissonSolver3D::new(
+            n,
+            box_size,
+            GravityUnits::Cosmological {
+                h0_inv_gyr: h0,
+                omega_m: 1.0,
+            },
+        );
+        let n_tot = n * n * n;
+        let mut pos = Vec::with_capacity(n_tot);
+        let mut vel = Vec::with_capacity(n_tot);
+        let mut rho = vec![0.0_f64; n_tot];
+
+        let amp = 0.15_f64;
+        let u_prefac = h_d * a_d * a_d * amp / k;
+        for ix in 0..n {
+            let x = (ix as f64) * dx;
+            for iy in 0..n {
+                let y = (iy as f64) * dx;
+                for iz in 0..n {
+                    let z = (iz as f64) * dx;
+                    let idx = idx3d(ix, iy, iz, n);
+                    pos.push([x, y, z]);
+                    // Growing-mode 3D sinusoidal velocity + density
+                    vel.push([
+                        -u_prefac * (k * x).sin(),
+                        -0.8 * u_prefac * (k * y).sin(),
+                        -0.6 * u_prefac * (k * z).sin(),
+                    ]);
+                    rho[idx] = 1.0 + amp * ((k * x).cos() + 0.8 * (k * y).cos() + 0.6 * (k * z).cos());
+                }
+            }
+        }
+
+        let state = solve_stage9_curvature_state(
+            &poisson,
+            &pos,
+            &vel,
+            &rho,
+            a_d,
+            h_d,
+            1.0,
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+            None,
+        );
+
+        assert!(
+            state.diagnostics.coupled_residual < 1e-8,
+            "Coupled (psi, w) residual too large: {:.3e}",
+            state.diagnostics.coupled_residual
+        );
+        assert!(
+            state.diagnostics.hamiltonian_closure_residual < 1e-8,
+            "B&C08 Riemannian Hamiltonian closure violated: {:.3e}",
+            state.diagnostics.hamiltonian_closure_residual
+        );
+        assert!(
+            state.diagnostics.max_abs_psi6_minus_1 > 0.0
+                && state.diagnostics.max_abs_psi6_minus_1 < 1e-2
+        );
+        // Verify correlation lengths are physical and match 1/k ~ 15.9 Mpc for single mode
+        let inv_k = 1.0 / k;
+        assert!(
+            (state.diagnostics.l_grad_theta_mpc - inv_k).abs() / inv_k < 0.05,
+            "L_grad_theta ({:.2}) should match 1/k ({:.2})",
+            state.diagnostics.l_grad_theta_mpc,
+            inv_k
+        );
+        assert!(
+            (state.diagnostics.l_delta_h_mpc - inv_k).abs() / inv_k < 0.05,
+            "L_delta_H ({:.2}) should match 1/k ({:.2})",
+            state.diagnostics.l_delta_h_mpc,
+            inv_k
+        );
+        // Verify B&C02/03 Ricci-flow dressing diagnostics
+        assert!(state.dressing.nu_global > 0.99 && state.dressing.nu_global < 1.01);
+        assert!(state.dressing.nu_halos > state.dressing.nu_voids);
+    }
+}

@@ -13,9 +13,11 @@ use phase_scalav::benchmarks::{
     run_benchmark_szekeres2_zeldovich, run_benchmark_tophat, run_benchmark_wiegand_buchert_2010,
     run_benchmark_zeldovich,
 };
+use phase_scalav::curvature::{CurvatureCouplingTier, HamiltonianSlicing};
 use phase_scalav::deposit::generate_kuhn_mesh;
 use phase_scalav::hybrid::{
-    BackreactionEstimator, BackreactionSource, DomainEvolutionMode, HybridSnapConfig, ZSwitchSpec,
+    BackreactionEstimator, BackreactionSource, DomainEvolutionMode, HybridSnapConfig,
+    VirialLatchMode, ZSwitchSpec,
 };
 use phase_scalav::inhomog::run_vqza;
 use phase_scalav::integrator::{CosmologyMode, TetPmSimulation};
@@ -1617,6 +1619,46 @@ impl From<CliEvolutionMode> for DomainEvolutionMode {
     }
 }
 
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliCurvatureTier {
+    /// Flat Euclidean T^3 TetPM (v0.10.2 baseline)
+    None,
+    /// Tier 1: Nonlinear Lichnerowicz constraint + Riemannian psi^6 Kuhn-Stokes volume weighting
+    Tier1,
+    /// Tier 2: Tier 1 + analytic conformal 3-Ricci tensor R_ij[psi] + coupled Codazzi shear solver
+    Tier2,
+    /// Tier 3: Tier 2 + conservative CFC geodesic Kick-Drift-Kick stepping & Ricci-flow diagnostics
+    Tier3,
+}
+
+impl From<CliCurvatureTier> for CurvatureCouplingTier {
+    fn from(val: CliCurvatureTier) -> Self {
+        match val {
+            CliCurvatureTier::None => CurvatureCouplingTier::None,
+            CliCurvatureTier::Tier1 => CurvatureCouplingTier::Tier1Riemannian,
+            CliCurvatureTier::Tier2 => CurvatureCouplingTier::Tier2Codazzi,
+            CliCurvatureTier::Tier3 => CurvatureCouplingTier::Tier3CfcGeodesic,
+        }
+    }
+}
+
+#[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+enum CliHamiltonianSlicing {
+    /// Full Buchert & Carfora (2008) synchronous/comoving source: 16*pi*G*rho - 2/3*theta^2 + 2*sigma^2
+    Synchronous,
+    /// Zero-shear conformal Newtonian gauge source: 16*pi*G*(rho - <rho>) (matches FLRWSolver weak-field)
+    Newtonian,
+}
+
+impl From<CliHamiltonianSlicing> for HamiltonianSlicing {
+    fn from(val: CliHamiltonianSlicing) -> Self {
+        match val {
+            CliHamiltonianSlicing::Synchronous => HamiltonianSlicing::SynchronousComoving,
+            CliHamiltonianSlicing::Newtonian => HamiltonianSlicing::ConformalNewtonian,
+        }
+    }
+}
+
 #[derive(Args, Debug, Clone)]
 struct SnapCliArgs {
     /// Save lightweight HDF5 restart checkpoint every N steps (0 = disabled)
@@ -1679,6 +1721,22 @@ struct SnapCliArgs {
     /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source (`true` / `false`, default: `false`)
     #[arg(long = "local-curv-poisson", default_value_t = false, action = clap::ArgAction::Set)]
     local_curv_poisson: bool,
+
+    /// Stage 9 Buchert & Carfora (2008) local 3-Ricci curvature coupling tier (`none`, `tier1`, `tier2`, `tier3`)
+    #[arg(long = "curvature-tier", value_enum, default_value_t = CliCurvatureTier::None)]
+    curvature_tier: CliCurvatureTier,
+
+    /// Stage 9 GR Hamiltonian constraint slicing (`synchronous` or `newtonian`)
+    #[arg(long = "hamiltonian-slicing", value_enum, default_value_t = CliHamiltonianSlicing::Synchronous)]
+    hamiltonian_slicing: CliHamiltonianSlicing,
+
+    /// Stage 9 Task 9.2: allow re-expanding unbound proto-voids to un-latch from the TetpmDirect virial branch
+    #[arg(long = "reversible-virial-latch", default_value_t = false)]
+    reversible_virial_latch: bool,
+
+    /// Stage 9 Task 9.6: enable Stokes-preserving late-time hierarchical domain merging for bound groups at z < 2
+    #[arg(long = "hierarchical-merge", default_value_t = false)]
+    hierarchical_merge: bool,
 }
 
 impl SnapCliArgs {
@@ -1708,6 +1766,14 @@ impl SnapCliArgs {
             backreaction_source: self.backreaction_source,
             backreaction_estimator: self.backreaction_estimator.into(),
             local_curv_poisson: self.local_curv_poisson,
+            curvature_tier: self.curvature_tier.into(),
+            hamiltonian_slicing: self.hamiltonian_slicing.into(),
+            virial_latch_mode: if self.reversible_virial_latch {
+                VirialLatchMode::ReversibleRiemannianDispersion
+            } else {
+                VirialLatchMode::Irreversible
+            },
+            hierarchical_merge: self.hierarchical_merge,
         }
     }
 }
@@ -2667,6 +2733,39 @@ mod cli_tests {
                 assert_eq!(cfg.evolution_mode, DomainEvolutionMode::TetpmDirect);
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::Backreaction);
                 assert!(!cfg.local_curv_poisson);
+            }
+            other => panic!("Expected Run command, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_stage9_curvature_cli_flags() {
+        let parsed = parse(&[
+            "phase-scalav",
+            "run",
+            "/tmp/ic",
+            "/tmp/out",
+            "run_stage9",
+            "--cosmology",
+            "backreaction",
+            "--curvature-tier",
+            "tier3",
+            "--hamiltonian-slicing",
+            "newtonian",
+            "--reversible-virial-latch",
+            "--hierarchical-merge",
+        ])
+        .expect("Expected Stage 9 flags to parse");
+        match parsed.command {
+            Commands::Run { snap, .. } => {
+                let cfg = snap.to_config();
+                assert_eq!(cfg.curvature_tier, CurvatureCouplingTier::Tier3CfcGeodesic);
+                assert_eq!(cfg.hamiltonian_slicing, HamiltonianSlicing::ConformalNewtonian);
+                assert_eq!(
+                    cfg.virial_latch_mode,
+                    VirialLatchMode::ReversibleRiemannianDispersion
+                );
+                assert!(cfg.hierarchical_merge);
             }
             other => panic!("Expected Run command, got {:?}", other),
         }

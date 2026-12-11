@@ -115,3 +115,42 @@ Establish maintainable inline and standalone documentation for `phase-scalav` as
 - [ ] **8.1 Comprehensive `rustdoc` inline & module documentation**: document public and internal structs, functions, physical units (supercomoving `a^2 dx/dt` vs physical $\mathrm{Gyr}^{-1}$ / $\mathrm{km\,s^{-1}}$), and invariants across all modules in `src/` (`lib.rs`, `kuhn.rs`, `sheet.rs`, `deposit.rs`, `apsd.rs`, `poisson.rs`, `integrator.rs`, `boundary.rs`, `watershed.rs`, `rza.rs`, `hybrid.rs`, `snapshot.rs`, `observables.rs`, `benchmarks.rs`, `main.rs`), verified clean with `cargo doc --no-deps --document-private-items`.
 - [ ] **8.2 Architecture, equation-to-code map, and CLI/HDF5 reference (`docs/`)**: write structured Markdown guides covering supercomoving equations, Buchert averaging & backreaction loop, RZA->TetPM handover, TWD/CLD boundary integration, virial gating, CLI flags, CSV output columns, and HDF5 snapshot/checkpoint schemas.
 
+---
+
+## Stage 9 (P9): Principled Local 3-Ricci Curvature Coupling via Buchert & Carfora (2008) Constraints
+
+In `v0.10.2`, `TetPM` evolves the 6D phase-space sheet on a flat Euclidean periodic 3-torus $\mathbb{T}^3$, while spatial curvature enters only through the globally averaged scalar $\langle\mathcal{R}\rangle_{\mathcal{D}}(t)$ via Buchert's integrability condition. As established by Buchert & Carfora (2008, `arXiv:0803.1401`; see also Buchert & Carfora 2002, 2003), local 3-Ricci curvature enters General Relativity not through an ad-hoc modification of the Newtonian Poisson equation, but through **(i) the Riemannian 3-volume element $\sqrt{\det g_{ij}}$** (hyperbolic volume excess in voids vs.\ compression in overdensities) and **(ii) the explicit 3-Ricci tensor $R^a{}_b$ inside the elliptic Codazzi momentum-constraint operator** governing longitudinal shear. This stage implements local curvature in three verifiable tiers, each benchmarked against exact GR solutions (Benchmarks 8–12).
+
+### Tier 1 — Conformal Riemannian Volume Element $\psi^6(\mathbf{x}, t)$ & Curved-Metric Gauss–Stokes Integration
+*Estimated effort: 1–2 weeks | Runtime overhead: ~15–25% | Extra RAM: +1–2 $N^3$ `f32` grids ($\sim 0.5\text{--}1.0\,\mathrm{GiB}$ at $512^3$).*
+
+- [x] **9.1 Nonlinear Lichnerowicz / GR Hamiltonian Constraint Solver (`src/curvature.rs`)**:
+  - Introduce a conformally flat spatial metric ansatz $g_{ij}(t, \mathbf{x}) = a_{\mathcal{D}}^2(t)\,\psi^4(t, \mathbf{x})\,\delta_{ij}$ and solve the elliptic GR Hamiltonian constraint at each Leapfrog step:
+    $$\nabla^2 \psi = -\frac{\psi^5}{8}\,a_{\mathcal{D}}^2 \left(16\pi G \rho_{\mathrm{eff}} - \frac{2}{3}\theta^2 + 2\sigma^2\right)$$
+    via FFT-preconditioned Newton–Krylov / Picard iteration reusing `PoissonSolver3D` (`src/poisson.rs`; 2–4 FFT passes per step in the weak-field/quasi-nonlinear regime).
+  - Compute the local 3-Ricci scalar directly on the mesh, $\mathcal{R}(\mathbf{x}) = -8 a_{\mathcal{D}}^{-2}\psi^{-5}\nabla^2\psi$, and export $(\psi, \mathcal{R})$ into `src/snapshot.rs` HDF5 slices/snapshots for Stage 5 curved-space optical ray-tracing.
+- [x] **9.2 Riemannian Volume Weighting in Kuhn–Stokes Domain Integration (`src/kuhn.rs`, `src/boundary.rs`, `src/hybrid.rs`)**:
+  - Weight tetrahedral volumes and Gauss–Stokes boundary quadratures by $\sqrt{\det g_{ij}}/a_{\mathcal{D}}^3 = \psi^6(\mathbf{x})$ so negatively curved voids naturally realize their Riemannian hyperbolic volume excess (B&C08 p. 7) rather than packing aggressively against neighbouring domains in flat Euclidean coordinates.
+  - Decouple the irreversible Pass-2 `collapse_trigger` latch (`src/hybrid.rs`) by testing reversible Riemannian-volume vs.\ multi-stream dispersion criteria, directly quantifying how much of the `TD^direct` proto-void virialisation offset ($-5.8\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$) survives once Euclidean volume-packing bias is removed.
+  - Validate against Benchmark 8 (LTB Swiss-cheese), Benchmarks 9–10 (Szekeres II/I), Benchmark 12 (`Einstein Toolkit` `FLRWSolver` $\psi^6$ to $<10^{-5}$), and periodic $\mathbb{T}^3$ Riemannian volume accounting.
+
+### Tier 2 — Local 3-Ricci Tensor $R^a{}_b[\psi]$ & Elliptic Codazzi Momentum-Constraint Shear Solver
+*Estimated effort: 2–3 weeks | Runtime overhead: ~40–70% | Extra RAM: +3–4 $N^3$ scratch grids ($\sim 1.5\text{--}2.0\,\mathrm{GiB}$ at $512^3$).*
+
+- [x] **9.3 Analytic Conformal 3-Ricci Tensor $R_{ij}[\psi]$ (`src/curvature.rs`)**:
+  - Evaluate the exact 3-Ricci tensor of the conformally flat 3-metric directly from $\psi$ and its spectral/finite-difference Hessian $\partial_i\partial_j\psi$:
+    $$R_{ij}[\psi] = -2\frac{\partial_i\partial_j\psi}{\psi} + 6\frac{\partial_i\psi\,\partial_j\psi}{\psi^2} - \delta_{ij}\left(2\frac{\nabla^2\psi}{\psi} + 2\frac{|\nabla\psi|^2}{\psi^2}\right).$$
+- [x] **9.4 Spectrally Preconditioned Codazzi Elliptic Operator Solver (`B&C08 Eqs. 47–48`)**:
+  - Implement a matrix-free Preconditioned Conjugate Gradient / BiCGSTAB solver for the Buchert–Carfora elliptic vector equation governing longitudinal shear $\sigma^{\parallel}_{ab} = \mathcal{L}_{\mathbf{w}} g_{ab}$:
+    $$\Delta^a{}_b w^b \equiv \left(\Delta\delta^a{}_b + \frac{1}{3}\nabla^a\nabla_b + R^a{}_b[\psi]\right) w^b = \frac{2}{3}\nabla_b\theta - 8\pi G J_b,$$
+    using the exact Fourier inverse of the flat vector Laplacian $(\Delta\delta^a{}_b + \frac{1}{3}\nabla^a\nabla_b)^{-1}$ as a spectral preconditioner ($\sim 4\text{--}8$ iterations per step, $O(N^3\log N)$ complexity).
+  - Close the coupled $(\psi, \mathbf{w})$ Hamiltonian–Codazzi constraint loop (residual $< 10^{-8}$), feed the Ricci-coupled shear invariant $\sigma^2$ into domain backreaction $Q_{\mathcal{D}_k}$ and Buchert integrability audits, and add unit/regression benchmarks verifying B&C08 curvature-bound inequalities and shear/expansion correlation lengths ($L_{\nabla\theta,\nabla\theta}$ vs.\ $L_{\delta H_{\mathcal{E}}}$).
+
+### Tier 3 — Curved-Metric Geodesic Stepping & Stokes-Preserving Hierarchical Domain Merging
+*Estimated effort: 4–6 weeks | Runtime overhead: ~2–3x (research branch).*
+
+- [x] **9.5 Conformal-Flatness Geodesic Kick–Drift Coupling (`src/integrator.rs`)**:
+  - Incorporate the conservative conformal metric factor $\psi^{-4}$ and metric-gradient terms consistently into the symplectic Kick–Drift–Kick particle integrator (following the CFC / post-Newtonian relativistic $N$-body formalism rather than ad-hoc Poisson curvature terms), and evaluate discrete Buchert–Carfora (2002/2003) volume-matching / Ricci-flow dressing diagnostics on domain boundaries.
+- [x] **9.6 Stokes-Preserving Late-Time Hierarchical Domain Merging (`src/boundary.rs`, `src/watershed.rs`)**:
+  - Contract adjacent gravitationally bound sub-domains at $z < 2$ so shared boundary faces cancel identically in the Gauss–Stokes 2-form integrals (preserving global $a_{\mathcal{D}}, H_{\mathcal{D}}, Q_{\mathcal{D}}$ continuously across mergers) to track hierarchical group formation dynamically beyond a single static $z = 50$ filter scale $R_G$.
+

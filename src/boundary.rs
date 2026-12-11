@@ -4,9 +4,24 @@
 //! without Eulerian grid projection, without branch-cut ambiguity on T^3, and without
 //! multi-stream |det(DX)| interior volume overcounting.
 
+use crate::deposit::kuhn_tet_vertices_by_cell;
+use crate::kuhn::eval_tetrahedron_fluxes;
 use crate::poisson::PoissonSolver3D;
 use crate::watershed::WatershedPartition;
 use rayon::prelude::*;
+
+/// Optional Stage 9 Riemannian metric and Codazzi shear fields evaluated on the `N^3` Eulerian grid.
+#[derive(Clone, Copy, Debug)]
+pub struct CurvatureMetricEval<'a> {
+    /// Conformal 3-volume weight `\psi^6(\mathbf{x}) = \sqrt{\det g_{ij}} / a_{\mathcal{D}}^3`.
+    pub psi6_grid: &'a [f64],
+    /// Local 3-Ricci scalar `\mathcal{R}(\mathbf{x})` [Gyr^-2] from Lichnerowicz constraint.
+    pub ricci_gyr2_grid: Option<&'a [f64]>,
+    /// Local Codazzi Ricci-coupled shear invariant `\sigma^2_{\mathrm{Codazzi}}(\mathbf{x})` [Gyr^-2].
+    pub codazzi_sigma2_grid: Option<&'a [f64]>,
+    /// Local Ricci-induced shear shift `\sigma^2_{\mathrm{Codazzi}} - \sigma^2_{\mathrm{flat}}` [Gyr^-2].
+    pub delta_sigma2_grid: Option<&'a [f64]>,
+}
 
 /// Oriented boundary triangle separating `basin_out` (outward normal +dA)
 /// and `basin_in` (outward normal -dA).
@@ -84,6 +99,16 @@ pub struct BasinBoundaryState {
     /// singular boundary-averaged invariants (`i_av`, `ii_av`, `iii_av`, `q_kin`) are zeroed
     /// while `pi_disp` and virial observables remain live for virial relaxation.
     pub caustic_folded: bool,
+    /// Comoving RMS gyration radius `sqrt(<|x - x_cm|^2>)` [Mpc] of domain vertices in 3D TetPM.
+    pub r_gyr_comoving: f64,
+    /// Domain-averaged Riemannian conformal volume factor `<psi^6>_k = V_Riem_k / V_Eucl_k` (1.0 in flat space).
+    pub riemannian_volume_factor: f64,
+    /// Domain-averaged local 3-Ricci scalar `<R>_k` [Gyr^-2] measured from the Lichnerowicz mesh (0.0 in flat space).
+    pub mean_ricci_gyr2: f64,
+    /// Domain-averaged Codazzi Ricci-coupled shear invariant `<sigma^2_Codazzi>_k` [Gyr^-2] (0.0 in flat/Tier 1).
+    pub codazzi_sigma2_gyr2: f64,
+    /// Ricci-coupled shear backreaction shift `-2 <sigma^2_Codazzi - sigma^2_flat>_k` [Gyr^-2] (0.0 in flat/Tier 1).
+    pub codazzi_q_shift_gyr2: f64,
 }
 
 #[inline(always)]
@@ -115,6 +140,48 @@ fn cross(u: [f64; 3], v: [f64; 3]) -> [f64; 3] {
 #[inline(always)]
 fn dot(u: [f64; 3], v: [f64; 3]) -> f64 {
     u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+}
+
+/// Exact periodic center of mass on `T^3` via Bai & Breen (2008) circular mean
+/// followed by one minimum-image linear refinement pass so that `\sum_v (x_v - x_cm) = 0`
+/// to machine precision (preserving exact Steiner parallel-axis identities without anchor-edge wrap bias).
+#[inline]
+fn periodic_mean_point(verts: &[usize], coords: &[[f64; 3]], l: f64) -> [f64; 3] {
+    if verts.is_empty() {
+        return [0.0; 3];
+    }
+    let inv_l = 1.0 / l;
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let to_rad = two_pi * inv_l;
+    let to_mpc = l / two_pi;
+    let mut cos_sum = [0.0_f64; 3];
+    let mut sin_sum = [0.0_f64; 3];
+    for &v in verts {
+        let p = coords[v];
+        for d in 0..3 {
+            let (s, c) = (p[d] * to_rad).sin_cos();
+            sin_sum[d] += s;
+            cos_sum[d] += c;
+        }
+    }
+    let mut cm_circ = [0.0_f64; 3];
+    for d in 0..3 {
+        let angle = sin_sum[d].atan2(cos_sum[d]).rem_euclid(two_pi);
+        cm_circ[d] = (angle * to_mpc).rem_euclid(l);
+    }
+    let mut dx_sum = [0.0_f64; 3];
+    for &v in verts {
+        let dp = min_image_vec(cm_circ, coords[v], l, inv_l);
+        for d in 0..3 {
+            dx_sum[d] += dp[d];
+        }
+    }
+    let inv_n = 1.0 / (verts.len() as f64);
+    [
+        (cm_circ[0] + dx_sum[0] * inv_n).rem_euclid(l),
+        (cm_circ[1] + dx_sum[1] * inv_n).rem_euclid(l),
+        (cm_circ[2] + dx_sum[2] * inv_n).rem_euclid(l),
+    ]
 }
 
 impl LagrangianBoundaryMesh {
@@ -303,6 +370,27 @@ impl LagrangianBoundaryMesh {
         forces: Option<&[[f64; 3]]>,
         unit_scale: f64,
     ) -> Vec<BasinBoundaryState> {
+        self.evaluate_basins_with_forces_and_psi6(pos, vel, forces, None, unit_scale)
+    }
+
+    /// Evaluates exact domain boundary kinematics with optional Riemannian conformal 3-volume
+    /// weighting `psi6_vert[v] = psi^6(x_v)` (Stage 9, Task 9.2).
+    ///
+    /// When `psi6_vert` is `Some`:
+    /// - Each domain's Riemannian volume is `V_Riem(D_k) = V_Eucl(D_k) + \sum_{T \in D_k} (\bar{\psi}^6_T - 1) V_T`,
+    ///   guaranteeing exact periodic `T^3` partition additivity `\sum_k V_Riem(D_k) = V_Riem(T^3)` to machine precision.
+    /// - Boundary velocity/force 2-form fluxes are weighted by face-averaged `\bar{\psi}^6_f`,
+    ///   implementing the exact conformal Riemannian Gauss–Stokes theorem
+    ///   `\int_{\partial D_k} \psi^6 \mathbf{u}\cdot d\mathbf{A} = \int_{D_k} (\nabla^{\tilde{g}}_i u^i)\sqrt{\tilde{g}}\,d^3x`
+    ///   with exact `+flux / -flux` Stokes cancellation across shared interfaces.
+    pub fn evaluate_basins_with_forces_and_psi6(
+        &self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: Option<&[[f64; 3]]>,
+        psi6_vert: Option<&[f64]>,
+        unit_scale: f64,
+    ) -> Vec<BasinBoundaryState> {
         let l = self.box_size;
         let inv_box = 1.0 / l;
         let nb = self.n_basins;
@@ -366,6 +454,13 @@ impl LagrangianBoundaryMesh {
                         let dv_3 = (1.0 / 6.0) * dot(psi_a, dpsi_cross);
                         let dvol_flux = dv_1 + dv_2 + dv_3;
 
+                        // Conformal Riemannian face weight \bar{\psi}^6_f (1.0 in flat space)
+                        let face_w = if let Some(p6) = psi6_vert {
+                            (p6[ia] + p6[ib] + p6[ic]) / 3.0
+                        } else {
+                            1.0
+                        };
+
                         // Velocity 2-form fluxes on Eulerian boundary element 2 * dA_f = dx_ab x dx_ac
                         let ua = vel[ia];
                         let ub = vel[ib];
@@ -379,20 +474,20 @@ impl LagrangianBoundaryMesh {
                         let folded_lag_area = if tri_folded { lag_area } else { 0.0 };
                         let u_sum = [ua[0] + ub[0] + uc[0], ua[1] + ub[1] + uc[1], ua[2] + ub[2] + uc[2]];
 
-                        // 1. First invariant flux: (1/6) u_sum . (dx_ab x dx_ac)
-                        let di_flux = (1.0 / 6.0) * dot(u_sum, two_da);
+                        // 1. First invariant flux: (1/6) psi6_f * u_sum . (dx_ab x dx_ac)
+                        let di_flux = (1.0 / 6.0) * face_w * dot(u_sum, two_da);
 
-                        // 2. Second invariant flux: (1/12) u_sum . (du_ab x dx_ac - du_ac x dx_ab)
+                        // 2. Second invariant flux: (1/12) psi6_f * u_sum . (du_ab x dx_ac - du_ac x dx_ab)
                         let cu1 = cross(du_ab, dx_ac);
                         let cu2 = cross(du_ac, dx_ab);
                         let diff_cu = [cu1[0] - cu2[0], cu1[1] - cu2[1], cu1[2] - cu2[2]];
-                        let dii_flux = (1.0 / 12.0) * dot(u_sum, diff_cu);
+                        let dii_flux = (1.0 / 12.0) * face_w * dot(u_sum, diff_cu);
 
-                        // 3. Third invariant flux: (1/6) ua . (du_ab x du_ac)
+                        // 3. Third invariant flux: (1/6) psi6_f * ua . (du_ab x du_ac)
                         let du_cross = cross(du_ab, du_ac);
-                        let diii_flux = (1.0 / 6.0) * dot(ua, du_cross);
+                        let diii_flux = (1.0 / 6.0) * face_w * dot(ua, du_cross);
 
-                        // 4. Optional boundary gravitational acceleration flux: (1/6) g_sum . (dx_ab x dx_ac)
+                        // 4. Optional boundary gravitational acceleration flux: (1/6) psi6_f * g_sum . (dx_ab x dx_ac)
                         let dg_flux = if let Some(f_arr) = forces {
                             let ga = f_arr[ia];
                             let gb = f_arr[ib];
@@ -402,7 +497,7 @@ impl LagrangianBoundaryMesh {
                                 ga[1] + gb[1] + gc[1],
                                 ga[2] + gb[2] + gc[2],
                             ];
-                            (1.0 / 6.0) * dot(g_sum, two_da)
+                            (1.0 / 6.0) * face_w * dot(g_sum, two_da)
                         } else {
                             0.0
                         };
@@ -438,6 +533,52 @@ impl LagrangianBoundaryMesh {
                 },
             );
 
+        // Optional exact interior Kuhn-simplex Riemannian volume excess:
+        // dV_Riem(D_k) = \sum_{c \in D_k} \sum_{s=0}^5 (\bar{\psi}^6_{T_{c,s}} - 1) V_Eucl(T_{c,s})
+        // Guarantees \sum_k V_Riem(D_k) == \sum_{T \in T^3} \bar{\psi}^6_T V_T to machine precision.
+        let riem_dv_totals: Vec<f64> = if let Some(p6) = psi6_vert {
+            let n = self.n_grid;
+            let n_cells = n * n * n;
+            let zero_v = [[0.0_f64; 3]; 4];
+            (0..n_cells)
+                .into_par_iter()
+                .chunks(1024)
+                .fold(
+                    || vec![0.0_f64; nb],
+                    |mut acc, chunk| {
+                        for c_idx in chunk {
+                            let b_id = self.vertex_basin_id[c_idx];
+                            if b_id >= nb {
+                                continue;
+                            }
+                            let mut cell_dv = 0.0_f64;
+                            for sub in 0..6 {
+                                let tv = kuhn_tet_vertices_by_cell(n, c_idx, sub);
+                                let p_arr = [pos[tv[0]], pos[tv[1]], pos[tv[2]], pos[tv[3]]];
+                                let (vol_s, _, _, _) =
+                                    eval_tetrahedron_fluxes(&p_arr, &zero_v, l, inv_box);
+                                let psi6_avg =
+                                    0.25 * (p6[tv[0]] + p6[tv[1]] + p6[tv[2]] + p6[tv[3]]);
+                                cell_dv += (psi6_avg - 1.0) * vol_s;
+                            }
+                            acc[b_id] += cell_dv;
+                        }
+                        acc
+                    },
+                )
+                .reduce(
+                    || vec![0.0_f64; nb],
+                    |mut a, b| {
+                        for k in 0..nb {
+                            a[k] += b[k];
+                        }
+                        a
+                    },
+                )
+        } else {
+            vec![0.0_f64; nb]
+        };
+
         // Internal Lagrangian velocity dispersion tensor Pi_ij = <v_i v_j>_k - <v_i>_k <v_j>_k
         // Accumulate [cnt, ux, uy, uz, uxx, uxy, uxz, uyy, uyz, uzz] per basin.
         let mut v_stats = vec![[0.0_f64; 10]; nb];
@@ -464,9 +605,15 @@ impl LagrangianBoundaryMesh {
         (0..nb)
             .map(|k| {
                 let v_lag = self.w_lagrangian[k] * box_vol;
-                let v_raw = v_lag + flux_totals[k][0];
+                let v_eucl_raw = v_lag + flux_totals[k][0];
+                let v_raw = v_eucl_raw + riem_dv_totals[k];
                 let caustic_folded = v_raw <= 1e-3 * v_lag;
                 let vol = v_raw.max(1e-6 * v_lag);
+                let riemannian_volume_factor = if psi6_vert.is_some() && v_eucl_raw.abs() > 1e-12 * v_lag {
+                    (v_raw / v_eucl_raw).clamp(0.1, 10.0)
+                } else {
+                    1.0
+                };
 
                 let lag_area = flux_totals[k][4];
                 let folded_area_frac = if lag_area > 0.0 {
@@ -509,6 +656,11 @@ impl LagrangianBoundaryMesh {
                     phi_well_depth: 0.0,
                     folded_area_frac,
                     caustic_folded,
+                    r_gyr_comoving: 0.0,
+                    riemannian_volume_factor,
+                    mean_ricci_gyr2: 0.0,
+                    codazzi_sigma2_gyr2: 0.0,
+                    codazzi_q_shift_gyr2: 0.0,
                 }
             })
             .collect()
@@ -547,13 +699,63 @@ impl LagrangianBoundaryMesh {
         h0_inv_gyr: f64,
         omega_m: f64,
     ) -> Vec<BasinBoundaryState> {
+        self.evaluate_basins_tetpm_with_virial_and_curvature(
+            pos,
+            vel,
+            forces,
+            phi_grid,
+            poisson,
+            a_box,
+            h_box_inv_gyr,
+            h0_inv_gyr,
+            omega_m,
+            None,
+        )
+    }
+
+    /// Stage 9 Riemannian-metric extension of `evaluate_basins_tetpm_with_virial`:
+    /// weights domain volumes and Gauss–Stokes fluxes by `\psi^6(\mathbf{x})` and projects
+    /// local Lichnerowicz 3-Ricci scalar `\mathcal{R}(\mathbf{x})` and Codazzi Ricci-coupled
+    /// shear corrections `-2 <\sigma^2_{\mathrm{Codazzi}} - \sigma^2_{\mathrm{flat}}>_k` onto
+    /// each subdomain `BasinBoundaryState`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_basins_tetpm_with_virial_and_curvature(
+        &self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: &[[f64; 3]],
+        phi_grid: &[f64],
+        poisson: &PoissonSolver3D,
+        a_box: f64,
+        h_box_inv_gyr: f64,
+        h0_inv_gyr: f64,
+        omega_m: f64,
+        metric: Option<CurvatureMetricEval<'_>>,
+    ) -> Vec<BasinBoundaryState> {
         let a_safe = a_box.abs().max(1e-8);
         let forces_opt = if forces.len() == pos.len() {
             Some(forces)
         } else {
             None
         };
-        let mut states = self.evaluate_basins_with_forces(pos, vel, forces_opt, 1.0 / (a_safe * a_safe));
+        let psi6_vert: Option<Vec<f64>> = metric.and_then(|m| {
+            if m.psi6_grid.len() == poisson.n_grid * poisson.n_grid * poisson.n_grid {
+                Some(
+                    pos.par_iter()
+                        .map(|&p| poisson.interpolate_scalar_at(m.psi6_grid, p).clamp(0.1, 10.0))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        });
+        let mut states = self.evaluate_basins_with_forces_and_psi6(
+            pos,
+            vel,
+            forces_opt,
+            psi6_vert.as_deref(),
+            1.0 / (a_safe * a_safe),
+        );
         if pos.len() != vel.len() || forces.len() != pos.len() || phi_grid.is_empty() {
             return states;
         }
@@ -579,6 +781,30 @@ impl LagrangianBoundaryMesh {
             .par_iter()
             .map(|&p| poisson.interpolate_scalar_at(phi_grid, p))
             .collect();
+
+        // Optional Stage 9 per-vertex curvature and Codazzi shear fields
+        let n_cells = poisson.n_grid * poisson.n_grid * poisson.n_grid;
+        let ricci_vert: Option<Vec<f64>> = metric.and_then(|m| {
+            m.ricci_gyr2_grid.filter(|g| g.len() == n_cells).map(|g| {
+                pos.par_iter()
+                    .map(|&p| poisson.interpolate_scalar_at(g, p))
+                    .collect()
+            })
+        });
+        let codazzi_s2_vert: Option<Vec<f64>> = metric.and_then(|m| {
+            m.codazzi_sigma2_grid.filter(|g| g.len() == n_cells).map(|g| {
+                pos.par_iter()
+                    .map(|&p| poisson.interpolate_scalar_at(g, p))
+                    .collect()
+            })
+        });
+        let delta_s2_vert: Option<Vec<f64>> = metric.and_then(|m| {
+            m.delta_sigma2_grid.filter(|g| g.len() == n_cells).map(|g| {
+                pos.par_iter()
+                    .map(|&p| poisson.interpolate_scalar_at(g, p))
+                    .collect()
+            })
+        });
 
         for f in &self.faces {
             let p0 = pos[f.v[0]];
@@ -613,20 +839,21 @@ impl LagrangianBoundaryMesh {
                     return;
                 }
                 let n = verts.len() as f64;
-                let anchor = pos[verts[0]];
+                let x_cm = periodic_mean_point(verts, pos, l);
 
-                let mut dp_sum = [0.0_f64; 3];
                 let mut u_sum = [0.0_f64; 3];
                 let mut g_sum = [0.0_f64; 3];
                 let mut phi_sum = 0.0_f64;
                 let mut v_stat = [0.0_f64; 10];
+                let mut p6_w_sum = 0.0_f64;
+                let mut ricci_sum = 0.0_f64;
+                let mut cod_s2_sum = 0.0_f64;
+                let mut ds2_sum = 0.0_f64;
 
                 for &v in verts {
-                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
                     for d in 0..3 {
-                        dp_sum[d] += dp[d];
                         u_sum[d] += u[d];
                         g_sum[d] += g[d];
                     }
@@ -641,9 +868,20 @@ impl LagrangianBoundaryMesh {
                     v_stat[7] += u[1] * u[1];
                     v_stat[8] += u[1] * u[2];
                     v_stat[9] += u[2] * u[2];
+
+                    let w_p6 = psi6_vert.as_ref().map_or(1.0, |p6| p6[v]);
+                    p6_w_sum += w_p6;
+                    if let Some(ref rv) = ricci_vert {
+                        ricci_sum += w_p6 * rv[v];
+                    }
+                    if let Some(ref cv) = codazzi_s2_vert {
+                        cod_s2_sum += w_p6 * cv[v];
+                    }
+                    if let Some(ref dv) = delta_s2_vert {
+                        ds2_sum += w_p6 * dv[v];
+                    }
                 }
 
-                let dp_cm = [dp_sum[0] / n, dp_sum[1] / n, dp_sum[2] / n];
                 let u_cm = [u_sum[0] / n, u_sum[1] / n, u_sum[2] / n];
                 let g_cm = [g_sum[0] / n, g_sum[1] / n, g_sum[2] / n];
                 let phi_in_mean = phi_sum / n;
@@ -659,13 +897,28 @@ impl LagrangianBoundaryMesh {
                 st.pi_aniso = pi_aniso;
                 st.phi_well_depth = (phi_in_mean - phi_bnd_mean) / a2;
 
+                if p6_w_sum > 1e-30 {
+                    if ricci_vert.is_some() {
+                        st.mean_ricci_gyr2 = ricci_sum / p6_w_sum;
+                    }
+                    if codazzi_s2_vert.is_some() {
+                        st.codazzi_sigma2_gyr2 = cod_s2_sum / p6_w_sum;
+                    }
+                    if delta_s2_vert.is_some() {
+                        let q_shift = -2.0 * (ds2_sum / p6_w_sum);
+                        st.codazzi_q_shift_gyr2 = q_shift;
+                        if !st.caustic_folded && q_shift.is_finite() {
+                            st.q_kin += q_shift;
+                        }
+                    }
+                }
+
                 let mut k_sum = 0.0_f64;
                 let mut x_dot_g_sum = 0.0_f64;
                 let mut x2_sum = 0.0_f64;
 
                 for &v in verts {
-                    let dp = min_image_vec(anchor, pos[v], l, inv_l);
-                    let dx_cm = [dp[0] - dp_cm[0], dp[1] - dp_cm[1], dp[2] - dp_cm[2]];
+                    let dx_cm = min_image_vec(x_cm, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
                     let dv_phys = [
@@ -687,6 +940,7 @@ impl LagrangianBoundaryMesh {
 
                 st.kinetic_energy_spec = k_spec;
                 st.potential_energy_spec = w_spec;
+                st.r_gyr_comoving = (x2_sum / n).sqrt();
                 st.virial_ratio_2k_w = if w_spec < -1e-24 {
                     (2.0 * k_spec / (-w_spec)).min(99.0)
                 } else {
@@ -695,6 +949,483 @@ impl LagrangianBoundaryMesh {
             });
 
         states
+    }
+
+    /// Contracts the boundary mesh according to a surjective basin remap `old_to_new[k] -> new_id`
+    /// in `0..new_n_basins` (Stage 9, Task 9.6). Shared internal faces whose two sides map to the
+    /// same parent domain cancel identically in the Gauss–Stokes 2-form integral and are dropped,
+    /// preserving exact signed volume conservation (Euclidean and Riemannian) to machine precision.
+    pub fn merge_basins(&mut self, old_to_new: &[usize], new_n_basins: usize) {
+        assert_eq!(old_to_new.len(), self.n_basins);
+        assert!(new_n_basins > 0 && new_n_basins <= self.n_basins);
+
+        let mut new_faces = Vec::with_capacity(self.faces.len());
+        for f in &self.faces {
+            let out_n = old_to_new[f.basin_out];
+            let in_n = old_to_new[f.basin_in];
+            if out_n != in_n {
+                new_faces.push(BoundaryFace {
+                    v: f.v,
+                    basin_out: out_n,
+                    basin_in: in_n,
+                });
+            }
+        }
+        self.faces = new_faces;
+
+        for b in &mut self.vertex_basin_id {
+            *b = old_to_new[*b];
+        }
+
+        let mut new_w = vec![0.0_f64; new_n_basins];
+        let mut new_is_void = vec![true; new_n_basins];
+        for (old_id, &new_id) in old_to_new.iter().enumerate() {
+            new_w[new_id] += self.w_lagrangian[old_id];
+            if !self.is_void[old_id] {
+                new_is_void[new_id] = false;
+            }
+        }
+        self.w_lagrangian = new_w;
+        self.is_void = new_is_void;
+        self.n_basins = new_n_basins;
+    }
+
+    /// Computes exact initial comoving Lagrangian RMS gyration radius
+    /// `sqrt(<|q - q_cm|^2>)` [Mpc] for every current basin directly from `q_lagrangian`
+    /// using `O(n_basins)` auxiliary memory.
+    pub fn lagrangian_gyration_radii(&self) -> Vec<f64> {
+        let nb = self.n_basins;
+        if nb == 0 || self.q_lagrangian.is_empty() {
+            return vec![0.0; nb];
+        }
+        let l = self.box_size;
+        let inv_l = 1.0 / l;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let to_rad = two_pi * inv_l;
+        let to_mpc = l / two_pi;
+
+        let mut counts = vec![0usize; nb];
+        let mut cos_sum = vec![[0.0_f64; 3]; nb];
+        let mut sin_sum = vec![[0.0_f64; 3]; nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            if b_id < nb {
+                counts[b_id] += 1;
+                let p = self.q_lagrangian[v_idx];
+                for d in 0..3 {
+                    let (s, c) = (p[d] * to_rad).sin_cos();
+                    sin_sum[b_id][d] += s;
+                    cos_sum[b_id][d] += c;
+                }
+            }
+        }
+        let mut cm_circ = vec![[0.0_f64; 3]; nb];
+        for k in 0..nb {
+            if counts[k] >= 4 {
+                for d in 0..3 {
+                    let angle = sin_sum[k][d].atan2(cos_sum[k][d]).rem_euclid(two_pi);
+                    cm_circ[k][d] = (angle * to_mpc).rem_euclid(l);
+                }
+            }
+        }
+
+        let mut dx_sum = vec![[0.0_f64; 3]; nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            if b_id < nb && counts[b_id] >= 4 {
+                let dp = min_image_vec(cm_circ[b_id], self.q_lagrangian[v_idx], l, inv_l);
+                for d in 0..3 {
+                    dx_sum[b_id][d] += dp[d];
+                }
+            }
+        }
+        let mut q_cm = vec![[0.0_f64; 3]; nb];
+        for k in 0..nb {
+            if counts[k] >= 4 {
+                let inv_n = 1.0 / (counts[k] as f64);
+                for d in 0..3 {
+                    q_cm[k][d] = (cm_circ[k][d] + dx_sum[k][d] * inv_n).rem_euclid(l);
+                }
+            }
+        }
+
+        let mut q2_sum = vec![0.0_f64; nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            if b_id < nb && counts[b_id] >= 4 {
+                let dq = min_image_vec(q_cm[b_id], self.q_lagrangian[v_idx], l, inv_l);
+                q2_sum[b_id] += dot(dq, dq);
+            }
+        }
+        let mut radii = vec![0.0_f64; nb];
+        for k in 0..nb {
+            if counts[k] >= 4 {
+                radii[k] = (q2_sum[k] / (counts[k] as f64)).sqrt();
+            }
+        }
+
+        let tiny: Vec<bool> = counts.iter().map(|&c| c < 4).collect();
+        if tiny.iter().any(|&t| t) {
+            let mut tiny_verts: std::collections::HashMap<usize, Vec<usize>> =
+                std::collections::HashMap::new();
+            for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+                if b_id < nb && tiny[b_id] {
+                    tiny_verts.entry(b_id).or_default().push(v_idx);
+                }
+            }
+            for f in &self.faces {
+                for b in [f.basin_out, f.basin_in] {
+                    if b < nb && tiny[b] {
+                        tiny_verts.entry(b).or_default().extend_from_slice(&f.v);
+                    }
+                }
+            }
+            for (k, mut verts) in tiny_verts {
+                verts.sort_unstable();
+                verts.dedup();
+                if verts.is_empty() {
+                    continue;
+                }
+                let cm = periodic_mean_point(&verts, &self.q_lagrangian, l);
+                let mut s2 = 0.0_f64;
+                for &v in &verts {
+                    let dq = min_image_vec(cm, self.q_lagrangian[v], l, inv_l);
+                    s2 += dot(dq, dq);
+                }
+                radii[k] = (s2 / (verts.len() as f64)).sqrt();
+            }
+        }
+        radii
+    }
+
+    /// Evaluates hierarchical domain merging candidates directly from live 3D `TetPM` gravity,
+    /// kinematics, and shared interface folding, using exact parallel-axis two-body virial
+    /// verification `(K_{A U B}, W_{A U B})` to prevent unbound filament percolation (Task 9.6).
+    ///
+    /// Returns `Some((old_to_new, new_n_basins, n_merges))` when at least one bound merge occurs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_hierarchical_merge_map(
+        &self,
+        pos: &[[f64; 3]],
+        vel: &[[f64; 3]],
+        forces: &[[f64; 3]],
+        phi_grid: &[f64],
+        poisson: &PoissonSolver3D,
+        a_box: f64,
+        h_box_inv_gyr: f64,
+        h0_inv_gyr: f64,
+        omega_m: f64,
+        eligible: &[bool],
+        q_merge_max: f64,
+        max_cluster_w_lag: f64,
+    ) -> Option<(Vec<usize>, usize, usize)> {
+        let nb = self.n_basins;
+        if nb <= 1
+            || pos.len() != vel.len()
+            || forces.len() != pos.len()
+            || phi_grid.is_empty()
+            || eligible.len() != nb
+        {
+            return None;
+        }
+
+        let l = self.box_size;
+        let inv_l = 1.0 / l;
+        let a_safe = a_box.abs().max(1e-8);
+        let a2 = a_safe * a_safe;
+        let h_a = h_box_inv_gyr * a_safe;
+        let h02_om_inv_a = (h0_inv_gyr * h0_inv_gyr) * omega_m / a_safe;
+
+        let mut basin_verts = vec![Vec::<usize>::new(); nb];
+        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            basin_verts[b_id].push(v_idx);
+        }
+        let need_face_fallback: Vec<bool> = basin_verts.iter().map(|v| v.len() < 4).collect();
+
+        let phi_vert: Vec<f64> = pos
+            .par_iter()
+            .map(|&p| poisson.interpolate_scalar_at(phi_grid, p))
+            .collect();
+
+        let mut adj: std::collections::HashMap<(usize, usize), [f64; 3]> =
+            std::collections::HashMap::new();
+
+        for f in &self.faces {
+            let b_out = f.basin_out;
+            let b_in = f.basin_in;
+            if b_out < nb && need_face_fallback[b_out] {
+                basin_verts[b_out].extend_from_slice(&f.v);
+            }
+            if b_in < nb && need_face_fallback[b_in] {
+                basin_verts[b_in].extend_from_slice(&f.v);
+            }
+            if b_out >= nb || b_in >= nb || b_out == b_in || !eligible[b_out] || !eligible[b_in] {
+                continue;
+            }
+            let p0 = pos[f.v[0]];
+            let e1 = min_image_vec(p0, pos[f.v[1]], l, inv_l);
+            let e2 = min_image_vec(p0, pos[f.v[2]], l, inv_l);
+            let cr_x = cross(e1, e2);
+            let area_x = 0.5 * dot(cr_x, cr_x).sqrt().max(1e-18);
+
+            let q0 = self.q_lagrangian[f.v[0]];
+            let qe1 = min_image_vec(q0, self.q_lagrangian[f.v[1]], l, inv_l);
+            let qe2 = min_image_vec(q0, self.q_lagrangian[f.v[2]], l, inv_l);
+            let cr_q = cross(qe1, qe2);
+            let is_folded = dot(cr_x, cr_q) < 0.0;
+
+            let phi_face_phys =
+                ((phi_vert[f.v[0]] + phi_vert[f.v[1]] + phi_vert[f.v[2]]) / 3.0) / a2;
+
+            let key = if b_out < b_in {
+                (b_out, b_in)
+            } else {
+                (b_in, b_out)
+            };
+            let entry = adj.entry(key).or_insert([0.0; 3]);
+            entry[0] += area_x;
+            if is_folded {
+                entry[1] += area_x;
+            }
+            entry[2] += phi_face_phys * area_x;
+        }
+        if adj.is_empty() {
+            return None;
+        }
+        for (k, verts) in basin_verts.iter_mut().enumerate() {
+            if need_face_fallback[k] {
+                verts.sort_unstable();
+                verts.dedup();
+            }
+        }
+
+        #[derive(Clone, Copy, Default)]
+        struct ClusterMoment {
+            has_verts: bool,
+            w_lag: f64,
+            x_cm: [f64; 3],
+            u_cm: [f64; 3],
+            g_cm: [f64; 3],
+            phi_in: f64,
+            k_spec: f64,
+            w_spec: f64,
+            r_gyr_sq: f64,
+        }
+
+        let mut moments: Vec<ClusterMoment> = (0..nb)
+            .into_par_iter()
+            .map(|k| {
+                let verts = &basin_verts[k];
+                if !eligible[k] || verts.is_empty() {
+                    return ClusterMoment {
+                        w_lag: self.w_lagrangian[k],
+                        ..Default::default()
+                    };
+                }
+                let n = verts.len() as f64;
+                let x_cm = periodic_mean_point(verts, pos, l);
+
+                let mut u_sum = [0.0_f64; 3];
+                let mut g_sum = [0.0_f64; 3];
+                let mut phi_sum = 0.0_f64;
+                for &v in verts {
+                    let u = vel[v];
+                    let g = forces[v];
+                    for d in 0..3 {
+                        u_sum[d] += u[d];
+                        g_sum[d] += g[d];
+                    }
+                    phi_sum += phi_vert[v];
+                }
+                let u_cm = [u_sum[0] / n, u_sum[1] / n, u_sum[2] / n];
+                let g_cm = [g_sum[0] / n, g_sum[1] / n, g_sum[2] / n];
+                let phi_in = (phi_sum / n) / a2;
+
+                let mut k_sum = 0.0_f64;
+                let mut x_dot_g_sum = 0.0_f64;
+                let mut x2_sum = 0.0_f64;
+                for &v in verts {
+                    let dx_cm = min_image_vec(x_cm, pos[v], l, inv_l);
+                    let u = vel[v];
+                    let g = forces[v];
+                    let dv_phys = [
+                        h_a * dx_cm[0] + (u[0] - u_cm[0]) / a_safe,
+                        h_a * dx_cm[1] + (u[1] - u_cm[1]) / a_safe,
+                        h_a * dx_cm[2] + (u[2] - u_cm[2]) / a_safe,
+                    ];
+                    let dg = [g[0] - g_cm[0], g[1] - g_cm[1], g[2] - g_cm[2]];
+                    k_sum += 0.5 * dot(dv_phys, dv_phys);
+                    x_dot_g_sum += dot(dx_cm, dg);
+                    x2_sum += dot(dx_cm, dx_cm);
+                }
+                let r_gyr_sq = x2_sum / n;
+                let k_spec = k_sum / n;
+                let w_pec = (x_dot_g_sum / n) / a2;
+                let w_bg = -0.5 * h02_om_inv_a * r_gyr_sq;
+                ClusterMoment {
+                    has_verts: true,
+                    w_lag: self.w_lagrangian[k],
+                    x_cm,
+                    u_cm,
+                    g_cm,
+                    phi_in,
+                    k_spec,
+                    w_spec: w_pec + w_bg,
+                    r_gyr_sq,
+                }
+            })
+            .collect();
+
+        struct CandidateEdge {
+            a: usize,
+            b: usize,
+            phi_face: f64,
+        }
+        let mut candidates: Vec<CandidateEdge> = Vec::new();
+        for (&(a, b), &[area_sum, folded_sum, phi_area_sum]) in &adj {
+            if area_sum <= 1e-18 || !moments[a].has_verts || !moments[b].has_verts {
+                continue;
+            }
+            let phi_face = phi_area_sum / area_sum;
+            let folded_frac = folded_sum / area_sum;
+            let (lo, hi) = if moments[a].phi_in <= moments[b].phi_in {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            let dx_hl = min_image_vec(moments[lo].x_cm, moments[hi].x_cm, l, inv_l);
+            let v_hl = [
+                h_a * dx_hl[0] + (moments[hi].u_cm[0] - moments[lo].u_cm[0]) / a_safe,
+                h_a * dx_hl[1] + (moments[hi].u_cm[1] - moments[lo].u_cm[1]) / a_safe,
+                h_a * dx_hl[2] + (moments[hi].u_cm[2] - moments[lo].u_cm[2]) / a_safe,
+            ];
+            let infalling = dot(dx_hl, v_hl) < 0.0;
+            let well_engulfed =
+                moments[hi].phi_in >= phi_face && moments[lo].phi_in < phi_face;
+            let shared_folded = folded_frac >= 0.25;
+
+            if (well_engulfed && (infalling || folded_frac >= 0.15)) || shared_folded {
+                candidates.push(CandidateEdge {
+                    a: lo,
+                    b: hi,
+                    phi_face,
+                });
+            }
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        candidates.sort_by(|x, y| x.phi_face.total_cmp(&y.phi_face));
+
+        let mut parent: Vec<usize> = (0..nb).collect();
+        fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+
+        let max_sep_sq = (0.25 * l) * (0.25 * l);
+        let max_rgyr_sq = (0.22 * l) * (0.22 * l);
+        let q_bound_cap = q_merge_max.min(2.0);
+        let mut n_merges = 0usize;
+
+        for edge in candidates {
+            let ra = uf_find(&mut parent, edge.a);
+            let rb = uf_find(&mut parent, edge.b);
+            if ra == rb {
+                continue;
+            }
+            let ma = moments[ra];
+            let mb = moments[rb];
+            let m_c = ma.w_lag + mb.w_lag;
+            if m_c <= 0.0 || m_c > max_cluster_w_lag {
+                continue;
+            }
+            let dx = min_image_vec(mb.x_cm, ma.x_cm, l, inv_l);
+            let dx2 = dot(dx, dx);
+            if dx2 > max_sep_sq {
+                continue;
+            }
+            let frac_a = ma.w_lag / m_c;
+            let frac_b = mb.w_lag / m_c;
+            let mu = frac_a * frac_b;
+
+            let r_gyr_sq_c = frac_a * ma.r_gyr_sq + frac_b * mb.r_gyr_sq + mu * dx2;
+            if r_gyr_sq_c > max_rgyr_sq {
+                continue;
+            }
+
+            let v_rel = [
+                h_a * dx[0] + (ma.u_cm[0] - mb.u_cm[0]) / a_safe,
+                h_a * dx[1] + (ma.u_cm[1] - mb.u_cm[1]) / a_safe,
+                h_a * dx[2] + (ma.u_cm[2] - mb.u_cm[2]) / a_safe,
+            ];
+            let k_c = frac_a * ma.k_spec + frac_b * mb.k_spec + 0.5 * mu * dot(v_rel, v_rel);
+            let dg = [
+                ma.g_cm[0] - mb.g_cm[0],
+                ma.g_cm[1] - mb.g_cm[1],
+                ma.g_cm[2] - mb.g_cm[2],
+            ];
+            let w_pair = mu * (dot(dx, dg) / a2 - 0.5 * h02_om_inv_a * dx2);
+            let w_c = frac_a * ma.w_spec + frac_b * mb.w_spec + w_pair;
+
+            if w_c >= -1e-24 {
+                continue;
+            }
+            let q_c = 2.0 * k_c / (-w_c);
+            if q_c > q_bound_cap {
+                continue;
+            }
+
+            let (root, child) = if ma.phi_in <= mb.phi_in {
+                (ra, rb)
+            } else {
+                (rb, ra)
+            };
+            parent[child] = root;
+            let x_cm_c = [
+                (mb.x_cm[0] + frac_a * dx[0]).rem_euclid(l),
+                (mb.x_cm[1] + frac_a * dx[1]).rem_euclid(l),
+                (mb.x_cm[2] + frac_a * dx[2]).rem_euclid(l),
+            ];
+            moments[root] = ClusterMoment {
+                has_verts: true,
+                w_lag: m_c,
+                x_cm: x_cm_c,
+                u_cm: [
+                    frac_a * ma.u_cm[0] + frac_b * mb.u_cm[0],
+                    frac_a * ma.u_cm[1] + frac_b * mb.u_cm[1],
+                    frac_a * ma.u_cm[2] + frac_b * mb.u_cm[2],
+                ],
+                g_cm: [
+                    frac_a * ma.g_cm[0] + frac_b * mb.g_cm[0],
+                    frac_a * ma.g_cm[1] + frac_b * mb.g_cm[1],
+                    frac_a * ma.g_cm[2] + frac_b * mb.g_cm[2],
+                ],
+                phi_in: frac_a * ma.phi_in + frac_b * mb.phi_in,
+                k_spec: k_c,
+                w_spec: w_c,
+                r_gyr_sq: r_gyr_sq_c,
+            };
+            n_merges += 1;
+        }
+
+        if n_merges == 0 {
+            return None;
+        }
+
+        let mut root_to_new = vec![usize::MAX; nb];
+        let mut old_to_new = vec![0usize; nb];
+        let mut new_n = 0usize;
+        for k in 0..nb {
+            let r = uf_find(&mut parent, k);
+            if root_to_new[r] == usize::MAX {
+                root_to_new[r] = new_n;
+                new_n += 1;
+            }
+            old_to_new[k] = root_to_new[r];
+        }
+
+        Some((old_to_new, new_n, n_merges))
     }
 }
 
@@ -1103,5 +1834,177 @@ mod tests {
             st_vir[1].pi_disp,
             st_vir[1].virial_ratio_2k_w
         );
+    }
+
+    #[test]
+    fn test_riemannian_boundary_stokes_exact_cancellation_and_volume_conservation() {
+        let n_grid = 12usize;
+        let box_size = 10.0_f64;
+        let two_pi = 2.0 * PI / box_size;
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let n_tot = n_grid * n_grid * n_grid;
+        let mut psi6_vert = vec![1.0_f64; n_tot];
+
+        for idx in 0..n_tot {
+            let x = sheet.x[idx];
+            let y = sheet.y[idx];
+            let z = sheet.z[idx];
+            let dx = 0.06 * (two_pi * x + two_pi * y).sin();
+            let dy = 0.05 * (two_pi * y - two_pi * z).cos();
+            let dz = 0.05 * (two_pi * z + two_pi * x).sin();
+
+            sheet.x[idx] = (x + dx).rem_euclid(box_size);
+            sheet.y[idx] = (y + dy).rem_euclid(box_size);
+            sheet.z[idx] = (z + dz).rem_euclid(box_size);
+
+            sheet.vx[idx] = 12.0 * (two_pi * x).sin() + 8.0 * (two_pi * y + two_pi * z).cos();
+            sheet.vy[idx] = -9.0 * (two_pi * y).cos() + 6.0 * (two_pi * x - two_pi * z).sin();
+            sheet.vz[idx] = 10.0 * (two_pi * z).sin() - 7.0 * (two_pi * x + two_pi * y).cos();
+
+            // Smooth positive conformal volume weight varying by +/-18% across T^3
+            psi6_vert[idx] = 1.0
+                + 0.12 * (two_pi * sheet.x[idx]).cos()
+                - 0.06 * (two_pi * sheet.y[idx] - two_pi * sheet.z[idx]).sin();
+        }
+
+        let cells = compute_cell_quantities(&sheet, 1.0);
+        let part = compute_watershed_partition_full(&sheet, &cells, 8);
+        let bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &part);
+
+        let pos: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.vx[i], sheet.vy[i], sheet.vz[i]]).collect();
+
+        // 1. Flat identity: psi6 == 1 matches unweighted boundary evaluation identically
+        let ones = vec![1.0_f64; n_tot];
+        let st_eucl = bmesh.evaluate_basins(&pos, &vel, 1.0);
+        let st_ones = bmesh.evaluate_basins_with_forces_and_psi6(&pos, &vel, None, Some(&ones), 1.0);
+        for (a, b) in st_eucl.iter().zip(&st_ones) {
+            assert!((a.volume - b.volume).abs() < 1e-13);
+            assert!((a.i_av - b.i_av).abs() < 1e-13);
+            assert!((b.riemannian_volume_factor - 1.0).abs() < 1e-13);
+        }
+
+        // 2. Curved Riemannian metric: exact periodic T^3 additivity & Stokes cancellation
+        let st_riem = bmesh.evaluate_basins_with_forces_and_psi6(&pos, &vel, None, Some(&psi6_vert), 1.0);
+        let inv_box = 1.0 / box_size;
+        let zero_v = [[0.0_f64; 3]; 4];
+        let mut expected_riem_vol = 0.0_f64;
+        for c_idx in 0..n_tot {
+            for sub in 0..6 {
+                let tv = kuhn_tet_vertices_by_cell(n_grid, c_idx, sub);
+                let p_arr = [pos[tv[0]], pos[tv[1]], pos[tv[2]], pos[tv[3]]];
+                let p6_arr = [psi6_vert[tv[0]], psi6_vert[tv[1]], psi6_vert[tv[2]], psi6_vert[tv[3]]];
+                let (v_riem, _, _, _) = crate::kuhn::eval_tetrahedron_fluxes_riemannian(
+                    &p_arr, &zero_v, &p6_arr, box_size, inv_box,
+                );
+                expected_riem_vol += v_riem;
+            }
+        }
+        let sum_riem_vol: f64 = st_riem.iter().map(|s| s.v_raw_signed).sum();
+        assert!(
+            ((sum_riem_vol - expected_riem_vol) / expected_riem_vol).abs() < 1e-13,
+            "Riemannian partition volume mismatch: {} vs {}",
+            sum_riem_vol,
+            expected_riem_vol
+        );
+
+        // Exact Riemannian Stokes flux cancellation: \sum_k \int_{\partial D_k} \psi^6 u . dA == 0
+        let sum_riem_i_flux: f64 = st_riem.iter().map(|s| s.volume * s.i_av).sum();
+        assert!(
+            sum_riem_i_flux.abs() < 1e-11,
+            "Riemannian Gauss-Stokes flux cancellation failed: {:e}",
+            sum_riem_i_flux
+        );
+    }
+
+    #[test]
+    fn test_merge_basins_preserves_stokes_volume_to_machine_precision() {
+        let n_grid = 12usize;
+        let box_size = 10.0_f64;
+        let two_pi = 2.0 * PI / box_size;
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let n_tot = n_grid * n_grid * n_grid;
+        let mut psi6_vert = vec![1.0_f64; n_tot];
+        for idx in 0..n_tot {
+            let x = sheet.x[idx];
+            let y = sheet.y[idx];
+            let z = sheet.z[idx];
+            let dx = 0.65 * (two_pi * x + two_pi * y).sin();
+            let dy = 0.55 * (two_pi * y - two_pi * z).cos();
+            let dz = 0.60 * (two_pi * z + two_pi * x).sin();
+            sheet.x[idx] = (x + dx).rem_euclid(box_size);
+            sheet.y[idx] = (y + dy).rem_euclid(box_size);
+            sheet.z[idx] = (z + dz).rem_euclid(box_size);
+            sheet.vx[idx] = 10.0 * (two_pi * x).sin();
+            sheet.vy[idx] = -8.0 * (two_pi * y).cos();
+            sheet.vz[idx] = 12.0 * (two_pi * z).sin();
+            psi6_vert[idx] = 1.0 + 0.08 * (two_pi * sheet.x[idx]).cos();
+        }
+        let mut cell_basin_id = vec![0usize; n_tot];
+        let mut counts = vec![0usize; 8];
+        for ix in 0..n_grid {
+            let bx = if ix < n_grid / 2 { 0 } else { 1 };
+            for iy in 0..n_grid {
+                let by = if iy < n_grid / 2 { 0 } else { 1 };
+                for iz in 0..n_grid {
+                    let bz = if iz < n_grid / 2 { 0 } else { 1 };
+                    let b = bx * 4 + by * 2 + bz;
+                    cell_basin_id[idx3d(ix, iy, iz, n_grid)] = b;
+                    counts[b] += 1;
+                }
+            }
+        }
+        let w_lag: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+        let mut bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            8,
+            cell_basin_id,
+            w_lag,
+            vec![false, false, false, false, true, true, true, true],
+        );
+
+        let pos: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.vx[i], sheet.vy[i], sheet.vz[i]]).collect();
+        let before_eucl = bmesh.evaluate_basins_tetpm(&pos, &vel, 1.0);
+        let before_riem =
+            bmesh.evaluate_basins_with_forces_and_psi6(&pos, &vel, None, Some(&psi6_vert), 1.0);
+
+        let old_to_new = [0usize, 0, 1, 1, 2, 3, 4, 5];
+        let new_n = 6usize;
+        let mut exp_eucl = vec![0.0_f64; new_n];
+        let mut exp_riem = vec![0.0_f64; new_n];
+        for k in 0..8 {
+            exp_eucl[old_to_new[k]] += before_eucl[k].v_raw_signed;
+            exp_riem[old_to_new[k]] += before_riem[k].v_raw_signed;
+        }
+
+        bmesh.merge_basins(&old_to_new, new_n);
+        let after_eucl = bmesh.evaluate_basins_tetpm(&pos, &vel, 1.0);
+        let after_riem =
+            bmesh.evaluate_basins_with_forces_and_psi6(&pos, &vel, None, Some(&psi6_vert), 1.0);
+
+        let v_box = box_size.powi(3);
+        let sum_after: f64 = after_eucl.iter().map(|s| s.v_raw_signed).sum();
+        assert!(((sum_after - v_box) / v_box).abs() < 1e-13);
+        for c in 0..new_n {
+            assert!((after_eucl[c].v_raw_signed - exp_eucl[c]).abs() / v_box < 1e-13);
+            assert!((after_riem[c].v_raw_signed - exp_riem[c]).abs() / v_box < 1e-13);
+        }
+
+        let wrapped_coords = vec![
+            [0.2, 5.0, 5.0],
+            [9.8, 5.0, 5.0],
+            [0.1, 5.2, 4.8],
+            [9.9, 4.8, 5.2],
+        ];
+        let cm = periodic_mean_point(&[0, 1, 2, 3], &wrapped_coords, box_size);
+        let err_x = min_image_vec([0.0, 5.0, 5.0], cm, box_size, 1.0 / box_size);
+        assert!(dot(err_x, err_x).sqrt() < 1e-13);
+        let radii = bmesh.lagrangian_gyration_radii();
+        assert_eq!(radii.len(), new_n);
+        assert!(radii.iter().all(|&r| r > 0.0 && r < 0.5 * box_size));
     }
 }
