@@ -3976,4 +3976,289 @@ mod analytic_tests {
             );
         }
     }
+
+    #[test]
+    fn test_stage9_einstein_toolkit_flrwsolver_and_exact_ltb_gr_comparison() {
+        // Quantitative GR cross-validation against published Einstein Toolkit (FLRWSolver,
+        // Macpherson, Lasky & Price 2017 PRD 95, 064028; Bentivegna & Bruni 2016 PRL 116, 251302)
+        // and the exact analytical Tolman-Bondi (LTB) 3-Ricci scalar R_LTB = 6 k_0 / a_core^2.
+        let n_grid = 16usize;
+        let box_size = 100.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let k = 2.0 * PI / box_size;
+        let dx = box_size / (n_grid as f64);
+        let n_tot = n_grid * n_grid * n_grid;
+
+        // ------------------------------------------------------------------
+        // 1. Einstein Toolkit FLRWSolver 3D sinusoid (etk_flrwsolver_3dsin.par):
+        //    Exact linear-to-quasilinear GR gauge ratio (5/3), comoving curvature
+        //    conservation, and 2nd-order Bentivegna & Bruni (2016) Riemannian
+        //    torus spatial curvature <R>_{psi^6} = 75 H^2 (H a / (k c))^2 <delta^2>.
+        // ------------------------------------------------------------------
+        let a_init = 0.01_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+        // Small linear amplitude (delta_peak = 3 * 0.001 = 0.003 at a=0.01 -> 0.03 at a=0.10)
+        // so linear & exact 2nd-order GR formulas hold cleanly without 3rd-order nonlinear mixing.
+        let amp_axis = 0.001_f64;
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let mut vel = vec![[0.0; 3]; n_tot];
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    let px = -(amp_axis / k) * (k * qx).sin();
+                    let py = -(amp_axis / k) * (k * qy).sin();
+                    let pz = -(amp_axis / k) * (k * qz).sin();
+                    pos[idx] = [
+                        (qx + px).rem_euclid(box_size),
+                        (qy + py).rem_euclid(box_size),
+                        (qz + pz).rem_euclid(box_size),
+                    ];
+                    vel[idx] = [
+                        a_init * h_init_kmsmpc * px * u_scale,
+                        a_init * h_init_kmsmpc * py * u_scale,
+                        a_init * h_init_kmsmpc * pz * u_scale,
+                    ];
+                }
+            }
+        }
+
+        let mut sim_cn = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos.clone(),
+            vel.clone(),
+            tets.clone(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_cn.set_curvature_coupling(
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::ConformalNewtonian,
+        );
+
+        let mut sim_sync = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_sync.set_curvature_coupling(
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+
+        // Initial epoch (a = 0.01): check exact 5/3 synchronous-vs-Newtonian gauge ratio
+        let psi_cn_0 = sim_cn.last_curvature_state.as_ref().unwrap().psi_grid[0] - 1.0;
+        let psi_sync_0 = sim_sync.last_curvature_state.as_ref().unwrap().psi_grid[0] - 1.0;
+        let r_cn_0 = sim_cn.last_curvature_state.as_ref().unwrap().ricci_gyr2_grid[0];
+        let r_sync_0 = sim_sync.last_curvature_state.as_ref().unwrap().ricci_gyr2_grid[0];
+        let gauge_ratio_psi_0 = psi_sync_0 / psi_cn_0;
+        let gauge_ratio_r_0 = r_sync_0 / r_cn_0;
+        assert!(
+            (gauge_ratio_psi_0 - 5.0 / 3.0).abs() < 0.02,
+            "ETK linear gauge ratio (psi_sync-1)/(psi_CN-1) must be 5/3 = 1.6667, got {:.5}",
+            gauge_ratio_psi_0
+        );
+        assert!(
+            (gauge_ratio_r_0 - 5.0 / 3.0).abs() < 0.02,
+            "ETK linear gauge ratio R_sync/R_CN must be 5/3 = 1.6667, got {:.5}",
+            gauge_ratio_r_0
+        );
+
+        // Check exact 2nd-order Bentivegna & Bruni (2016) GR torus curvature at a1 ~ 0.04 and a2 ~ 0.08
+        let mut snap1: Option<(f64, f64, f64)> = None; // (a, Om_R_num, Om_R_exact)
+        let mut snap2: Option<(f64, f64, f64)> = None;
+        let mut steps = 0usize;
+        while sim_sync.a_d < 0.09 && steps < 200 {
+            steps += 1;
+            sim_cn.step(None);
+            sim_sync.step(None);
+            let a_now = sim_sync.a_d;
+            let h_now = sim_sync.hubble_inv_gyr();
+            let rho_bar = sim_sync.last_rho_grid.iter().sum::<f64>() / (n_tot as f64);
+            let mean_delta2: f64 = sim_sync
+                .last_rho_grid
+                .iter()
+                .map(|&r| (r / rho_bar - 1.0).powi(2))
+                .sum::<f64>()
+                / (n_tot as f64);
+            let curv = sim_sync.last_curvature_state.as_ref().unwrap();
+            let om_r_num = -curv.diagnostics.mean_ricci_riem_gyr2 / (6.0 * h_now * h_now);
+            // Exact 2nd-order synchronous GR prediction on T^3 (Bentivegna & Bruni 2016):
+            // <R>_{psi^6} = 75 H^2 (H a / (k c))^2 <delta^2>  =>  Om_R = -(25/2) (H a / (k c))^2 <delta^2>
+            let om_r_bb16 =
+                -12.5 * ((h_now * a_now) / (k * crate::curvature::C_MPC_PER_GYR)).powi(2) * mean_delta2;
+            if snap1.is_none() && a_now >= 0.04 {
+                snap1 = Some((a_now, om_r_num, om_r_bb16));
+            }
+            if snap2.is_none() && a_now >= 0.08 {
+                snap2 = Some((a_now, om_r_num, om_r_bb16));
+            }
+        }
+        let (a1, om1, om1_ex) = snap1.expect("Reached a1 = 0.04");
+        let (a2, om2, om2_ex) = snap2.expect("Reached a2 = 0.08");
+
+        // Verify comoving curvature conservation: psi_sync(a2) - 1 == psi_sync(a0) - 1 (constant in EdS)
+        let psi_sync_end = sim_sync.last_curvature_state.as_ref().unwrap().psi_grid[0] - 1.0;
+        let psi_drift = (psi_sync_end - psi_sync_0).abs() / psi_sync_0.abs();
+        assert!(
+            psi_drift < 0.05,
+            "ETK comoving conformal factor psi_sync-1 must remain conserved in linear EdS: init={:.4e}, end={:.4e} (drift={:.2}%)",
+            psi_sync_0,
+            psi_sync_end,
+            100.0 * psi_drift
+        );
+
+        // Verify Bentivegna & Bruni (2016) sign, amplitude, and linear scaling Om_R(a) ~ a
+        assert!(
+            om1 < 0.0 && om2 < 0.0,
+            "Bentivegna & Bruni (2016) GR torus Om_R must be negative (positive <R>_{{psi^6}}): om1={:+.3e}, om2={:+.3e}",
+            om1,
+            om2
+        );
+        let rel_bb1 = (om1 - om1_ex).abs() / om1_ex.abs();
+        let rel_bb2 = (om2 - om2_ex).abs() / om2_ex.abs();
+        assert!(
+            rel_bb1 < 0.02 && rel_bb2 < 0.02,
+            "Bentivegna & Bruni (2016) 2nd-order GR Om_R mismatch: a={:.3} num={:+.4e} vs exact={:+.4e} ({:.1}%); a={:.3} num={:+.4e} vs exact={:+.4e} ({:.1}%)",
+            a1, om1, om1_ex, 100.0 * rel_bb1, a2, om2, om2_ex, 100.0 * rel_bb2
+        );
+        let scale_ratio = (om2 / om1) / (a2 / a1);
+        assert!(
+            (scale_ratio - 1.0).abs() < 0.08,
+            "Bentivegna & Bruni (2016) Om_R linear scaling with a violated: (om2/om1)/(a2/a1) = {:.3}",
+            scale_ratio
+        );
+
+        // ------------------------------------------------------------------
+        // 2. Exact Analytical Tolman-Bondi (LTB) GR 3-Ricci Scalar:
+        //    Inside a uniform-curvature LTB void core (k(r) = k_0 = -3 H0^2),
+        //    the exact GR spatial 3-Ricci scalar is R_LTB(t) = 6 k_0 / a_core(t)^2.
+        // ------------------------------------------------------------------
+        let n_ltb = 16usize;
+        let dx_l = box_size / (n_ltb as f64);
+        let center = 0.5 * box_size;
+        let r_core = 0.24 * box_size;
+        let r_comp = 0.44 * box_size;
+        let k0 = -3.0 * h0 * h0;
+        let a_ltb_i = 0.05_f64;
+        let t_ltb_i = t1_gyr * a_ltb_i.powf(1.5);
+        let h_bg_i = h0 / a_ltb_i.powf(1.5);
+        let k_prof = |q: f64| -> f64 {
+            if q <= r_core {
+                k0
+            } else if q >= r_comp {
+                0.0
+            } else {
+                let s = (q - r_core) / (r_comp - r_core);
+                k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+            }
+        };
+        let n_ltb_tot = n_ltb * n_ltb * n_ltb;
+        let (mut pos_l, tets_l) = generate_kuhn_mesh(n_ltb);
+        let mut vel_l = vec![[0.0; 3]; n_ltb_tot];
+        let mut deep_core_cells = Vec::new();
+        for ix in 0..n_ltb {
+            let qx = (ix as f64) * dx_l;
+            for iy in 0..n_ltb {
+                let qy = (iy as f64) * dx_l;
+                for iz in 0..n_ltb {
+                    let qz = (iz as f64) * dx_l;
+                    let idx = (ix * n_ltb + iy) * n_ltb + iz;
+                    let rx = qx - center;
+                    let ry = qy - center;
+                    let rz = qz - center;
+                    let r = (rx * rx + ry * ry + rz * rz).sqrt();
+                    if r < 0.65 * r_core {
+                        deep_core_cells.push(idx);
+                    }
+                    let (a_q, adot_q, _) = eval_exact_ltb_state(t_ltb_i, h0, k_prof(r));
+                    let ratio = a_q / a_ltb_i;
+                    let u_fac = a_ltb_i * (adot_q - h_bg_i * a_q);
+                    pos_l[idx] = [
+                        (center + rx * ratio).rem_euclid(box_size),
+                        (center + ry * ratio).rem_euclid(box_size),
+                        (center + rz * ratio).rem_euclid(box_size),
+                    ];
+                    vel_l[idx] = [rx * u_fac, ry * u_fac, rz * u_fac];
+                }
+            }
+        }
+        let mut sim_ltb = TetPmSimulation::new_with_params(
+            n_ltb,
+            box_size,
+            1.0e14,
+            pos_l,
+            vel_l,
+            tets_l,
+            h0,
+            1.0,
+            a_ltb_i,
+            t_ltb_i,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_ltb.set_curvature_coupling(
+            CurvatureCouplingTier::Tier3CfcGeodesic,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        let mut ltb_steps = 0usize;
+        while sim_ltb.a_d < 0.20 && ltb_steps < 120 {
+            ltb_steps += 1;
+            sim_ltb.step(None);
+        }
+        let (a_core_ex, _, _) = eval_exact_ltb_state(sim_ltb.t_cosmic_gyr, h0, k0);
+        let r_ltb_exact_gyr2 = 6.0 * k0 / (a_core_ex * a_core_ex);
+        let curv_ltb = sim_ltb.last_curvature_state.as_ref().unwrap();
+        // Sample Eulerian 3-Ricci scalar at the deep interior of the LTB core (away from transition shell)
+        let mut r_sum = 0.0_f64;
+        for &c_idx in &deep_core_cells {
+            let p = sim_ltb.pos[c_idx];
+            r_sum += sim_ltb
+                .poisson
+                .interpolate_scalar_at(&curv_ltb.ricci_gyr2_grid, p);
+        }
+        let r_ltb_num_gyr2 = r_sum / (deep_core_cells.len() as f64);
+        let rel_ltb_r = (r_ltb_num_gyr2 - r_ltb_exact_gyr2).abs() / r_ltb_exact_gyr2.abs();
+        println!(
+            "  [ETK/BB16] gauge_ratio(psi)={:.4} (exact 1.6667) | gauge_ratio(R)={:.4} | psi_drift={:.2}%",
+            gauge_ratio_psi_0, gauge_ratio_r_0, 100.0 * psi_drift
+        );
+        println!(
+            "  [ETK/BB16] Om_R(a={:.3}): num={:+.4e} vs BB16={:+.4e} ({:.1}%) | Om_R(a={:.3}): num={:+.4e} vs BB16={:+.4e} ({:.1}%) | scaling={:.3}",
+            a1, om1, om1_ex, 100.0 * rel_bb1, a2, om2, om2_ex, 100.0 * rel_bb2, scale_ratio
+        );
+        println!(
+            "  [EXACT LTB GR Tier3] a_core={:.4} | R_core_num={:+.4e} vs R_LTB_exact=6k0/a^2={:+.4e} Gyr^-2 (rel_err={:.2}%)",
+            a_core_ex, r_ltb_num_gyr2, r_ltb_exact_gyr2, 100.0 * rel_ltb_r
+        );
+        assert!(
+            rel_ltb_r < 0.02,
+            "Exact LTB GR 3-Ricci scalar mismatch in void core: num={:+.4e} vs exact={:+.4e} ({:.1}%)",
+            r_ltb_num_gyr2,
+            r_ltb_exact_gyr2,
+            100.0 * rel_ltb_r
+        );
+    }
 }
