@@ -241,10 +241,194 @@ pub struct CurvatureFieldState {
     pub codazzi_sigma2_grid: Vec<f64>,
     /// Pointwise Ricci-induced shear shift `sigma_Codazzi^2 - sigma_flat^2` [Gyr^-2] (`N^3`, populated in Tier >= 2).
     pub delta_sigma2_grid: Vec<f64>,
+    /// Cached Codazzi longitudinal shift vector `w^a` (`3 x N^3`, populated in Tier >= 2) for cross-step warm starts.
+    pub codazzi_w_grid: Option<[Vec<f64>; 3]>,
     /// Summary B&C08 diagnostics for the current step.
     pub diagnostics: BuchertCarforaDiagnostics,
     /// Discrete B&C02/03 Ricci-flow volume-matching diagnostics.
     pub dressing: RicciFlowDressingDiagnostics,
+}
+
+/// Projects out the exact 8-mode nullspace `(ix, iy, iz) in {0, N/2}^3` of the skew-adjoint
+/// spectral Codazzi operator on periodic `T^3` in O(N^3) with zero FFTs.
+///
+/// For even `N`, the 8 Fourier modes in `{0, N/2}^3` span the exact space of functions constant
+/// on each of the 8 parity sublattices `(ix & 1, iy & 1, iz & 1)`. Subtracting each sublattice
+/// mean zeroes `k = 0` and all 7 Nyquist-corner modes to machine precision. For odd `N`, only
+/// the `k = 0` global mean is subtracted.
+fn project_out_codazzi_kernel(field: &mut [f64], n: usize) {
+    let n_tot = n * n * n;
+    debug_assert_eq!(field.len(), n_tot);
+    if n % 2 == 1 {
+        let mean = field.par_iter().sum::<f64>() / (n_tot as f64);
+        field.par_iter_mut().for_each(|v| *v -= mean);
+        return;
+    }
+    let plane = n * n;
+    let sums: [f64; 8] = field
+        .par_chunks_exact(plane)
+        .enumerate()
+        .map(|(ix, pl)| {
+            let px = (ix & 1) << 2;
+            let mut loc = [0.0_f64; 8];
+            for iy in 0..n {
+                let pxy = px | ((iy & 1) << 1);
+                let row = iy * n;
+                for iz in 0..n {
+                    loc[pxy | (iz & 1)] += pl[row + iz];
+                }
+            }
+            loc
+        })
+        .reduce(
+            || [0.0_f64; 8],
+            |mut a, b| {
+                for m in 0..8 {
+                    a[m] += b[m];
+                }
+                a
+            },
+        );
+    let inv_sub = 8.0 / (n_tot as f64);
+    let mut means = [0.0_f64; 8];
+    for m in 0..8 {
+        means[m] = sums[m] * inv_sub;
+    }
+    field
+        .par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let px = (ix & 1) << 2;
+            for iy in 0..n {
+                let pxy = px | ((iy & 1) << 1);
+                let row = iy * n;
+                for iz in 0..n {
+                    pl[row + iz] -= means[pxy | (iz & 1)];
+                }
+            }
+        });
+}
+
+/// Computes `sum_i |grad f(x_i)|^2` using 4th-order periodic central finite differences (0 FFTs).
+fn sum_grad_sq_fd4(field: &[f64], n: usize, dx: f64) -> f64 {
+    if n < 5 {
+        let inv_2dx = 0.5 / dx;
+        let plane = n * n;
+        return (0..n)
+            .into_par_iter()
+            .map(|ix| {
+                let ixp = (ix + 1) % n;
+                let ixm = (ix + n - 1) % n;
+                let mut acc = 0.0_f64;
+                for iy in 0..n {
+                    let iyp = (iy + 1) % n;
+                    let iym = (iy + n - 1) % n;
+                    for iz in 0..n {
+                        let izp = (iz + 1) % n;
+                        let izm = (iz + n - 1) % n;
+                        let gx = (field[ixp * plane + iy * n + iz] - field[ixm * plane + iy * n + iz]) * inv_2dx;
+                        let gy = (field[ix * plane + iyp * n + iz] - field[ix * plane + iym * n + iz]) * inv_2dx;
+                        let gz = (field[ix * plane + iy * n + izp] - field[ix * plane + iy * n + izm]) * inv_2dx;
+                        acc += gx * gx + gy * gy + gz * gz;
+                    }
+                }
+                acc
+            })
+            .sum();
+    }
+    let inv_12dx = 1.0 / (12.0 * dx);
+    let plane = n * n;
+    (0..n)
+        .into_par_iter()
+        .map(|ix| {
+            let ixp1 = (ix + 1) % n;
+            let ixp2 = (ix + 2) % n;
+            let ixm1 = (ix + n - 1) % n;
+            let ixm2 = (ix + n - 2) % n;
+            let mut acc = 0.0_f64;
+            for iy in 0..n {
+                let iyp1 = (iy + 1) % n;
+                let iyp2 = (iy + 2) % n;
+                let iym1 = (iy + n - 1) % n;
+                let iym2 = (iy + n - 2) % n;
+                let base_x = ix * plane;
+                let base_xy = base_x + iy * n;
+                for iz in 0..n {
+                    let izp1 = (iz + 1) % n;
+                    let izp2 = (iz + 2) % n;
+                    let izm1 = (iz + n - 1) % n;
+                    let izm2 = (iz + n - 2) % n;
+                    let off_yz = iy * n + iz;
+                    let gx = (8.0 * (field[ixp1 * plane + off_yz] - field[ixm1 * plane + off_yz])
+                        - (field[ixp2 * plane + off_yz] - field[ixm2 * plane + off_yz]))
+                        * inv_12dx;
+                    let gy = (8.0 * (field[base_x + iyp1 * n + iz] - field[base_x + iym1 * n + iz])
+                        - (field[base_x + iyp2 * n + iz] - field[base_x + iym2 * n + iz]))
+                        * inv_12dx;
+                    let gz = (8.0 * (field[base_xy + izp1] - field[base_xy + izm1])
+                        - (field[base_xy + izp2] - field[base_xy + izm2]))
+                        * inv_12dx;
+                    acc += gx * gx + gy * gy + gz * gz;
+                }
+            }
+            acc
+        })
+        .sum()
+}
+
+/// Computes the 3D gradient using 4th-order periodic central finite differences (0 FFTs).
+fn gradient_fd4(field: &[f64], n: usize, dx: f64) -> [Vec<f64>; 3] {
+    let n_tot = n * n * n;
+    let mut gx = vec![0.0_f64; n_tot];
+    let mut gy = vec![0.0_f64; n_tot];
+    let mut gz = vec![0.0_f64; n_tot];
+    let plane = n * n;
+    let inv_12dx = 1.0 / (12.0 * dx);
+    let inv_2dx = 0.5 / dx;
+    let use_fd4 = n >= 5;
+
+    gx.par_chunks_exact_mut(plane)
+        .zip(gy.par_chunks_exact_mut(plane))
+        .zip(gz.par_chunks_exact_mut(plane))
+        .enumerate()
+        .for_each(|(ix, ((plx, ply), plz))| {
+            let ixp1 = (ix + 1) % n;
+            let ixm1 = (ix + n - 1) % n;
+            let ixp2 = (ix + 2) % n;
+            let ixm2 = (ix + n - 2) % n;
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let iyp1 = (iy + 1) % n;
+                let iym1 = (iy + n - 1) % n;
+                let iyp2 = (iy + 2) % n;
+                let iym2 = (iy + n - 2) % n;
+                let row = iy * n;
+                let base_xy = base_x + row;
+                for iz in 0..n {
+                    let izp1 = (iz + 1) % n;
+                    let izm1 = (iz + n - 1) % n;
+                    let off_yz = row + iz;
+                    if use_fd4 {
+                        let izp2 = (iz + 2) % n;
+                        let izm2 = (iz + n - 2) % n;
+                        plx[off_yz] = (8.0 * (field[ixp1 * plane + off_yz] - field[ixm1 * plane + off_yz])
+                            - (field[ixp2 * plane + off_yz] - field[ixm2 * plane + off_yz]))
+                            * inv_12dx;
+                        ply[off_yz] = (8.0 * (field[base_x + iyp1 * n + iz] - field[base_x + iym1 * n + iz])
+                            - (field[base_x + iyp2 * n + iz] - field[base_x + iym2 * n + iz]))
+                            * inv_12dx;
+                        plz[off_yz] = (8.0 * (field[base_xy + izp1] - field[base_xy + izm1])
+                            - (field[base_xy + izp2] - field[base_xy + izm2]))
+                            * inv_12dx;
+                    } else {
+                        plx[off_yz] = (field[ixp1 * plane + off_yz] - field[ixm1 * plane + off_yz]) * inv_2dx;
+                        ply[off_yz] = (field[base_x + iyp1 * n + iz] - field[base_x + iym1 * n + iz]) * inv_2dx;
+                        plz[off_yz] = (field[base_xy + izp1] - field[base_xy + izm1]) * inv_2dx;
+                    }
+                }
+            }
+        });
+    [gx, gy, gz]
 }
 
 #[inline]
@@ -583,10 +767,14 @@ pub fn compute_eulerian_kinematics_on_mesh(
         }
     }
 
-    // Fill any empty deep-void cells smoothly using Gaussian-filtered fallback so velocity
-    // derivatives never suffer zero-density discontinuities.
-    let has_empty = w_sum.iter().any(|&w| w <= 1e-10);
-    let (w_sm, ux_sm, uy_sm, uz_sm) = if has_empty {
+    // Smoothly blend any sparse/empty deep-void cells with a Gaussian-filtered fallback using a
+    // C^1 cubic Hermite ramp over w in [w_lo, w_hi] so velocity derivatives never suffer step
+    // discontinuities or Gibbs ringing at empty-void boundaries, while dense cells (w >= w_hi)
+    // remain exact without smoothing bias.
+    let w_lo = 1e-4_f64;
+    let w_hi = 0.15_f64;
+    let has_sparse = w_sum.iter().any(|&w| w < w_hi);
+    let (w_sm, ux_sm, uy_sm, uz_sm) = if has_sparse {
         let r_fill = 1.5 * poisson.dx;
         (
             poisson.smooth_field_gaussian(&w_sum, r_fill),
@@ -601,70 +789,139 @@ pub fn compute_eulerian_kinematics_on_mesh(
     let mut ux_grid = vec![0.0_f64; n_tot];
     let mut uy_grid = vec![0.0_f64; n_tot];
     let mut uz_grid = vec![0.0_f64; n_tot];
+    let inv_w_span = 1.0 / (w_hi - w_lo);
     for i in 0..n_tot {
-        if w_sum[i] > 1e-10 {
-            let inv_w = 1.0 / w_sum[i];
+        let w = w_sum[i];
+        if w >= w_hi {
+            let inv_w = 1.0 / w;
             ux_grid[i] = ux_sum[i] * inv_w;
             uy_grid[i] = uy_sum[i] * inv_w;
             uz_grid[i] = uz_sum[i] * inv_w;
-        } else if has_empty && w_sm[i] > 1e-12 {
-            let inv_w = 1.0 / w_sm[i];
-            ux_grid[i] = ux_sm[i] * inv_w;
-            uy_grid[i] = uy_sm[i] * inv_w;
-            uz_grid[i] = uz_sm[i] * inv_w;
+        } else if has_sparse {
+            let (fx, fy, fz) = if w_sm[i] > 1e-12 {
+                let inv_ws = 1.0 / w_sm[i];
+                (ux_sm[i] * inv_ws, uy_sm[i] * inv_ws, uz_sm[i] * inv_ws)
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            if w <= w_lo {
+                ux_grid[i] = fx;
+                uy_grid[i] = fy;
+                uz_grid[i] = fz;
+            } else {
+                let t = ((w - w_lo) * inv_w_span).clamp(0.0, 1.0);
+                let s = t * t * (3.0 - 2.0 * t);
+                let inv_w = 1.0 / w;
+                ux_grid[i] = s * (ux_sum[i] * inv_w) + (1.0 - s) * fx;
+                uy_grid[i] = s * (uy_sum[i] * inv_w) + (1.0 - s) * fy;
+                uz_grid[i] = s * (uz_sum[i] * inv_w) + (1.0 - s) * fz;
+            }
         }
     }
 
-    // 2. Physical peculiar velocity gradient tensor V^i_j = (1 / a_D^2) d_j u^i [Gyr^-1]
-    let gux = spectral_gradient(poisson, &ux_grid);
-    let guy = spectral_gradient(poisson, &uy_grid);
-    let guz = spectral_gradient(poisson, &uz_grid);
+    // 2. Physical peculiar expansion theta_pec = (1/a_D^2) div(u) and symmetric trace-free
+    //    shear tensor sigma_ij directly in Fourier space (3 fwd + 6 inv = 9 FFTs instead of 12,
+    //    using szz = -(sxx + syy)).
+    let mut ux_hat: Vec<Complex64> = ux_grid.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mut uy_hat: Vec<Complex64> = uy_grid.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mut uz_hat: Vec<Complex64> = uz_grid.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    poisson.fft_3d_forward(&mut ux_hat);
+    poisson.fft_3d_forward(&mut uy_hat);
+    poisson.fft_3d_forward(&mut uz_hat);
 
-    let mut theta_pec_gyr1 = vec![0.0_f64; n_tot];
-    let mut theta_gyr1 = vec![0.0_f64; n_tot];
-    let mut sigma2_flat_gyr2 = vec![0.0_f64; n_tot];
-    let mut sxx = vec![0.0_f64; n_tot];
-    let mut sxy = vec![0.0_f64; n_tot];
-    let mut sxz = vec![0.0_f64; n_tot];
-    let mut syy = vec![0.0_f64; n_tot];
-    let mut syz = vec![0.0_f64; n_tot];
-    let mut szz = vec![0.0_f64; n_tot];
+    let dk = 2.0 * PI / poisson.box_size;
+    let half_n = n / 2;
+    let k_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            if n % 2 == 0 && i == half_n {
+                0.0
+            } else {
+                wave_index(i, n) * dk
+            }
+        })
+        .collect();
+    let plane = n * n;
+    let i_inv_a2 = Complex64::new(0.0, inv_a2);
+
+    let mut tp_hat = vec![Complex64::default(); n_tot];
+    let mut sxx_hat = vec![Complex64::default(); n_tot];
+    let mut syy_hat = vec![Complex64::default(); n_tot];
+    let mut sxy_hat = vec![Complex64::default(); n_tot];
+    let mut sxz_hat = vec![Complex64::default(); n_tot];
+    let mut syz_hat = vec![Complex64::default(); n_tot];
+
+    tp_hat
+        .par_chunks_exact_mut(plane)
+        .zip(sxx_hat.par_chunks_exact_mut(plane))
+        .zip(syy_hat.par_chunks_exact_mut(plane))
+        .zip(sxy_hat.par_chunks_exact_mut(plane))
+        .zip(sxz_hat.par_chunks_exact_mut(plane))
+        .zip(syz_hat.par_chunks_exact_mut(plane))
+        .enumerate()
+        .for_each(|(ix, (((((pl_tp, pl_xx), pl_yy), pl_xy), pl_xz), pl_yz))| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    let ux_k = ux_hat[idx];
+                    let uy_k = uy_hat[idx];
+                    let uz_k = uz_hat[idx];
+                    let vxx = i_inv_a2 * (kx * ux_k);
+                    let vyy = i_inv_a2 * (ky * uy_k);
+                    let vzz = i_inv_a2 * (kz * uz_k);
+                    let tp = vxx + vyy + vzz;
+                    let third_tp = tp * (1.0 / 3.0);
+                    pl_tp[off] = tp;
+                    pl_xx[off] = vxx - third_tp;
+                    pl_yy[off] = vyy - third_tp;
+                    pl_xy[off] = i_inv_a2 * (0.5 * (ky * ux_k + kx * uy_k));
+                    pl_xz[off] = i_inv_a2 * (0.5 * (kz * ux_k + kx * uz_k));
+                    pl_yz[off] = i_inv_a2 * (0.5 * (kz * uy_k + ky * uz_k));
+                }
+            }
+        });
+
+    poisson.fft_3d_inverse(&mut tp_hat);
+    poisson.fft_3d_inverse(&mut sxx_hat);
+    poisson.fft_3d_inverse(&mut syy_hat);
+    poisson.fft_3d_inverse(&mut sxy_hat);
+    poisson.fft_3d_inverse(&mut sxz_hat);
+    poisson.fft_3d_inverse(&mut syz_hat);
+
+    let theta_pec_gyr1: Vec<f64> = tp_hat.into_par_iter().map(|c| c.re).collect();
+    let sxx: Vec<f64> = sxx_hat.into_par_iter().map(|c| c.re).collect();
+    let syy: Vec<f64> = syy_hat.into_par_iter().map(|c| c.re).collect();
+    let sxy: Vec<f64> = sxy_hat.into_par_iter().map(|c| c.re).collect();
+    let sxz: Vec<f64> = sxz_hat.into_par_iter().map(|c| c.re).collect();
+    let syz: Vec<f64> = syz_hat.into_par_iter().map(|c| c.re).collect();
 
     let three_h = 3.0 * h_d_inv_gyr;
-    for i in 0..n_tot {
-        let vxx = gux[0][i] * inv_a2;
-        let vxy = gux[1][i] * inv_a2;
-        let vxz = gux[2][i] * inv_a2;
-        let vyx = guy[0][i] * inv_a2;
-        let vyy = guy[1][i] * inv_a2;
-        let vyz = guy[2][i] * inv_a2;
-        let vzx = guz[0][i] * inv_a2;
-        let vzy = guz[1][i] * inv_a2;
-        let vzz = guz[2][i] * inv_a2;
-
-        let tp = vxx + vyy + vzz;
-        let third_tp = tp / 3.0;
-        let a_xx = vxx - third_tp;
-        let a_yy = vyy - third_tp;
-        let a_zz = vzz - third_tp;
-        let a_xy = 0.5 * (vxy + vyx);
-        let a_xz = 0.5 * (vxz + vzx);
-        let a_yz = 0.5 * (vyz + vzy);
-
-        theta_pec_gyr1[i] = tp;
-        theta_gyr1[i] = three_h + tp;
-        sxx[i] = a_xx;
-        sxy[i] = a_xy;
-        sxz[i] = a_xz;
-        syy[i] = a_yy;
-        syz[i] = a_yz;
-        szz[i] = a_zz;
-        sigma2_flat_gyr2[i] = 0.5
-            * (a_xx * a_xx
+    let theta_gyr1: Vec<f64> = theta_pec_gyr1.par_iter().map(|&tp| three_h + tp).collect();
+    let szz: Vec<f64> = sxx
+        .par_iter()
+        .zip(syy.par_iter())
+        .map(|(&a, &b)| -(a + b))
+        .collect();
+    let sigma2_flat_gyr2: Vec<f64> = (0..n_tot)
+        .into_par_iter()
+        .map(|i| {
+            let a_xx = sxx[i];
+            let a_yy = syy[i];
+            let a_zz = szz[i];
+            let a_xy = sxy[i];
+            let a_xz = sxz[i];
+            let a_yz = syz[i];
+            0.5 * (a_xx * a_xx
                 + a_yy * a_yy
                 + a_zz * a_zz
-                + 2.0 * (a_xy * a_xy + a_xz * a_xz + a_yz * a_yz));
-    }
+                + 2.0 * (a_xy * a_xy + a_xz * a_xz + a_yz * a_yz))
+        })
+        .collect();
 
     // 3. Relativistic momentum density source -(8*pi*G / c^2) J_b [Mpc^-1 Gyr^-1]:
     //    8*pi*G*rho = 0.5 * (16*pi*G*rho), and covariant peculiar velocity is a_D * v_pec = u.
@@ -706,6 +963,26 @@ pub fn solve_lichnerowicz_from_source(
     tol: f64,
     max_newton_iters: usize,
 ) -> LichnerowiczSolution {
+    solve_lichnerowicz_from_source_inner(
+        poisson,
+        source_s_mpc2,
+        a_d,
+        initial_psi,
+        tol,
+        max_newton_iters,
+        true,
+    )
+}
+
+fn solve_lichnerowicz_from_source_inner(
+    poisson: &PoissonSolver3D,
+    source_s_mpc2: &[f64],
+    a_d: f64,
+    initial_psi: Option<&[f64]>,
+    tol: f64,
+    max_newton_iters: usize,
+    compute_spectral_grad: bool,
+) -> LichnerowiczSolution {
     let n = poisson.n_grid;
     let n_tot = n * n * n;
     assert_eq!(source_s_mpc2.len(), n_tot);
@@ -741,6 +1018,8 @@ pub fn solve_lichnerowicz_from_source(
     let mut fft_passes = 0usize;
     let mut newton_iters = 0usize;
     let mut lap_psi = vec![0.0_f64; n_tot];
+    let a2 = a_d.max(1e-8).powi(2);
+    let inv_a2 = 1.0 / a2;
 
     if s_norm < 1e-30 {
         let grad_psi = [
@@ -748,13 +1027,16 @@ pub fn solve_lichnerowicz_from_source(
             vec![0.0_f64; n_tot],
             vec![0.0_f64; n_tot],
         ];
+        // Homogeneous background curvature R_0 = 8 a_D^{-2} S_0 (e.g. open FLRW with Omega_m < 1)
+        let r0_geom = 8.0 * inv_a2 * s_mean;
+        let r0_gyr2 = C2_MPC2_PER_GYR2 * r0_geom;
         return LichnerowiczSolution {
             psi: vec![1.0_f64; n_tot],
             psi6: vec![1.0_f64; n_tot],
             lap_psi,
             grad_psi,
-            ricci_geom_mpc2: vec![0.0_f64; n_tot],
-            ricci_gyr2: vec![0.0_f64; n_tot],
+            ricci_geom_mpc2: vec![r0_geom; n_tot],
+            ricci_gyr2: vec![r0_gyr2; n_tot],
             absorbed_zero_mode: s_mean,
             relative_residual: 0.0,
             newton_iters: 0,
@@ -764,6 +1046,10 @@ pub fn solve_lichnerowicz_from_source(
 
     let max_gmres = 8usize;
     let mut res = vec![0.0_f64; n_tot];
+    let mut converged = false;
+    let mut last_psi5_s_mean = s_mean;
+    let mut last_rel_res = 0.0_f64;
+    let inv_kmin2 = (poisson.box_size / (2.0 * PI)).powi(2);
 
     for iter in 0..max_newton_iters.max(1) {
         lap_psi = spectral_laplacian(poisson, &psi, false);
@@ -786,7 +1072,10 @@ pub fn solve_lichnerowicz_from_source(
             })
             .sum();
         let rel_res = res_norm_sq.sqrt() / (s_norm + 1e-30);
+        last_psi5_s_mean = psi5_s_mean;
+        last_rel_res = rel_res;
         if rel_res <= tol {
+            converged = true;
             break;
         }
         newton_iters = iter + 1;
@@ -799,132 +1088,143 @@ pub fn solve_lichnerowicz_from_source(
 
         let beta = rhs_p.par_iter().map(|&v| v * v).sum::<f64>().sqrt();
         if beta < 1e-30 {
+            converged = true;
             break;
         }
 
-        // Fast-path check: in cosmological weak-field (|5 psi^4 S| / k^2 << 1),
-        // the first preconditioned Richardson/Picard step `delta_psi = rhs_p` is already
-        // accurate to O(Phi/c^2) ~ 1e-5; run lightweight GMRES(<=8) on the preconditioned
-        // operator to get quadratic Newton convergence even in strong fields.
-        let jac_coeff: Vec<f64> = psi
+        // Fast-path check: in cosmological weak-field (max |5 psi^4 S| / k_min^2 < 1e-3),
+        // the preconditioned Jacobian I + nabla^{-2}(5 psi^4 S) is within 1e-3 of identity,
+        // so the direct preconditioned step `delta_psi = rhs_p` gives rapid convergence without
+        // paying extra FFTs for Jacobian evaluations.
+        let max_jac_dimless: f64 = psi
             .par_iter()
             .zip(source_s_mpc2.par_iter())
-            .map(|(&p, &s)| 5.0 * p.powi(4) * s)
-            .collect();
+            .map(|(&p, &s)| (5.0 * p.powi(4) * s).abs())
+            .reduce(|| 0.0, f64::max)
+            * inv_kmin2;
 
-        let apply_precond_jac = |v: &[f64], passes: &mut usize| -> Vec<f64> {
-            let mut prod: Vec<f64> = jac_coeff
-                .par_iter()
-                .zip(v.par_iter())
-                .map(|(&c, &vi)| c * vi)
-                .collect();
-            let p_mean = prod.par_iter().sum::<f64>() * inv_n_tot;
-            prod.par_iter_mut().for_each(|x| *x -= p_mean);
-            let inv_lap_prod = spectral_inverse_laplacian(poisson, &prod, false);
-            *passes += 1;
-            v.par_iter()
-                .zip(inv_lap_prod.par_iter())
-                .map(|(&vi, &li)| vi + li)
-                .collect()
-        };
-
-        // Check if single preconditioned step already solves linearized Newton equation to 1e-3
-        let j_rhs = apply_precond_jac(&rhs_p, &mut fft_passes);
-        let lin_err_sq: f64 = j_rhs
-            .par_iter()
-            .zip(rhs_p.par_iter())
-            .map(|(&jv, &rv)| {
-                let d = jv - rv;
-                d * d
-            })
-            .sum();
-
-        let delta_psi = if lin_err_sq.sqrt() <= 1e-3 * beta {
+        let delta_psi = if max_jac_dimless < 1e-3 {
             rhs_p
         } else {
-            // Arnoldi / GMRES(m) on preconditioned Newton Jacobian
-            let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_gmres + 1);
-            basis.push(rhs_p.par_iter().map(|&v| v / beta).collect());
-            let mut h_mat = vec![vec![0.0_f64; max_gmres]; max_gmres + 1];
-            let mut cs = vec![0.0_f64; max_gmres];
-            let mut sn = vec![0.0_f64; max_gmres];
-            let mut g = vec![0.0_f64; max_gmres + 1];
-            g[0] = beta;
+            let jac_coeff: Vec<f64> = psi
+                .par_iter()
+                .zip(source_s_mpc2.par_iter())
+                .map(|(&p, &s)| 5.0 * p.powi(4) * s)
+                .collect();
 
-            let mut k_used = 0usize;
-            for j in 0..max_gmres {
-                let mut w = if j == 0 {
-                    j_rhs.par_iter().map(|&v| v / beta).collect()
-                } else {
-                    apply_precond_jac(&basis[j], &mut fft_passes)
-                };
-                for i in 0..=j {
-                    let hij: f64 = w
-                        .par_iter()
-                        .zip(basis[i].par_iter())
-                        .map(|(&wi, &bi)| wi * bi)
-                        .sum();
-                    h_mat[i][j] = hij;
-                    w.par_iter_mut()
-                        .zip(basis[i].par_iter())
-                        .for_each(|(wi, &bi)| *wi -= hij * bi);
-                }
-                let h_next = w.par_iter().map(|&x| x * x).sum::<f64>().sqrt();
-                h_mat[j + 1][j] = h_next;
-                if h_next > 1e-30 {
-                    basis.push(w.into_par_iter().map(|x| x / h_next).collect());
-                } else {
-                    basis.push(vec![0.0_f64; n_tot]);
+            let apply_precond_jac = |v: &[f64], passes: &mut usize| -> Vec<f64> {
+                let mut prod: Vec<f64> = jac_coeff
+                    .par_iter()
+                    .zip(v.par_iter())
+                    .map(|(&c, &vi)| c * vi)
+                    .collect();
+                let p_mean = prod.par_iter().sum::<f64>() * inv_n_tot;
+                prod.par_iter_mut().for_each(|x| *x -= p_mean);
+                let inv_lap_prod = spectral_inverse_laplacian(poisson, &prod, false);
+                *passes += 1;
+                v.par_iter()
+                    .zip(inv_lap_prod.par_iter())
+                    .map(|(&vi, &li)| vi + li)
+                    .collect()
+            };
+
+            let j_rhs = apply_precond_jac(&rhs_p, &mut fft_passes);
+            let lin_err_sq: f64 = j_rhs
+                .par_iter()
+                .zip(rhs_p.par_iter())
+                .map(|(&jv, &rv)| {
+                    let d = jv - rv;
+                    d * d
+                })
+                .sum();
+
+            if lin_err_sq.sqrt() <= 1e-3 * beta {
+                rhs_p
+            } else {
+                // Arnoldi / GMRES(m) on preconditioned Newton Jacobian
+                let mut basis: Vec<Vec<f64>> = Vec::with_capacity(max_gmres + 1);
+                basis.push(rhs_p.par_iter().map(|&v| v / beta).collect());
+                let mut h_mat = vec![vec![0.0_f64; max_gmres]; max_gmres + 1];
+                let mut cs = vec![0.0_f64; max_gmres];
+                let mut sn = vec![0.0_f64; max_gmres];
+                let mut g = vec![0.0_f64; max_gmres + 1];
+                g[0] = beta;
+
+                let mut k_used = 0usize;
+                for j in 0..max_gmres {
+                    let mut w = if j == 0 {
+                        j_rhs.par_iter().map(|&v| v / beta).collect()
+                    } else {
+                        apply_precond_jac(&basis[j], &mut fft_passes)
+                    };
+                    for i in 0..=j {
+                        let hij: f64 = w
+                            .par_iter()
+                            .zip(basis[i].par_iter())
+                            .map(|(&wi, &bi)| wi * bi)
+                            .sum();
+                        h_mat[i][j] = hij;
+                        w.par_iter_mut()
+                            .zip(basis[i].par_iter())
+                            .for_each(|(wi, &bi)| *wi -= hij * bi);
+                    }
+                    let h_next = w.par_iter().map(|&x| x * x).sum::<f64>().sqrt();
+                    h_mat[j + 1][j] = h_next;
+                    if h_next > 1e-30 {
+                        basis.push(w.into_par_iter().map(|x| x / h_next).collect());
+                    } else {
+                        basis.push(vec![0.0_f64; n_tot]);
+                    }
+
+                    // Apply previous Givens rotations
+                    for i in 0..j {
+                        let tmp = cs[i] * h_mat[i][j] + sn[i] * h_mat[i + 1][j];
+                        h_mat[i + 1][j] = -sn[i] * h_mat[i][j] + cs[i] * h_mat[i + 1][j];
+                        h_mat[i][j] = tmp;
+                    }
+                    let denom = (h_mat[j][j] * h_mat[j][j] + h_mat[j + 1][j] * h_mat[j + 1][j]).sqrt();
+                    if denom > 1e-30 {
+                        cs[j] = h_mat[j][j] / denom;
+                        sn[j] = h_mat[j + 1][j] / denom;
+                    } else {
+                        cs[j] = 1.0;
+                        sn[j] = 0.0;
+                    }
+                    h_mat[j][j] = cs[j] * h_mat[j][j] + sn[j] * h_mat[j + 1][j];
+                    h_mat[j + 1][j] = 0.0;
+                    let g_next = -sn[j] * g[j];
+                    g[j] *= cs[j];
+                    g[j + 1] = g_next;
+
+                    k_used = j + 1;
+                    if g[j + 1].abs() <= (tol * 0.1).max(1e-12) * beta {
+                        break;
+                    }
                 }
 
-                // Apply previous Givens rotations
-                for i in 0..j {
-                    let tmp = cs[i] * h_mat[i][j] + sn[i] * h_mat[i + 1][j];
-                    h_mat[i + 1][j] = -sn[i] * h_mat[i][j] + cs[i] * h_mat[i + 1][j];
-                    h_mat[i][j] = tmp;
+                // Back-substitution for GMRES weights y
+                let mut y = vec![0.0_f64; k_used];
+                for i in (0..k_used).rev() {
+                    let mut sum = g[i];
+                    for j in (i + 1)..k_used {
+                        sum -= h_mat[i][j] * y[j];
+                    }
+                    y[i] = if h_mat[i][i].abs() > 1e-30 {
+                        sum / h_mat[i][i]
+                    } else {
+                        0.0
+                    };
                 }
-                let denom = (h_mat[j][j] * h_mat[j][j] + h_mat[j + 1][j] * h_mat[j + 1][j]).sqrt();
-                if denom > 1e-30 {
-                    cs[j] = h_mat[j][j] / denom;
-                    sn[j] = h_mat[j + 1][j] / denom;
-                } else {
-                    cs[j] = 1.0;
-                    sn[j] = 0.0;
-                }
-                h_mat[j][j] = cs[j] * h_mat[j][j] + sn[j] * h_mat[j + 1][j];
-                h_mat[j + 1][j] = 0.0;
-                let g_next = -sn[j] * g[j];
-                g[j] *= cs[j];
-                g[j + 1] = g_next;
 
-                k_used = j + 1;
-                if g[j + 1].abs() <= (tol * 0.1).max(1e-12) * beta {
-                    break;
+                let mut dp = vec![0.0_f64; n_tot];
+                for j in 0..k_used {
+                    let yj = y[j];
+                    dp.par_iter_mut()
+                        .zip(basis[j].par_iter())
+                        .for_each(|(d, &b)| *d += yj * b);
                 }
+                dp
             }
-
-            // Back-substitution for GMRES weights y
-            let mut y = vec![0.0_f64; k_used];
-            for i in (0..k_used).rev() {
-                let mut sum = g[i];
-                for j in (i + 1)..k_used {
-                    sum -= h_mat[i][j] * y[j];
-                }
-                y[i] = if h_mat[i][i].abs() > 1e-30 {
-                    sum / h_mat[i][i]
-                } else {
-                    0.0
-                };
-            }
-
-            let mut dp = vec![0.0_f64; n_tot];
-            for j in 0..k_used {
-                let yj = y[j];
-                dp.par_iter_mut()
-                    .zip(basis[j].par_iter())
-                    .for_each(|(d, &b)| *d += yj * b);
-            }
-            dp
         };
 
         // Backtracking positivity guard so psi stays strictly positive
@@ -953,34 +1253,44 @@ pub fn solve_lichnerowicz_from_source(
         }
     }
 
-    // Final synchronized Laplacian, gradient, psi^6, and local 3-Ricci scalar
-    lap_psi = spectral_laplacian(poisson, &psi, false);
-    let psi5_s_mean: f64 = psi
-        .par_iter()
-        .zip(source_s_mpc2.par_iter())
-        .map(|(&p, &s)| p.powi(5) * s)
-        .sum::<f64>()
-        * inv_n_tot;
-    let absorbed_zero_mode = psi5_s_mean;
-    let final_res_sq: f64 = lap_psi
-        .par_iter()
-        .enumerate()
-        .map(|(i, &lp)| {
-            let r = lp + psi[i].powi(5) * source_s_mpc2[i] - psi5_s_mean;
-            r * r
-        })
-        .sum();
-    let rel_res = final_res_sq.sqrt() / (s_norm + 1e-30);
+    // Recompute final Laplacian only if the loop exited without hitting convergence on its last pass
+    let (absorbed_zero_mode, rel_res) = if converged {
+        (last_psi5_s_mean, last_rel_res)
+    } else {
+        lap_psi = spectral_laplacian(poisson, &psi, false);
+        fft_passes += 1;
+        let psi5_s_mean: f64 = psi
+            .par_iter()
+            .zip(source_s_mpc2.par_iter())
+            .map(|(&p, &s)| p.powi(5) * s)
+            .sum::<f64>()
+            * inv_n_tot;
+        let final_res_sq: f64 = lap_psi
+            .par_iter()
+            .enumerate()
+            .map(|(i, &lp)| {
+                let r = lp + psi[i].powi(5) * source_s_mpc2[i] - psi5_s_mean;
+                r * r
+            })
+            .sum();
+        (psi5_s_mean, final_res_sq.sqrt() / (s_norm + 1e-30))
+    };
 
-    let grad_psi = spectral_gradient(poisson, &psi);
-    let a2 = a_d.max(1e-8).powi(2);
-    let inv_a2 = 1.0 / a2;
+    let grad_psi = if compute_spectral_grad {
+        spectral_gradient(poisson, &psi)
+    } else {
+        [Vec::new(), Vec::new(), Vec::new()]
+    };
 
     let psi6: Vec<f64> = psi.par_iter().map(|&p| p.powi(6)).collect();
+    // Physical local 3-Ricci scalar including homogeneous torus zero-mode R_0 = 8 a_D^-2 psi^-5 <psi^5 S>:
+    //   R_geom = 8 a_D^{-2} psi^{-5} (<psi^5 S> - nabla^2 psi)
+    // Reduces to -8 a_D^{-2} psi^{-5} nabla^2 psi whenever <psi^5 S> == 0 (flat EdS / zero-mean source),
+    // while preserving the exact negative spatial curvature sign in open/void-dominated universes.
     let ricci_geom_mpc2: Vec<f64> = psi
         .par_iter()
         .zip(lap_psi.par_iter())
-        .map(|(&p, &lp)| -8.0 * inv_a2 * lp / p.powi(5).max(1e-12))
+        .map(|(&p, &lp)| 8.0 * inv_a2 * (absorbed_zero_mode - lp) / p.powi(5).max(1e-12))
         .collect();
     let ricci_gyr2: Vec<f64> = ricci_geom_mpc2
         .par_iter()
@@ -1014,6 +1324,31 @@ pub fn solve_lichnerowicz_hamiltonian(
     initial_psi: Option<&[f64]>,
     tol: f64,
 ) -> LichnerowiczSolution {
+    solve_lichnerowicz_hamiltonian_inner(
+        poisson,
+        rho_grid,
+        theta_gyr1,
+        sigma2_gyr2,
+        a_d,
+        slicing,
+        initial_psi,
+        tol,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_lichnerowicz_hamiltonian_inner(
+    poisson: &PoissonSolver3D,
+    rho_grid: &[f64],
+    theta_gyr1: &[f64],
+    sigma2_gyr2: &[f64],
+    a_d: f64,
+    slicing: HamiltonianSlicing,
+    initial_psi: Option<&[f64]>,
+    tol: f64,
+    compute_spectral_grad: bool,
+) -> LichnerowiczSolution {
     let n_tot = rho_grid.len();
     assert_eq!(n_tot, poisson.n_grid * poisson.n_grid * poisson.n_grid);
     let (sixteen_pi_g_rho, _) = compute_16pi_g_rho_gyr2(rho_grid, a_d, poisson.units);
@@ -1032,13 +1367,26 @@ pub fn solve_lichnerowicz_hamiltonian(
                 })
                 .collect()
         }
-        HamiltonianSlicing::ConformalNewtonian => sixteen_pi_g_rho
-            .par_iter()
-            .map(|&r16| scale * r16)
-            .collect(),
+        HamiltonianSlicing::ConformalNewtonian => {
+            // Subtract mean 16*pi*G*<rho> so the longitudinal-gauge source is strictly zero-mean
+            // and never introduces a spurious +5*<S>*delta_psi Helmholtz screening term on Gpc boxes.
+            let mean_r16 = sixteen_pi_g_rho.par_iter().sum::<f64>() / (n_tot as f64);
+            sixteen_pi_g_rho
+                .par_iter()
+                .map(|&r16| scale * (r16 - mean_r16))
+                .collect()
+        }
     };
 
-    solve_lichnerowicz_from_source(poisson, &source_s_mpc2, a_d, initial_psi, tol, 8)
+    solve_lichnerowicz_from_source_inner(
+        poisson,
+        &source_s_mpc2,
+        a_d,
+        initial_psi,
+        tol,
+        8,
+        compute_spectral_grad,
+    )
 }
 
 /// Evaluates the exact analytic conformal 3-Ricci tensor `R_ij[psi]` (Task 9.3):
@@ -1126,125 +1474,330 @@ pub fn eval_conformal_killing_shear(
     poisson: &PoissonSolver3D,
     w: &[Vec<f64>; 3],
 ) -> [Vec<f64>; 6] {
-    let n_tot = poisson.n_grid * poisson.n_grid * poisson.n_grid;
-    let gwx = spectral_gradient(poisson, &w[0]);
-    let gwy = spectral_gradient(poisson, &w[1]);
-    let gwz = spectral_gradient(poisson, &w[2]);
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+    let mut wx_hat: Vec<Complex64> = w[0].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mut wy_hat: Vec<Complex64> = w[1].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let mut wz_hat: Vec<Complex64> = w[2].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    poisson.fft_3d_forward(&mut wx_hat);
+    poisson.fft_3d_forward(&mut wy_hat);
+    poisson.fft_3d_forward(&mut wz_hat);
 
-    let mut sxx = vec![0.0_f64; n_tot];
-    let mut sxy = vec![0.0_f64; n_tot];
-    let mut sxz = vec![0.0_f64; n_tot];
-    let mut syy = vec![0.0_f64; n_tot];
-    let mut syz = vec![0.0_f64; n_tot];
-    let mut szz = vec![0.0_f64; n_tot];
+    let dk = 2.0 * PI / poisson.box_size;
+    let half_n = n / 2;
+    let k_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            if n % 2 == 0 && i == half_n {
+                0.0
+            } else {
+                wave_index(i, n) * dk
+            }
+        })
+        .collect();
+    let plane = n * n;
+    let i_unit = Complex64::new(0.0, 1.0);
 
-    for i in 0..n_tot {
-        let div = gwx[0][i] + gwy[1][i] + gwz[2][i];
-        let two_thirds_div = (2.0 / 3.0) * div;
-        sxx[i] = 2.0 * gwx[0][i] - two_thirds_div;
-        syy[i] = 2.0 * gwy[1][i] - two_thirds_div;
-        szz[i] = 2.0 * gwz[2][i] - two_thirds_div;
-        sxy[i] = gwx[1][i] + gwy[0][i];
-        sxz[i] = gwx[2][i] + gwz[0][i];
-        syz[i] = gwy[2][i] + gwz[1][i];
-    }
+    let mut sxx_hat = vec![Complex64::default(); n_tot];
+    let mut sxy_hat = vec![Complex64::default(); n_tot];
+    let mut sxz_hat = vec![Complex64::default(); n_tot];
+    let mut syy_hat = vec![Complex64::default(); n_tot];
+    let mut syz_hat = vec![Complex64::default(); n_tot];
+
+    sxx_hat
+        .par_chunks_exact_mut(plane)
+        .zip(sxy_hat.par_chunks_exact_mut(plane))
+        .zip(sxz_hat.par_chunks_exact_mut(plane))
+        .zip(syy_hat.par_chunks_exact_mut(plane))
+        .zip(syz_hat.par_chunks_exact_mut(plane))
+        .enumerate()
+        .for_each(|(ix, ((((pl_xx, pl_xy), pl_xz), pl_yy), pl_yz))| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    let wx = wx_hat[idx];
+                    let wy = wy_hat[idx];
+                    let wz = wz_hat[idx];
+                    let dx_wx = i_unit * (kx * wx);
+                    let dy_wy = i_unit * (ky * wy);
+                    let dz_wz = i_unit * (kz * wz);
+                    let two_thirds_div = (dx_wx + dy_wy + dz_wz) * (2.0 / 3.0);
+                    pl_xx[off] = dx_wx * 2.0 - two_thirds_div;
+                    pl_yy[off] = dy_wy * 2.0 - two_thirds_div;
+                    pl_xy[off] = i_unit * (ky * wx + kx * wy);
+                    pl_xz[off] = i_unit * (kz * wx + kx * wz);
+                    pl_yz[off] = i_unit * (kz * wy + ky * wz);
+                }
+            }
+        });
+
+    poisson.fft_3d_inverse(&mut sxx_hat);
+    poisson.fft_3d_inverse(&mut sxy_hat);
+    poisson.fft_3d_inverse(&mut sxz_hat);
+    poisson.fft_3d_inverse(&mut syy_hat);
+    poisson.fft_3d_inverse(&mut syz_hat);
+
+    let sxx: Vec<f64> = sxx_hat.into_par_iter().map(|c| c.re).collect();
+    let sxy: Vec<f64> = sxy_hat.into_par_iter().map(|c| c.re).collect();
+    let sxz: Vec<f64> = sxz_hat.into_par_iter().map(|c| c.re).collect();
+    let syy: Vec<f64> = syy_hat.into_par_iter().map(|c| c.re).collect();
+    let syz: Vec<f64> = syz_hat.into_par_iter().map(|c| c.re).collect();
+    // Exact trace-free identity: szz == -(sxx + syy)
+    let szz: Vec<f64> = sxx
+        .par_iter()
+        .zip(syy.par_iter())
+        .map(|(&a, &b)| -(a + b))
+        .collect();
 
     [sxx, sxy, sxz, syy, syz, szz]
 }
 
+/// Applies `-d_a [psi^6 s^a_b]` to a trace-free symmetric tensor `s` in Voigt order
+/// `[xx, xy, xz, yy, yz, zz]` using 8 3D FFTs (5 forward + 3 inverse, exploiting `s_zz = -(s_xx + s_yy)`).
+fn apply_divergence_psi6_shear(
+    poisson: &PoissonSolver3D,
+    psi6: &[f64],
+    s: &[Vec<f64>; 6],
+) -> [Vec<f64>; 3] {
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
+
+    // Voigt indices: 0=xx, 1=xy, 2=xz, 3=yy, 4=yz, 5=zz (with pzz == -(pxx + pyy))
+    let mut pxx: Vec<Complex64> = psi6
+        .par_iter()
+        .zip(s[0].par_iter())
+        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
+        .collect();
+    let mut pxy: Vec<Complex64> = psi6
+        .par_iter()
+        .zip(s[1].par_iter())
+        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
+        .collect();
+    let mut pxz: Vec<Complex64> = psi6
+        .par_iter()
+        .zip(s[2].par_iter())
+        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
+        .collect();
+    let mut pyy: Vec<Complex64> = psi6
+        .par_iter()
+        .zip(s[3].par_iter())
+        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
+        .collect();
+    let mut pyz: Vec<Complex64> = psi6
+        .par_iter()
+        .zip(s[4].par_iter())
+        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
+        .collect();
+
+    poisson.fft_3d_forward(&mut pxx);
+    poisson.fft_3d_forward(&mut pxy);
+    poisson.fft_3d_forward(&mut pxz);
+    poisson.fft_3d_forward(&mut pyy);
+    poisson.fft_3d_forward(&mut pyz);
+
+    let dk = 2.0 * PI / poisson.box_size;
+    let half_n = n / 2;
+    let k_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            if n % 2 == 0 && i == half_n {
+                0.0
+            } else {
+                wave_index(i, n) * dk
+            }
+        })
+        .collect();
+    let plane = n * n;
+    let neg_i = Complex64::new(0.0, -1.0);
+
+    let mut ox = vec![Complex64::default(); n_tot];
+    let mut oy = vec![Complex64::default(); n_tot];
+    let mut oz = vec![Complex64::default(); n_tot];
+
+    ox.par_chunks_exact_mut(plane)
+        .zip(oy.par_chunks_exact_mut(plane))
+        .zip(oz.par_chunks_exact_mut(plane))
+        .enumerate()
+        .for_each(|(ix, ((plx, ply), plz))| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    let c_xx = pxx[idx];
+                    let c_xy = pxy[idx];
+                    let c_xz = pxz[idx];
+                    let c_yy = pyy[idx];
+                    let c_yz = pyz[idx];
+                    let c_zz = -(c_xx + c_yy);
+                    plx[off] = neg_i * (c_xx * kx + c_xy * ky + c_xz * kz);
+                    ply[off] = neg_i * (c_xy * kx + c_yy * ky + c_yz * kz);
+                    plz[off] = neg_i * (c_xz * kx + c_yz * ky + c_zz * kz);
+                }
+            }
+        });
+
+    poisson.fft_3d_inverse(&mut ox);
+    poisson.fft_3d_inverse(&mut oy);
+    poisson.fft_3d_inverse(&mut oz);
+
+    [
+        ox.into_par_iter().map(|c| c.re).collect(),
+        oy.into_par_iter().map(|c| c.re).collect(),
+        oz.into_par_iter().map(|c| c.re).collect(),
+    ]
+}
+
 /// Applies the symmetric positive definite density-weighted Codazzi operator
-/// `B(w)_b = -d_a [psi^6 (L_flat w)^a_b]` in a matrix-free fashion.
-///
-/// Because `nabla_a (sigma^parallel)^a_b = psi^-6 d_a [psi^6 (L_flat w)^a_b]`,
-/// solving `B(w)_b = -psi^6 rhs_b` is algebraically identical to solving
-/// Buchert & Carfora (2008, Eqs. 47–48):
-/// `(\Delta \delta^a_b + (1/3) \nabla^a \nabla_b + R^a_b[\psi]) w^b = rhs_b`,
-/// while keeping `B` strictly symmetric positive definite in the Euclidean inner product for PCG.
+/// `B(w)_b = -d_a [psi^6 (L_flat w)^a_b]` and also returns `L_flat(w)` (16 FFTs total).
+fn apply_weighted_codazzi_spd_with_shear(
+    poisson: &PoissonSolver3D,
+    psi6: &[f64],
+    w: &[Vec<f64>; 3],
+) -> ([Vec<f64>; 3], [Vec<f64>; 6]) {
+    let s = eval_conformal_killing_shear(poisson, w);
+    let out = apply_divergence_psi6_shear(poisson, psi6, &s);
+    (out, s)
+}
+
+#[cfg(test)]
 fn apply_weighted_codazzi_spd(
     poisson: &PoissonSolver3D,
     psi6: &[f64],
     w: &[Vec<f64>; 3],
 ) -> [Vec<f64>; 3] {
+    apply_weighted_codazzi_spd_with_shear(poisson, psi6, w).0
+}
+
+/// Computes `(grad_theta, w_flat, s_long_flat)` for the flat-space comoving Codazzi problem
+/// `B_flat(w_flat) = -(2/3) grad(theta)` from ONE SINGLE forward 3D FFT of `theta`
+/// (1 fwd + 3 inv + 3 inv + 5 inv = 12 FFTs instead of 18 FFTs).
+fn compute_flat_comoving_codazzi_from_theta(
+    poisson: &PoissonSolver3D,
+    theta_gyr1: &[f64],
+) -> ([Vec<f64>; 3], [Vec<f64>; 3], [Vec<f64>; 6]) {
     let n = poisson.n_grid;
     let n_tot = n * n * n;
-    let s = eval_conformal_killing_shear(poisson, w);
+    let mut th_hat: Vec<Complex64> = theta_gyr1
+        .par_iter()
+        .map(|&v| Complex64::new(v, 0.0))
+        .collect();
+    poisson.fft_3d_forward(&mut th_hat);
 
-    // Multiply each symmetric tensor component by psi^6 and compute -d_a (psi^6 s^a_b)
-    // using spectral derivatives (strictly skew-adjoint to `eval_conformal_killing_shear`).
-    let mut prod = vec![0.0_f64; n_tot];
-    let mut out = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
+    let dk = 2.0 * PI / poisson.box_size;
+    let half_n = n / 2;
+    let k_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            if n % 2 == 0 && i == half_n {
+                0.0
+            } else {
+                wave_index(i, n) * dk
+            }
+        })
+        .collect();
+    let plane = n * n;
+    let i_unit = Complex64::new(0.0, 1.0);
 
-    // Voigt indices: 0=xx, 1=xy, 2=xz, 3=yy, 4=yz, 5=zz
-    // Row b = 0: d_x(psi6 s_xx) + d_y(psi6 s_xy) + d_z(psi6 s_xz)
-    // Row b = 1: d_x(psi6 s_xy) + d_y(psi6 s_yy) + d_z(psi6 s_yz)
-    // Row b = 2: d_x(psi6 s_xz) + d_y(psi6 s_yz) + d_z(psi6 s_zz)
-    let spectral_deriv_axis = |field: &[f64], axis: usize| -> Vec<f64> {
-        let mut buf: Vec<Complex64> = field.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
-        poisson.fft_3d_forward(&mut buf);
-        let dk = 2.0 * PI / poisson.box_size;
-        let half_n = n / 2;
-        let plane = n * n;
-        let i_unit = Complex64::new(0.0, 1.0);
-        let k_1d: Vec<f64> = (0..n)
-            .map(|i| {
-                if n % 2 == 0 && i == half_n {
-                    0.0
-                } else {
-                    wave_index(i, n) * dk
-                }
-            })
-            .collect();
-        buf.par_chunks_exact_mut(plane)
-            .enumerate()
-            .for_each(|(ix, pl)| {
+    let mut gx_h = vec![Complex64::default(); n_tot];
+    let mut gy_h = vec![Complex64::default(); n_tot];
+    let mut gz_h = vec![Complex64::default(); n_tot];
+    let mut wx_h = vec![Complex64::default(); n_tot];
+    let mut wy_h = vec![Complex64::default(); n_tot];
+    let mut wz_h = vec![Complex64::default(); n_tot];
+    let mut sxx_h = vec![Complex64::default(); n_tot];
+    let mut sxy_h = vec![Complex64::default(); n_tot];
+    let mut sxz_h = vec![Complex64::default(); n_tot];
+    let mut syy_h = vec![Complex64::default(); n_tot];
+    let mut syz_h = vec![Complex64::default(); n_tot];
+
+    gx_h.par_chunks_exact_mut(plane)
+        .zip(gy_h.par_chunks_exact_mut(plane))
+        .zip(gz_h.par_chunks_exact_mut(plane))
+        .zip(wx_h.par_chunks_exact_mut(plane))
+        .zip(wy_h.par_chunks_exact_mut(plane))
+        .zip(wz_h.par_chunks_exact_mut(plane))
+        .zip(sxx_h.par_chunks_exact_mut(plane))
+        .zip(sxy_h.par_chunks_exact_mut(plane))
+        .zip(sxz_h.par_chunks_exact_mut(plane))
+        .zip(syy_h.par_chunks_exact_mut(plane))
+        .zip(syz_h.par_chunks_exact_mut(plane))
+        .enumerate()
+        .for_each(
+            |(
+                ix,
+                ((((((((((pl_gx, pl_gy), pl_gz), pl_wx), pl_wy), pl_wz), pl_xx), pl_xy), pl_xz), pl_yy), pl_yz),
+            )| {
+                let kx = k_1d[ix];
+                let base_x = ix * plane;
                 for iy in 0..n {
+                    let ky = k_1d[iy];
                     let row = iy * n;
                     for iz in 0..n {
-                        let k_c = match axis {
-                            0 => k_1d[ix],
-                            1 => k_1d[iy],
-                            _ => k_1d[iz],
-                        };
-                        pl[row + iz] *= i_unit * k_c;
+                        let kz = k_1d[iz];
+                        let off = row + iz;
+                        let th = th_hat[base_x + off];
+                        pl_gx[off] = i_unit * (kx * th);
+                        pl_gy[off] = i_unit * (ky * th);
+                        pl_gz[off] = i_unit * (kz * th);
+                        let k2 = kx * kx + ky * ky + kz * kz;
+                        if k2 > 1e-30 {
+                            let inv_k2 = 1.0 / k2;
+                            let w_fac = Complex64::new(0.0, -0.5 * inv_k2) * th;
+                            pl_wx[off] = w_fac * kx;
+                            pl_wy[off] = w_fac * ky;
+                            pl_wz[off] = w_fac * kz;
+                            pl_xx[off] = th * (kx * kx * inv_k2 - 1.0 / 3.0);
+                            pl_yy[off] = th * (ky * ky * inv_k2 - 1.0 / 3.0);
+                            pl_xy[off] = th * (kx * ky * inv_k2);
+                            pl_xz[off] = th * (kx * kz * inv_k2);
+                            pl_yz[off] = th * (ky * kz * inv_k2);
+                        }
                     }
                 }
-            });
-        poisson.fft_3d_inverse(&mut buf);
-        buf.into_par_iter().map(|c| c.re).collect()
-    };
+            },
+        );
 
-    // Reuse each component's psi^6 * s_ab product across both (a,b) and (b,a)
-    // 1. Diagonal components: (0,0)->0, (1,1)->3, (2,2)->5
-    for &(comp, axis) in &[(0usize, 0usize), (3, 1), (5, 2)] {
-        prod.par_iter_mut()
-            .enumerate()
-            .for_each(|(i, p)| *p = psi6[i] * s[comp][i]);
-        let d = spectral_deriv_axis(&prod, axis);
-        out[axis]
-            .par_iter_mut()
-            .zip(d.par_iter())
-            .for_each(|(o, &dv)| *o -= dv);
-    }
+    poisson.fft_3d_inverse(&mut gx_h);
+    poisson.fft_3d_inverse(&mut gy_h);
+    poisson.fft_3d_inverse(&mut gz_h);
+    poisson.fft_3d_inverse(&mut wx_h);
+    poisson.fft_3d_inverse(&mut wy_h);
+    poisson.fft_3d_inverse(&mut wz_h);
+    poisson.fft_3d_inverse(&mut sxx_h);
+    poisson.fft_3d_inverse(&mut sxy_h);
+    poisson.fft_3d_inverse(&mut sxz_h);
+    poisson.fft_3d_inverse(&mut syy_h);
+    poisson.fft_3d_inverse(&mut syz_h);
 
-    // 2. Off-diagonal symmetric components: xy(1), xz(2), yz(4)
-    for &(comp, a, b) in &[(1usize, 0usize, 1usize), (2, 0, 2), (4, 1, 2)] {
-        prod.par_iter_mut()
-            .enumerate()
-            .for_each(|(i, p)| *p = psi6[i] * s[comp][i]);
-        // Contributes -d_b(psi6 s_ab) to out[a] and -d_a(psi6 s_ab) to out[b]
-        let db = spectral_deriv_axis(&prod, b);
-        let da = spectral_deriv_axis(&prod, a);
-        out[a]
-            .par_iter_mut()
-            .zip(db.par_iter())
-            .for_each(|(o, &dv)| *o -= dv);
-        out[b]
-            .par_iter_mut()
-            .zip(da.par_iter())
-            .for_each(|(o, &dv)| *o -= dv);
-    }
-
-    out
+    let grad_theta = [
+        gx_h.into_par_iter().map(|c| c.re).collect(),
+        gy_h.into_par_iter().map(|c| c.re).collect(),
+        gz_h.into_par_iter().map(|c| c.re).collect(),
+    ];
+    let w_flat = [
+        wx_h.into_par_iter().map(|c| c.re).collect(),
+        wy_h.into_par_iter().map(|c| c.re).collect(),
+        wz_h.into_par_iter().map(|c| c.re).collect(),
+    ];
+    let sxx: Vec<f64> = sxx_h.into_par_iter().map(|c| c.re).collect();
+    let sxy: Vec<f64> = sxy_h.into_par_iter().map(|c| c.re).collect();
+    let sxz: Vec<f64> = sxz_h.into_par_iter().map(|c| c.re).collect();
+    let syy: Vec<f64> = syy_h.into_par_iter().map(|c| c.re).collect();
+    let syz: Vec<f64> = syz_h.into_par_iter().map(|c| c.re).collect();
+    let szz: Vec<f64> = sxx
+        .par_iter()
+        .zip(syy.par_iter())
+        .map(|(&a, &b)| -(a + b))
+        .collect();
+    (grad_theta, w_flat, [sxx, sxy, sxz, syy, syz, szz])
 }
 
 /// Evaluates the explicit expanded Buchert & Carfora (2008, Eq. 47) Codazzi operator
@@ -1463,15 +2016,49 @@ pub fn solve_codazzi_momentum_constraint(
     tol: f64,
     max_iters: usize,
 ) -> CodazziShearSolution {
+    solve_codazzi_momentum_constraint_inner(
+        poisson,
+        psi6,
+        theta_gyr1,
+        None,
+        momentum_source_8pig_j,
+        sigma_flat_components,
+        None,
+        initial_w,
+        None,
+        tol,
+        max_iters,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_codazzi_momentum_constraint_inner(
+    poisson: &PoissonSolver3D,
+    psi6: &[f64],
+    theta_gyr1: &[f64],
+    precomputed_grad_theta: Option<&[Vec<f64>; 3]>,
+    momentum_source_8pig_j: Option<&[Vec<f64>; 3]>,
+    sigma_flat_components: Option<&[Vec<f64>; 6]>,
+    precomputed_sigma_perp: Option<&[Vec<f64>; 6]>,
+    initial_w: Option<&[Vec<f64>; 3]>,
+    initial_sigma_long: Option<&[Vec<f64>; 6]>,
+    tol: f64,
+    max_iters: usize,
+) -> CodazziShearSolution {
     let n = poisson.n_grid;
     let n_tot = n * n * n;
     assert_eq!(psi6.len(), n_tot);
     assert_eq!(theta_gyr1.len(), n_tot);
 
     // 1. Build physical RHS: rhs_b = (2/3) d_b theta - (8*pi*G / c^2) J_b
-    let grad_theta = spectral_gradient(poisson, theta_gyr1);
+    let owned_grad_theta;
+    let grad_theta: &[Vec<f64>; 3] = if let Some(gt) = precomputed_grad_theta {
+        gt
+    } else {
+        owned_grad_theta = spectral_gradient(poisson, theta_gyr1);
+        &owned_grad_theta
+    };
     let mut b_vec = [vec![0.0_f64; n_tot], vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]];
-    let inv_n_tot = 1.0 / (n_tot as f64);
 
     for d in 0..3 {
         if let Some(j_src) = momentum_source_8pig_j {
@@ -1491,9 +2078,11 @@ pub fn solve_codazzi_momentum_constraint(
                     *out = -psi6[i] * ((2.0 / 3.0) * grad_theta[d][i]);
                 });
         }
-        // Project onto zero-mean range of divergence operator on periodic T^3
-        let mean_d = b_vec[d].par_iter().sum::<f64>() * inv_n_tot;
-        b_vec[d].par_iter_mut().for_each(|v| *v -= mean_d);
+        // Project onto the exact orthogonal range of the skew-adjoint spectral Codazzi operator
+        // (zeroing k = 0 and the 7 Nyquist-corner modes {0, N/2}^3 in O(N^3) with 0 FFTs).
+        // Without this projection, pointwise multiplication psi^6 * grad(theta) leaks power into
+        // the 7 Nyquist-corner nullspace modes where B(w) == 0, stalling PCG.
+        project_out_codazzi_kernel(&mut b_vec[d], n);
     }
 
     let b_norm = vec3_dot(&b_vec, &b_vec).sqrt();
@@ -1516,20 +2105,25 @@ pub fn solve_codazzi_momentum_constraint(
         };
     }
 
-    // 2. Initialize w (or start from zero / warm start)
-    let mut w = if let Some(w0) = initial_w {
-        if w0[0].len() == n_tot {
-            [w0[0].clone(), w0[1].clone(), w0[2].clone()]
-        } else {
-            [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]]
-        }
+    // 2. Initialize w and its conformal Killing shear sigma_long = L_flat(w)
+    //    (tracked by linearity across PCG updates so the final 8-FFT shear evaluation is free!).
+    let has_init_w = initial_w.is_some_and(|w0| w0[0].len() == n_tot);
+    let mut w = if has_init_w {
+        let w0 = initial_w.unwrap();
+        [w0[0].clone(), w0[1].clone(), w0[2].clone()]
     } else {
         [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]]
     };
 
-    // r = b - B(w)
-    let mut r = if initial_w.is_some() {
-        let bw = apply_weighted_codazzi_spd(poisson, psi6, &w);
+    let (mut r, mut sigma_long) = if has_init_w {
+        let (bw, s0) = if let Some(s_init) = initial_sigma_long {
+            let s_clone: [Vec<f64>; 6] = std::array::from_fn(|c| s_init[c].clone());
+            // Already know L_flat(w0) -> B(w0) costs only 8 FFTs instead of 16!
+            let bw0 = apply_divergence_psi6_shear(poisson, psi6, &s_clone);
+            (bw0, s_clone)
+        } else {
+            apply_weighted_codazzi_spd_with_shear(poisson, psi6, &w)
+        };
         let mut r0 = [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]];
         for d in 0..3 {
             r0[d]
@@ -1537,9 +2131,19 @@ pub fn solve_codazzi_momentum_constraint(
                 .enumerate()
                 .for_each(|(i, rv)| *rv = b_vec[d][i] - bw[d][i]);
         }
-        r0
+        (r0, s0)
     } else {
-        [b_vec[0].clone(), b_vec[1].clone(), b_vec[2].clone()]
+        (
+            [b_vec[0].clone(), b_vec[1].clone(), b_vec[2].clone()],
+            [
+                vec![0.0; n_tot],
+                vec![0.0; n_tot],
+                vec![0.0; n_tot],
+                vec![0.0; n_tot],
+                vec![0.0; n_tot],
+                vec![0.0; n_tot],
+            ],
+        )
     };
 
     // Symmetric congruent spectral preconditioner: M^{-1}(r) = psi^{-3} M_flat^{-1} (psi^{-3} r)
@@ -1567,54 +2171,62 @@ pub fn solve_codazzi_momentum_constraint(
         mid
     };
 
-    let mut z = apply_precond(&r);
-    let mut p = [z[0].clone(), z[1].clone(), z[2].clone()];
-    let mut rz_old = vec3_dot(&r, &z);
     let mut rel_res = vec3_dot(&r, &r).sqrt() / b_norm;
     let mut pcg_iters = 0usize;
 
-    for iter in 0..max_iters.max(1) {
-        if rel_res <= tol {
-            break;
-        }
-        let ap = apply_weighted_codazzi_spd(poisson, psi6, &p);
-        let pap = vec3_dot(&p, &ap);
-        if pap <= 1e-35 {
-            break;
-        }
-        let alpha = rz_old / pap;
-        for d in 0..3 {
-            w[d].par_iter_mut()
-                .zip(p[d].par_iter())
-                .for_each(|(wi, &pi)| *wi += alpha * pi);
-            r[d].par_iter_mut()
-                .zip(ap[d].par_iter())
-                .for_each(|(ri, &api)| *ri -= alpha * api);
-        }
-        pcg_iters = iter + 1;
-        rel_res = vec3_dot(&r, &r).sqrt() / b_norm;
-        if rel_res <= tol {
-            break;
-        }
+    if rel_res > tol {
+        let mut z = apply_precond(&r);
+        let mut p = [z[0].clone(), z[1].clone(), z[2].clone()];
+        let mut rz_old = vec3_dot(&r, &z);
 
-        z = apply_precond(&r);
-        let rz_new = vec3_dot(&r, &z);
-        let beta = rz_new / rz_old.max(1e-35);
-        for d in 0..3 {
-            p[d].par_iter_mut()
-                .zip(z[d].par_iter())
-                .for_each(|(pi, &zi)| *pi = zi + beta * *pi);
+        for iter in 0..max_iters.max(1) {
+            if rel_res <= tol {
+                break;
+            }
+            let (ap, s_p) = apply_weighted_codazzi_spd_with_shear(poisson, psi6, &p);
+            let pap = vec3_dot(&p, &ap);
+            if pap <= 1e-35 {
+                break;
+            }
+            let alpha = rz_old / pap;
+            for d in 0..3 {
+                w[d].par_iter_mut()
+                    .zip(p[d].par_iter())
+                    .for_each(|(wi, &pi)| *wi += alpha * pi);
+                r[d].par_iter_mut()
+                    .zip(ap[d].par_iter())
+                    .for_each(|(ri, &api)| *ri -= alpha * api);
+            }
+            for c in 0..6 {
+                sigma_long[c]
+                    .par_iter_mut()
+                    .zip(s_p[c].par_iter())
+                    .for_each(|(si, &spi)| *si += alpha * spi);
+            }
+            pcg_iters = iter + 1;
+            rel_res = vec3_dot(&r, &r).sqrt() / b_norm;
+            if rel_res <= tol {
+                break;
+            }
+
+            z = apply_precond(&r);
+            let rz_new = vec3_dot(&r, &z);
+            let beta = rz_new / rz_old.max(1e-35);
+            for d in 0..3 {
+                p[d].par_iter_mut()
+                    .zip(z[d].par_iter())
+                    .for_each(|(pi, &zi)| *pi = zi + beta * *pi);
+            }
+            rz_old = rz_new;
         }
-        rz_old = rz_new;
     }
 
-    // Zero mean of w (conformal Killing translation gauge)
+    // Project w out of conformal Killing translation & Nyquist-corner nullspace
+    // (does not alter L_flat(w) = sigma_long since ker(L_flat) == {0, N/2}^3).
     for d in 0..3 {
-        let mw = w[d].par_iter().sum::<f64>() * inv_n_tot;
-        w[d].par_iter_mut().for_each(|v| *v -= mw);
+        project_out_codazzi_kernel(&mut w[d], n);
     }
 
-    let sigma_long = eval_conformal_killing_shear(poisson, &w);
     let sigma2_long_gyr2: Vec<f64> = (0..n_tot)
         .into_par_iter()
         .map(|i| {
@@ -1628,10 +2240,22 @@ pub fn solve_codazzi_momentum_constraint(
         })
         .collect();
 
-    // If full Eulerian shear tensor is provided, isolate its flat transverse component
-    // sigma_perp = sigma_flat - L_flat(w_flat) and combine with Ricci-coupled sigma_long
-    // so vortical/multi-stream transverse shear is preserved alongside longitudinal Ricci shear.
-    let sigma2_total_gyr2 = if let Some(s_flat) = sigma_flat_components {
+    // If transverse shear is precomputed (or full Eulerian shear tensor is provided), combine
+    // divergence-free sigma_perp with Ricci-coupled longitudinal sigma_long.
+    let sigma2_total_gyr2 = if let Some(s_perp) = precomputed_sigma_perp {
+        (0..n_tot)
+            .into_par_iter()
+            .map(|i| {
+                let xx = sigma_long[0][i] + s_perp[0][i];
+                let xy = sigma_long[1][i] + s_perp[1][i];
+                let xz = sigma_long[2][i] + s_perp[2][i];
+                let yy = sigma_long[3][i] + s_perp[3][i];
+                let yz = sigma_long[4][i] + s_perp[4][i];
+                let zz = sigma_long[5][i] + s_perp[5][i];
+                0.5 * (xx * xx + yy * yy + zz * zz + 2.0 * (xy * xy + xz * xz + yz * yz))
+            })
+            .collect()
+    } else if let Some(s_flat) = sigma_flat_components {
         let mut flat_rhs = [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]];
         for d in 0..3 {
             if let Some(j_src) = momentum_source_8pig_j {
@@ -1755,15 +2379,18 @@ pub fn solve_stage9_curvature_state(
     tier: CurvatureCouplingTier,
     slicing: HamiltonianSlicing,
     prev_psi: Option<&[f64]>,
+    prev_w: Option<&[Vec<f64>; 3]>,
 ) -> CurvatureFieldState {
-    let n_tot = poisson.n_grid * poisson.n_grid * poisson.n_grid;
+    let n = poisson.n_grid;
+    let n_tot = n * n * n;
     let kin = compute_eulerian_kinematics_on_mesh(poisson, pos, vel, rho_grid, a_d, h_d_inv_gyr);
     let (sixteen_pi_g_rho, _) = compute_16pi_g_rho_gyr2(rho_grid, a_d, poisson.units);
+    let sixteen_pi_g_rho_mean = sixteen_pi_g_rho.par_iter().sum::<f64>() / (n_tot as f64);
 
     let tol_inner = 1e-10;
     let tol_coupled = 1e-8;
 
-    let mut lich = solve_lichnerowicz_hamiltonian(
+    let mut lich = solve_lichnerowicz_hamiltonian_inner(
         poisson,
         rho_grid,
         &kin.theta_gyr1,
@@ -1772,27 +2399,90 @@ pub fn solve_stage9_curvature_state(
         slicing,
         prev_psi,
         tol_inner,
+        false,
     );
 
     let mut codazzi_sigma2_grid = kin.sigma2_flat_gyr2.clone();
     let mut delta_sigma2_grid = vec![0.0_f64; n_tot];
     let mut coupled_iters = 1usize;
     let mut coupled_residual = lich.relative_residual;
+    let mut cached_w: Option<[Vec<f64>; 3]> = None;
 
     if tier.has_codazzi() {
-        let mut prev_w: Option<[Vec<f64>; 3]> = None;
+        // Precompute grad(theta), current-step flat Codazzi solution w_flat, its longitudinal
+        // shear s_long_flat = L_flat(w_flat), and the divergence-free transverse residual
+        // sigma_perp = sigma_flat - s_long_flat ONCE outside the coupled outer loop.
+        // Starting PCG from (w_flat, s_long_flat) is accurate to O(psi^6 - 1) ~ 1e-5 at the
+        // CURRENT time step, so PCG converges to 1e-10 in 1 iteration!
+        let use_j = matches!(slicing, HamiltonianSlicing::ConformalNewtonian);
+        let (grad_theta, w_flat, s_long_flat) = if !use_j {
+            compute_flat_comoving_codazzi_from_theta(poisson, &kin.theta_gyr1)
+        } else {
+            let gt = spectral_gradient(poisson, &kin.theta_gyr1);
+            let mut flat_rhs = [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]];
+            for d in 0..3 {
+                flat_rhs[d]
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(i, out)| {
+                        *out = -((2.0 / 3.0) * gt[d][i] + kin.momentum_source_8pig_j[d][i]);
+                    });
+                project_out_codazzi_kernel(&mut flat_rhs[d], n);
+            }
+            let wf = apply_flat_codazzi_preconditioner(poisson, &flat_rhs);
+            let slf = eval_conformal_killing_shear(poisson, &wf);
+            (gt, wf, slf)
+        };
+
+        let sigma_perp: [Vec<f64>; 6] = std::array::from_fn(|c| {
+            kin.sigma_flat_components[c]
+                .par_iter()
+                .zip(s_long_flat[c].par_iter())
+                .map(|(&sf, &sl)| sf - sl)
+                .collect()
+        });
+
+        let _ = prev_w;
+        let mut cur_w: Option<[Vec<f64>; 3]> = Some(w_flat);
+        let mut cur_s_long: Option<[Vec<f64>; 6]> = Some(s_long_flat);
+        let mut j_psi4_buf: [Vec<f64>; 3] = if use_j {
+            [vec![0.0; n_tot], vec![0.0; n_tot], vec![0.0; n_tot]]
+        } else {
+            [Vec::new(), Vec::new(), Vec::new()]
+        };
+
         for outer in 0..8 {
-            let cod = solve_codazzi_momentum_constraint(
+            // In SynchronousComoving (B&C08 fluid-orthogonal dust hypersurfaces), J_b == 0.
+            // In ConformalNewtonian slicing, covariant momentum density carries the conformal
+            // metric factor g_{ab}/a^2 = psi^4: J_b = rho * psi^4 * u_b.
+            let j_opt = if use_j {
+                for d in 0..3 {
+                    j_psi4_buf[d]
+                        .par_iter_mut()
+                        .enumerate()
+                        .for_each(|(i, out)| {
+                            *out = lich.psi[i].powi(4) * kin.momentum_source_8pig_j[d][i];
+                        });
+                }
+                Some(&j_psi4_buf)
+            } else {
+                None
+            };
+
+            let cod = solve_codazzi_momentum_constraint_inner(
                 poisson,
                 &lich.psi6,
                 &kin.theta_gyr1,
-                Some(&kin.momentum_source_8pig_j),
-                Some(&kin.sigma_flat_components),
-                prev_w.as_ref(),
+                Some(&grad_theta),
+                j_opt,
+                None,
+                Some(&sigma_perp),
+                cur_w.as_ref(),
+                cur_s_long.as_ref(),
                 tol_inner,
                 32,
             );
-            let next_lich = solve_lichnerowicz_hamiltonian(
+            let next_lich = solve_lichnerowicz_hamiltonian_inner(
                 poisson,
                 rho_grid,
                 &kin.theta_gyr1,
@@ -1801,6 +2491,7 @@ pub fn solve_stage9_curvature_state(
                 slicing,
                 Some(&lich.psi),
                 tol_inner,
+                false,
             );
 
             let psi_diff = next_lich
@@ -1818,12 +2509,14 @@ pub fn solve_stage9_curvature_state(
 
             lich = next_lich;
             codazzi_sigma2_grid = cod.sigma2_total_gyr2;
-            prev_w = Some(cod.w);
+            cur_w = Some(cod.w);
+            cur_s_long = Some(cod.sigma_long_components);
 
             if coupled_residual < tol_coupled {
                 break;
             }
         }
+        cached_w = cur_w;
 
         delta_sigma2_grid = codazzi_sigma2_grid
             .par_iter()
@@ -1831,6 +2524,14 @@ pub fn solve_stage9_curvature_state(
             .map(|(&sc, &sf)| sc - sf)
             .collect();
     }
+
+    // Compute exact spectral grad(psi) once at the end when Tier 3 CFC geodesics need it;
+    // use zero-FFT 4th-order central finite differences for Tier 1/2 diagnostics.
+    let grad_psi = if tier.has_cfc_geodesics() {
+        spectral_gradient(poisson, &lich.psi)
+    } else {
+        gradient_fd4(&lich.psi, n, poisson.dx)
+    };
 
     // Compute Buchert & Carfora (2008) diagnostics & correlation lengths
     let sum_p6: f64 = lich.psi6.par_iter().sum();
@@ -1879,16 +2580,9 @@ pub fn solve_stage9_curvature_state(
         * inv_sum_p6;
 
     // Correlation lengths L_{nabla theta, nabla theta}, L_{delta H_E}, and L_sigma (B&C08)
-    let grad_theta_pec = spectral_gradient(poisson, &kin.theta_pec_gyr1);
+    // via 4th-order periodic finite differences (0 FFTs).
     let theta_pec_sq: f64 = kin.theta_pec_gyr1.par_iter().map(|&t| t * t).sum();
-    let grad_theta_sq: f64 = (0..n_tot)
-        .into_par_iter()
-        .map(|i| {
-            grad_theta_pec[0][i].powi(2)
-                + grad_theta_pec[1][i].powi(2)
-                + grad_theta_pec[2][i].powi(2)
-        })
-        .sum();
+    let grad_theta_sq = sum_grad_sq_fd4(&kin.theta_pec_gyr1, n, poisson.dx);
     let l_grad_theta_mpc = if grad_theta_sq > 1e-30 {
         (theta_pec_sq / grad_theta_sq).sqrt()
     } else {
@@ -1904,12 +2598,8 @@ pub fn solve_stage9_curvature_state(
         .map(|(&tp, &p)| (tp / 3.0) / (p * p).max(1e-6))
         .collect();
     let dh_mean = delta_h_field.par_iter().sum::<f64>() / (n_tot as f64);
-    let grad_dh = spectral_gradient(poisson, &delta_h_field);
     let dh_var: f64 = delta_h_field.par_iter().map(|&v| (v - dh_mean).powi(2)).sum();
-    let grad_dh_sq: f64 = (0..n_tot)
-        .into_par_iter()
-        .map(|i| grad_dh[0][i].powi(2) + grad_dh[1][i].powi(2) + grad_dh[2][i].powi(2))
-        .sum();
+    let grad_dh_sq = sum_grad_sq_fd4(&delta_h_field, n, poisson.dx);
     let l_delta_h_mpc = if grad_dh_sq > 1e-30 {
         (dh_var / grad_dh_sq).sqrt()
     } else {
@@ -1918,38 +2608,37 @@ pub fn solve_stage9_curvature_state(
 
     let sigma_amp: Vec<f64> = codazzi_sigma2_grid.par_iter().map(|&s2| s2.max(0.0).sqrt()).collect();
     let s_mean = sigma_amp.par_iter().sum::<f64>() / (n_tot as f64);
-    let grad_s = spectral_gradient(poisson, &sigma_amp);
     let s_var: f64 = sigma_amp.par_iter().map(|&v| (v - s_mean).powi(2)).sum();
-    let grad_s_sq: f64 = (0..n_tot)
-        .into_par_iter()
-        .map(|i| grad_s[0][i].powi(2) + grad_s[1][i].powi(2) + grad_s[2][i].powi(2))
-        .sum();
+    let grad_s_sq = sum_grad_sq_fd4(&sigma_amp, n, poisson.dx);
     let l_sigma_mpc = if grad_s_sq > 1e-30 {
         (s_var / grad_s_sq).sqrt()
     } else {
         poisson.box_size
     };
 
-    // Riemannian Hamiltonian closure residual on T^3 (accounting for homogeneous zero-mode R_0)
-    let r0_gyr2 = 8.0 * C2_MPC2_PER_GYR2 * lich.absorbed_zero_mode / a_d.max(1e-8).powi(2);
-    let ham_res_abs = (0..n_tot)
+    // Riemannian L^2 (RMS) pointwise Hamiltonian closure residual on T^3 using physical
+    // lich.ricci_gyr2 (which already includes the homogeneous curvature zero-mode R_0).
+    // Taking the L^2 norm avoids sign cancellation between overdense and underdense regions.
+    let ham_res_rms = ((0..n_tot)
         .into_par_iter()
         .map(|i| {
             let p6 = lich.psi6[i];
-            let r_eff = lich.ricci_gyr2[i] + r0_gyr2 / lich.psi[i].powi(5).max(1e-12);
+            let r_phys = lich.ricci_gyr2[i];
             let lhs = match slicing {
                 HamiltonianSlicing::SynchronousComoving => {
-                    r_eff + (2.0 / 3.0) * kin.theta_gyr1[i].powi(2) - 2.0 * codazzi_sigma2_grid[i]
+                    r_phys + (2.0 / 3.0) * kin.theta_gyr1[i].powi(2) - 2.0 * codazzi_sigma2_grid[i]
                         - sixteen_pi_g_rho[i]
                 }
-                HamiltonianSlicing::ConformalNewtonian => r_eff - sixteen_pi_g_rho[i],
+                HamiltonianSlicing::ConformalNewtonian => {
+                    r_phys - (sixteen_pi_g_rho[i] - sixteen_pi_g_rho_mean)
+                }
             };
-            p6 * lhs
+            p6 * lhs * lhs
         })
         .sum::<f64>()
-        .abs()
-        * inv_sum_p6;
-    let hamiltonian_closure_residual = ham_res_abs / (6.0 * h_d_inv_gyr * h_d_inv_gyr).max(1e-30);
+        * inv_sum_p6)
+        .sqrt();
+    let hamiltonian_closure_residual = ham_res_rms / (6.0 * h_d_inv_gyr * h_d_inv_gyr).max(1e-30);
 
     let dressing = compute_ricci_flow_dressing_diagnostics(
         &lich.psi6,
@@ -1979,10 +2668,11 @@ pub fn solve_stage9_curvature_state(
         slicing,
         psi_grid: lich.psi,
         psi6_grid: lich.psi6,
-        grad_psi: lich.grad_psi,
+        grad_psi,
         ricci_gyr2_grid: lich.ricci_gyr2,
         codazzi_sigma2_grid,
         delta_sigma2_grid,
+        codazzi_w_grid: cached_w,
         diagnostics,
         dressing,
     }
@@ -2286,6 +2976,7 @@ mod tests {
             CurvatureCouplingTier::Tier2Codazzi,
             HamiltonianSlicing::SynchronousComoving,
             None,
+            None,
         );
 
         assert!(
@@ -2319,5 +3010,155 @@ mod tests {
         // Verify B&C02/03 Ricci-flow dressing diagnostics
         assert!(state.dressing.nu_global > 0.99 && state.dressing.nu_global < 1.01);
         assert!(state.dressing.nu_halos > state.dressing.nu_voids);
+    }
+
+    #[test]
+    fn test_conformal_newtonian_gpc_no_helmholtz_bias_and_open_ricci_sign() {
+        // 1. Gpc-scale box (L = 3000 Mpc, z = 0) where unsubtracted mean density would create
+        //    a ~5% Helmholtz screening bias +5*<S>*delta_psi in ConformalNewtonian slicing.
+        let n = 16usize;
+        let box_size = 3000.0_f64;
+        let k = 2.0 * PI / box_size;
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+        let a_d = 1.0_f64;
+        let dx = box_size / (n as f64);
+        let poisson = PoissonSolver3D::new(
+            n,
+            box_size,
+            GravityUnits::Cosmological {
+                h0_inv_gyr: h0,
+                omega_m: 1.0,
+            },
+        );
+        let n_tot = n * n * n;
+        let mut rho = vec![0.0_f64; n_tot];
+        let amp = 0.02_f64;
+        for ix in 0..n {
+            let x = (ix as f64) * dx;
+            for iy in 0..n {
+                for iz in 0..n {
+                    rho[idx3d(ix, iy, iz, n)] = 1.0 + amp * (k * x).cos();
+                }
+            }
+        }
+        let zeros = vec![0.0_f64; n_tot];
+        let sol = solve_lichnerowicz_hamiltonian(
+            &poisson,
+            &rho,
+            &zeros,
+            &zeros,
+            a_d,
+            HamiltonianSlicing::ConformalNewtonian,
+            None,
+            1e-12,
+        );
+        // Exact Newtonian weak-field potential: nabla^2 Phi = 4*pi*G*delta_rho = (3/2) H0^2 delta
+        // => Phi = -(3/2) H0^2 amp cos(kx) / k^2, so psi - 1 = -Phi / (2 c^2) = +(3/4) H0^2 amp cos(kx) / (k^2 c^2)
+        let psi_amp_expected = 0.75 * h0 * h0 * amp / (k * k * C2_MPC2_PER_GYR2);
+        let psi_amp_num = sol.psi[idx3d(0, 0, 0, n)] - 1.0;
+        let rel_err = (psi_amp_num - psi_amp_expected).abs() / psi_amp_expected.abs();
+        assert!(
+            rel_err < 1e-3,
+            "ConformalNewtonian Gpc box showed Helmholtz screening bias: num={:.6e}, expected={:.6e}, rel_err={:.3e}",
+            psi_amp_num,
+            psi_amp_expected,
+            rel_err
+        );
+
+        // 2. Open / void-dominated universe (Omega_m = 0.3, H = H0 => R_0 = 6 H0^2 (Omega_m - 1) < 0):
+        //    verify physical negative <R>_{psi^6} and positive geodesic-ball volume excess!
+        let poisson_open = PoissonSolver3D::new(
+            n,
+            100.0,
+            GravityUnits::Cosmological {
+                h0_inv_gyr: h0,
+                omega_m: 0.3,
+            },
+        );
+        let dx_o = 100.0 / (n as f64);
+        let k_o = 2.0 * PI / 100.0;
+        let mut pos_o = Vec::with_capacity(n_tot);
+        let mut vel_o = Vec::with_capacity(n_tot);
+        let mut rho_o = vec![0.0_f64; n_tot];
+        for ix in 0..n {
+            let x = (ix as f64) * dx_o;
+            for iy in 0..n {
+                let y = (iy as f64) * dx_o;
+                for iz in 0..n {
+                    let z = (iz as f64) * dx_o;
+                    pos_o.push([x, y, z]);
+                    vel_o.push([0.0, 0.0, 0.0]);
+                    rho_o[idx3d(ix, iy, iz, n)] = 1.0 + 0.05 * (k_o * x).cos();
+                }
+            }
+        }
+        let open_state = solve_stage9_curvature_state(
+            &poisson_open,
+            &pos_o,
+            &vel_o,
+            &rho_o,
+            1.0,
+            h0,
+            0.3,
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::SynchronousComoving,
+            None,
+            None,
+        );
+        let r_expected_open = 6.0 * h0 * h0 * (0.3 - 1.0);
+        assert!(
+            open_state.diagnostics.mean_ricci_riem_gyr2 < 0.0,
+            "Open universe must have negative mean 3-Ricci scalar, got {:.3e}",
+            open_state.diagnostics.mean_ricci_riem_gyr2
+        );
+        assert!(
+            ((open_state.diagnostics.mean_ricci_riem_gyr2 - r_expected_open) / r_expected_open).abs() < 1e-3,
+            "Open universe <R> mismatch: num={:.6e} vs expected={:.6e}",
+            open_state.diagnostics.mean_ricci_riem_gyr2,
+            r_expected_open
+        );
+        assert!(
+            open_state.dressing.geodesic_ball_volume_excess > 0.0,
+            "Negatively curved universe must have positive geodesic-ball volume excess, got {:.3e}",
+            open_state.dressing.geodesic_ball_volume_excess
+        );
+
+        // 3. Nyquist-rich noisy grid: verify Codazzi PCG converges to < 1e-10 in <= 12 iters
+        //    (no stall on the 7 Nyquist-corner nullspace modes).
+        let mut psi6_noisy = vec![1.0_f64; n_tot];
+        let mut theta_noisy = vec![0.0_f64; n_tot];
+        for ix in 0..n {
+            for iy in 0..n {
+                for iz in 0..n {
+                    let idx = idx3d(ix, iy, iz, n);
+                    let alt = if (ix + iy + iz) % 2 == 0 { 1.0 } else { -1.0 };
+                    let alt_x = if ix % 2 == 0 { 1.0 } else { -1.0 };
+                    psi6_noisy[idx] = 1.0 + 0.08 * alt + 0.05 * ((ix as f64) * 2.0 * PI / (n as f64)).cos();
+                    theta_noisy[idx] = 0.1 * ((ix as f64) * 2.0 * PI / (n as f64)).sin()
+                        + 0.04 * alt_x * ((iy as f64) * 2.0 * PI / (n as f64)).cos();
+                }
+            }
+        }
+        let cod_noisy = solve_codazzi_momentum_constraint(
+            &poisson_open,
+            &psi6_noisy,
+            &theta_noisy,
+            None,
+            None,
+            None,
+            1e-10,
+            24,
+        );
+        assert!(
+            cod_noisy.relative_residual < 1e-10,
+            "Nyquist-rich Codazzi PCG stalled at {:.3e} after {} iters",
+            cod_noisy.relative_residual,
+            cod_noisy.pcg_iters
+        );
+        assert!(
+            cod_noisy.pcg_iters <= 12,
+            "Nyquist-rich Codazzi PCG took too many iters: {}",
+            cod_noisy.pcg_iters
+        );
     }
 }

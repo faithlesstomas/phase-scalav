@@ -3785,4 +3785,195 @@ mod analytic_tests {
         assert!(curv3.diagnostics.mean_sigma2_codazzi_gyr2 > 0.0);
         assert!(curv3.diagnostics.l_grad_theta_mpc > 0.0 && curv3.diagnostics.l_delta_h_mpc > 0.0);
     }
+
+    #[test]
+    fn test_stage9_post_collapse_multistream_tier1_tier2_tier3_integrability() {
+        // Genuine post-shell-crossing, multi-stream, virializing 3D triaxial collapse across
+        // None, Tier 1, Tier 2, and Tier 3 (with CFC+lapse geodesics & coordinate velocity
+        // consistency) in closed-loop Backreaction mode.
+        let n_grid = 12usize;
+        let box_size = 64.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.05_f64;
+        let a_end = 0.35_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let dx = box_size / (n_grid as f64);
+        let k1 = 2.0 * PI / box_size;
+        let n_tot = n_grid * n_grid * n_grid;
+        let h_i_kms = h0_kmsmpc / a_init.powf(1.5);
+        let u_scale = a_init / KMS_PER_MPCGYR;
+
+        // Triaxial growing-mode Zel'dovich IC strong enough to shell-cross well before a_end = 0.35
+        // (amp_x = 0.28 => shell crossing at a_sc ~ a_init / 0.28 ~ 0.18, deep multi-stream by 0.35)
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    let px = -(0.28 / k1) * (k1 * qx).sin();
+                    let py = -(0.20 / k1) * (k1 * qy).sin();
+                    let pz = -(0.14 / k1) * (k1 * qz).sin();
+                    sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                    sheet.vx[idx] = a_init * h_i_kms * px;
+                    sheet.vy[idx] = a_init * h_i_kms * py;
+                    sheet.vz[idx] = a_init * h_i_kms * pz;
+                }
+            }
+        }
+        let pos_0: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel_0: Vec<[f64; 3]> = (0..n_tot)
+            .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+            .collect();
+        let cells_0 = crate::watershed::compute_cell_quantities(&sheet, a_init);
+        let part_0 = crate::watershed::compute_watershed_partition_full(&sheet, &cells_0, 8);
+        let bmesh_0 = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &part_0);
+
+        let mut final_a_by_tier = Vec::new();
+        for tier in [
+            CurvatureCouplingTier::None,
+            CurvatureCouplingTier::Tier1Riemannian,
+            CurvatureCouplingTier::Tier2Codazzi,
+            CurvatureCouplingTier::Tier3CfcGeodesic,
+        ] {
+            let mut sim = TetPmSimulation::new_with_params(
+                n_grid,
+                box_size,
+                1.0e14,
+                pos_0.clone(),
+                vel_0.clone(),
+                Vec::new(),
+                h0,
+                1.0,
+                a_init,
+                t_init,
+                CosmologyMode::ClosedLoopBuchert,
+                crate::apsd::ApsdConfig::disabled(),
+            );
+            sim.set_curvature_coupling(tier, HamiltonianSlicing::SynchronousComoving);
+
+            let mut steps = 0usize;
+            let mut max_inv_tets = 0usize;
+            let mut last_diag = None;
+            while sim.a_d < a_end && steps < 180 {
+                steps += 1;
+                let diag = sim.step(None);
+                max_inv_tets = max_inv_tets.max(diag.inverted_tets);
+                // Exact torus Stokes cancellation holds even after caustic folding & under Tier 3
+                assert!(
+                    diag.q_torus_signed_gyr2.abs() < 1e-11,
+                    "Tier {:?} step {} violated torus Stokes closure: {:e}",
+                    tier,
+                    steps,
+                    diag.q_torus_signed_gyr2
+                );
+                // Exact Buchert Hamiltonian integrability: Om_m + Om_R + Om_Q == 1
+                let omega_sum = diag.om_m + diag.om_r + diag.om_q;
+                assert!(
+                    (omega_sum - 1.0).abs() < 1e-10,
+                    "Tier {:?} step {} violated Omega closure: sum={:.12}",
+                    tier,
+                    steps,
+                    omega_sum
+                );
+                last_diag = Some(diag);
+            }
+            let diag = last_diag.unwrap();
+            assert!(
+                sim.a_d >= a_end,
+                "Tier {:?} failed to reach a_end={}: stopped at {}",
+                tier,
+                a_end,
+                sim.a_d
+            );
+            assert!(
+                max_inv_tets > 0,
+                "Tier {:?} did not enter post-shell-crossing multi-stream regime (inverted_tets=0)",
+                tier
+            );
+
+            // Evaluate Riemannian watershed basins with synchronized coordinate velocities
+            let coord_vel = sim.coordinate_velocities_supercomoving();
+            let b_states = bmesh_0.evaluate_basins_tetpm_with_virial_and_curvature(
+                &sim.pos,
+                &coord_vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                sim.a_d,
+                sim.hubble_inv_gyr(),
+                sim.h0_inv_gyr,
+                sim.omega_m,
+                sim.curvature_metric_eval(),
+            );
+            let any_collapsed = b_states.iter().any(|s| s.caustic_folded || s.virial_ratio_2k_w < 3.0);
+            assert!(
+                any_collapsed,
+                "Tier {:?}: expected collapsed/virializing overdense basin post shell-crossing",
+                tier
+            );
+
+            if tier.has_lichnerowicz() {
+                let curv = sim.last_curvature_state.as_ref().unwrap();
+                assert!(
+                    curv.psi_grid.iter().all(|&p| p.is_finite() && p > 0.5 && p < 2.0),
+                    "Tier {:?}: non-finite or unphysical psi in post-collapse multi-stream regime",
+                    tier
+                );
+                assert!(
+                    curv.ricci_gyr2_grid.iter().all(|&r| r.is_finite()),
+                    "Tier {:?}: non-finite Ricci scalar post-collapse",
+                    tier
+                );
+                assert!(
+                    curv.diagnostics.coupled_residual < 1e-8,
+                    "Tier {:?}: post-collapse coupled residual exceeded 1e-8: {:.3e}",
+                    tier,
+                    curv.diagnostics.coupled_residual
+                );
+                assert!(
+                    curv.diagnostics.hamiltonian_closure_residual < 1e-7,
+                    "Tier {:?}: post-collapse Hamiltonian closure exceeded 1e-7: {:.3e}",
+                    tier,
+                    curv.diagnostics.hamiltonian_closure_residual
+                );
+                assert!(
+                    curv.diagnostics.max_abs_psi6_minus_1 > 1e-7,
+                    "Tier {:?}: expected measurable GR conformal curvature post-collapse",
+                    tier
+                );
+                // Exact Riemannian volume additivity across all watershed basins on T^3
+                let (vol_riem_torus, _) = sim.audit_torus_riemannian_volume();
+                let sum_basin_riem: f64 = b_states.iter().map(|s| s.v_raw_signed).sum();
+                assert!(
+                    ((sum_basin_riem - vol_riem_torus) / vol_riem_torus).abs() < 1e-12,
+                    "Tier {:?}: post-collapse Riemannian partition volume mismatch: {} vs {}",
+                    tier,
+                    sum_basin_riem,
+                    vol_riem_torus
+                );
+            }
+            final_a_by_tier.push((tier, diag.a_d));
+        }
+
+        // Physical consistency across all tiers: GR relativistic corrections on a 64 Mpc box are
+        // O(Phi/c^2) << 1%, so Tier 1/2/3 must remain closely consistent with flat baseline None.
+        let a_none = final_a_by_tier[0].1;
+        for &(tier, a_val) in &final_a_by_tier[1..] {
+            let rel = (a_val - a_none).abs() / a_none;
+            assert!(
+                rel < 1e-2,
+                "Tier {:?} diverged excessively from flat baseline: a={:.6} vs a_none={:.6}",
+                tier,
+                a_val,
+                a_none
+            );
+        }
+    }
 }

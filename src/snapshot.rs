@@ -17,9 +17,10 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::apsd::ApsdConfig;
+use crate::boundary::LagrangianBoundaryMesh;
 use crate::curvature::{CurvatureCouplingTier, HamiltonianSlicing};
 use crate::deposit::kuhn_tet_vertices_by_cell;
-use crate::hybrid::{DomainTracker, HybridStepRecord};
+use crate::hybrid::{DomainTracker, HybridStepRecord, SubdomainRaychaudhuri};
 use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::kuhn::eval_tetrahedron_fluxes;
 use crate::vqza_native::KMS_PER_MPCGYR;
@@ -691,6 +692,9 @@ fn compute_snapshot_invariant_fields(sim: &TetPmSimulation) -> SnapshotInvariant
     let mut cell_jacobian_j = vec![0.0_f64; n_cells];
     let mut cell_inv_tets = vec![0_u8; n_cells];
 
+    let coord_vel = sim.coordinate_velocities_supercomoving();
+    let vel_slice: &[[f64; 3]] = &coord_vel;
+
     cell_i
         .par_iter_mut()
         .zip(&mut cell_ii)
@@ -719,10 +723,10 @@ fn compute_snapshot_invariant_fields(sim: &TetPmSimulation) -> SnapshotInvariant
                     sim.pos[v[3]],
                 ];
                 let v_arr = [
-                    sim.vel[v[0]],
-                    sim.vel[v[1]],
-                    sim.vel[v[2]],
-                    sim.vel[v[3]],
+                    vel_slice[v[0]],
+                    vel_slice[v[1]],
+                    vel_slice[v[2]],
+                    vel_slice[v[3]],
                 ];
                 let (vol_signed, flux_i, flux_ii, flux_iii) =
                     eval_tetrahedron_fluxes(&p_arr, &v_arr, sim.box_size, inv_box);
@@ -765,7 +769,8 @@ fn compute_snapshot_eulerian_velocity(sim: &TetPmSimulation) -> Vec<f64> {
     let inv_dx = 1.0 / dx;
     let v_kms_scale = inv_a * KMS_PER_MPCGYR;
 
-    for (p, u) in sim.pos.iter().zip(&sim.vel) {
+    let coord_vel = sim.coordinate_velocities_supercomoving();
+    for (p, u) in sim.pos.iter().zip(coord_vel.iter()) {
         let gx = p[0].rem_euclid(sim.box_size) * inv_dx;
         let gy = p[1].rem_euclid(sim.box_size) * inv_dx;
         let gz = p[2].rem_euclid(sim.box_size) * inv_dx;
@@ -821,8 +826,23 @@ fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<()
     write_attr_f64(grp.id, "a_d_curr", tracker.a_d_curr)?;
     write_attr_f64(grp.id, "h_d_prev_inv_gyr", tracker.h_d_prev_inv_gyr)?;
     write_attr_f64(grp.id, "prev_t_gyr", tracker.prev_t_gyr)?;
+    write_attr_u64(
+        grp.id,
+        "total_hierarchical_merges",
+        tracker.total_hierarchical_merges as u64,
+    )?;
 
     let nb = tracker.min_vol_halo.len() as u64;
+    write_attr_u64(grp.id, "n_basins", nb)?;
+    if tracker.total_hierarchical_merges > 0 && !tracker.boundary_mesh.vertex_basin_id.is_empty() {
+        let vbid_u64: Vec<u64> = tracker
+            .boundary_mesh
+            .vertex_basin_id
+            .iter()
+            .map(|&b| b as u64)
+            .collect();
+        write_dataset_u64(grp.id, "vertex_basin_id", &[vbid_u64.len() as u64], &vbid_u64)?;
+    }
     write_dataset_f64(grp.id, "basin_a", &[nb], &tracker.a_sub)?;
     write_dataset_f64(grp.id, "basin_adot", &[nb], &tracker.adot_sub)?;
     write_dataset_f64(grp.id, "basin_addot", &[nb], &tracker.addot_sub)?;
@@ -895,6 +915,40 @@ fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<()
     write_dataset_f64(grp.id, "sub_virial_ratio_2k_w", &[nb], &sub_virial_ratio_2k_w)?;
     write_dataset_f64(grp.id, "sub_phi_well_depth", &[nb], &sub_phi_well_depth)?;
     write_dataset_u8(grp.id, "sub_has_live_virial", &[nb], &sub_has_live_virial)?;
+
+    let sub_inv_i: Vec<f64> = tracker.subdomains.iter().map(|s| s.inv_i).collect();
+    let sub_inv_ii: Vec<f64> = tracker.subdomains.iter().map(|s| s.inv_ii).collect();
+    let sub_inv_iii: Vec<f64> = tracker.subdomains.iter().map(|s| s.inv_iii).collect();
+    let sub_a_const: Vec<f64> = tracker.subdomains.iter().map(|s| s.a_const).collect();
+    let sub_l_eff_mpc: Vec<f64> = tracker.subdomains.iter().map(|s| s.l_eff_mpc).collect();
+    let sub_t_turn: Vec<f64> = tracker.subdomains.iter().map(|s| s.t_turn).collect();
+    let sub_t_coll_exact: Vec<f64> = tracker.subdomains.iter().map(|s| s.t_coll_exact).collect();
+    let sub_xi_sc: Vec<f64> = tracker
+        .subdomains
+        .iter()
+        .map(|s| s.xi_sc.unwrap_or(-1.0))
+        .collect();
+    let sub_caustic_folded: Vec<u8> = tracker
+        .subdomains
+        .iter()
+        .map(|s| if s.caustic_folded { 1 } else { 0 })
+        .collect();
+    let sub_q_merge_mem: Vec<f64> = tracker.subdomains.iter().map(|s| s.q_merge_mem).collect();
+    let sub_t_merge: Vec<f64> = tracker.subdomains.iter().map(|s| s.t_merge).collect();
+    let sub_tau_merge_mem: Vec<f64> = tracker.subdomains.iter().map(|s| s.tau_merge_mem).collect();
+
+    write_dataset_f64(grp.id, "sub_inv_i", &[nb], &sub_inv_i)?;
+    write_dataset_f64(grp.id, "sub_inv_ii", &[nb], &sub_inv_ii)?;
+    write_dataset_f64(grp.id, "sub_inv_iii", &[nb], &sub_inv_iii)?;
+    write_dataset_f64(grp.id, "sub_a_const", &[nb], &sub_a_const)?;
+    write_dataset_f64(grp.id, "sub_l_eff_mpc", &[nb], &sub_l_eff_mpc)?;
+    write_dataset_f64(grp.id, "sub_t_turn", &[nb], &sub_t_turn)?;
+    write_dataset_f64(grp.id, "sub_t_coll_exact", &[nb], &sub_t_coll_exact)?;
+    write_dataset_f64(grp.id, "sub_xi_sc", &[nb], &sub_xi_sc)?;
+    write_dataset_u8(grp.id, "sub_caustic_folded", &[nb], &sub_caustic_folded)?;
+    write_dataset_f64(grp.id, "sub_q_merge_mem", &[nb], &sub_q_merge_mem)?;
+    write_dataset_f64(grp.id, "sub_t_merge", &[nb], &sub_t_merge)?;
+    write_dataset_f64(grp.id, "sub_tau_merge_mem", &[nb], &sub_tau_merge_mem)?;
 
     let nh = tracker.history.len() as u64;
     if nh > 0 {
@@ -990,8 +1044,50 @@ pub fn restore_tracker_from_group(
     tracker.a_d_curr = read_attr_f64(grp.id, "a_d_curr")?;
     tracker.h_d_prev_inv_gyr = read_attr_f64(grp.id, "h_d_prev_inv_gyr")?;
     tracker.prev_t_gyr = read_attr_f64(grp.id, "prev_t_gyr")?;
+    if let Ok(hm) = read_attr_u64(grp.id, "total_hierarchical_merges") {
+        tracker.total_hierarchical_merges = hm as usize;
+    }
 
-    let nb = tracker.min_vol_halo.len();
+    let min_vol = read_dataset_f64(grp.id, "min_vol_halo")?;
+    let vir_u8 = read_dataset_u8(grp.id, "is_virialised")?;
+    let saved_nb = min_vol.len();
+
+    // If hierarchical merging contracted the domain partition prior to checkpointing,
+    // rebuild `boundary_mesh` and resize `subdomains` from the saved contracted topology.
+    if grp.link_exists("vertex_basin_id") && saved_nb > 0 {
+        let vbid_u64 = read_dataset_u64(grp.id, "vertex_basin_id")?;
+        let n_grid = tracker.boundary_mesh.n_grid;
+        let box_size = tracker.boundary_mesh.box_size;
+        let expected_cells = n_grid * n_grid * n_grid;
+        if vbid_u64.len() == expected_cells
+            && grp.link_exists("w_lagrangian")
+            && grp.link_exists("is_void")
+        {
+            let w_lag = read_dataset_f64(grp.id, "w_lagrangian")?;
+            let void_u8 = read_dataset_u8(grp.id, "is_void")?;
+            if w_lag.len() == saved_nb && void_u8.len() == saved_nb {
+                let cell_basin_id: Vec<usize> = vbid_u64.into_iter().map(|b| b as usize).collect();
+                let is_void: Vec<bool> = void_u8.into_iter().map(|x| x != 0).collect();
+                tracker.boundary_mesh = LagrangianBoundaryMesh::from_cell_partition(
+                    n_grid,
+                    box_size,
+                    saved_nb,
+                    cell_basin_id,
+                    w_lag.clone(),
+                    is_void,
+                );
+                if tracker.subdomains.len() != saved_nb {
+                    tracker.subdomains = vec![SubdomainRaychaudhuri::default(); saved_nb];
+                }
+                for (s, &w) in tracker.subdomains.iter_mut().zip(&w_lag) {
+                    s.w_lag = w;
+                    s.tau_merge_mem = 0.5;
+                }
+            }
+        }
+    }
+
+    let nb = tracker.boundary_mesh.n_basins;
     if grp.link_exists("basin_a") {
         let a_s = read_dataset_f64(grp.id, "basin_a")?;
         if a_s.len() == nb {
@@ -1040,9 +1136,18 @@ pub fn restore_tracker_from_group(
             tracker.rho_ratio_sub = rr_s;
         }
     }
+    if grp.link_exists("basin_l_eff_mpch") {
+        let le_s = read_dataset_f64(grp.id, "basin_l_eff_mpch")?;
+        if le_s.len() == nb {
+            tracker.l_eff_sub_mpch = le_s.clone();
+            if tracker.subdomains.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(le_s) {
+                    s.l_eff_mpch = x;
+                }
+            }
+        }
+    }
 
-    let min_vol = read_dataset_f64(grp.id, "min_vol_halo")?;
-    let vir_u8 = read_dataset_u8(grp.id, "is_virialised")?;
     if min_vol.len() == nb {
         tracker.min_vol_halo = min_vol;
     }
@@ -1144,6 +1249,95 @@ pub fn restore_tracker_from_group(
             if v.len() == nb {
                 for (s, x) in tracker.subdomains.iter_mut().zip(v) {
                     s.has_live_virial = x != 0;
+                }
+            }
+        }
+        if grp.link_exists("sub_inv_i") && grp.link_exists("sub_inv_ii") && grp.link_exists("sub_inv_iii") {
+            let vi = read_dataset_f64(grp.id, "sub_inv_i")?;
+            let vii = read_dataset_f64(grp.id, "sub_inv_ii")?;
+            let viii = read_dataset_f64(grp.id, "sub_inv_iii")?;
+            if vi.len() == nb && vii.len() == nb && viii.len() == nb {
+                let two_thirds = 2.0 / 3.0;
+                for k in 0..nb {
+                    let s = &mut tracker.subdomains[k];
+                    s.inv_i = vi[k];
+                    s.inv_ii = vii[k];
+                    s.inv_iii = viii[k];
+                    s.gamma_1 = 2.0 * vii[k] - two_thirds * vi[k] * vi[k];
+                    s.gamma_2 = 6.0 * viii[k] - two_thirds * vi[k] * vii[k];
+                    s.gamma_3 = 2.0 * vi[k] * viii[k] - two_thirds * vii[k] * vii[k];
+                }
+            }
+        }
+        if grp.link_exists("sub_a_const") {
+            let v = read_dataset_f64(grp.id, "sub_a_const")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.a_const = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_l_eff_mpc") {
+            let v = read_dataset_f64(grp.id, "sub_l_eff_mpc")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.l_eff_mpc = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_t_turn") {
+            let v = read_dataset_f64(grp.id, "sub_t_turn")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.t_turn = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_t_coll_exact") {
+            let v = read_dataset_f64(grp.id, "sub_t_coll_exact")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.t_coll_exact = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_xi_sc") {
+            let v = read_dataset_f64(grp.id, "sub_xi_sc")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.xi_sc = if x >= 0.0 { Some(x) } else { None };
+                }
+            }
+        }
+        if grp.link_exists("sub_caustic_folded") {
+            let v = read_dataset_u8(grp.id, "sub_caustic_folded")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.caustic_folded = x != 0;
+                }
+            }
+        }
+        if grp.link_exists("sub_q_merge_mem") {
+            let v = read_dataset_f64(grp.id, "sub_q_merge_mem")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.q_merge_mem = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_t_merge") {
+            let v = read_dataset_f64(grp.id, "sub_t_merge")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.t_merge = x;
+                }
+            }
+        }
+        if grp.link_exists("sub_tau_merge_mem") {
+            let v = read_dataset_f64(grp.id, "sub_tau_merge_mem")?;
+            if v.len() == nb {
+                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
+                    s.tau_merge_mem = x;
                 }
             }
         }
@@ -1373,12 +1567,13 @@ fn write_hdf5_internal(
         write_dataset_f64(ps.id, "canonical_velocities", &[n_tot, 3], &u_flat)?;
 
         if include_analysis_fields {
+            let coord_vel = sim.coordinate_velocities_supercomoving();
             let mut v_pec_flat = Vec::with_capacity((n_tot as usize) * 3);
             let v_pec_scale = KMS_PER_MPCGYR / sim.a_d.max(1e-8);
             for i in 0..(n_tot as usize) {
-                v_pec_flat.push(sim.vel[i][0] * v_pec_scale);
-                v_pec_flat.push(sim.vel[i][1] * v_pec_scale);
-                v_pec_flat.push(sim.vel[i][2] * v_pec_scale);
+                v_pec_flat.push(coord_vel[i][0] * v_pec_scale);
+                v_pec_flat.push(coord_vel[i][1] * v_pec_scale);
+                v_pec_flat.push(coord_vel[i][2] * v_pec_scale);
             }
             write_dataset_f64(ps.id, "peculiar_velocities_kms", &[n_tot, 3], &v_pec_flat)?;
 
@@ -2396,5 +2591,145 @@ mod tests {
 
         let _ = std::fs::remove_file(&snap_path);
         let _ = std::fs::remove_file(&slice_path);
+    }
+
+    #[test]
+    fn test_hdf5_restart_after_hierarchical_merge() {
+        let n_grid = 8usize;
+        let box_size = 20.0_f64;
+        let n_tot = n_grid * n_grid * n_grid;
+        let h0 = 70.0 * crate::vqza_native::COSM_H_0_INV_GYR;
+
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        for p in &mut pos {
+            p[0] *= box_size;
+            p[1] *= box_size;
+            p[2] *= box_size;
+        }
+        let vel = vec![[0.0; 3]; n_tot];
+        let sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            0.5,
+            5.0,
+            CosmologyMode::ClosedLoopBuchert,
+            ApsdConfig::disabled(),
+        );
+
+        let make_unmerged_tracker = || {
+            let mut cell_basin_id = vec![0usize; n_tot];
+            let mut counts = vec![0usize; 8];
+            for ix in 0..n_grid {
+                let bx = if ix < n_grid / 2 { 0 } else { 1 };
+                for iy in 0..n_grid {
+                    let by = if iy < n_grid / 2 { 0 } else { 1 };
+                    for iz in 0..n_grid {
+                        let bz = if iz < n_grid / 2 { 0 } else { 1 };
+                        let b = bx * 4 + by * 2 + bz;
+                        cell_basin_id[crate::poisson::idx3d(ix, iy, iz, n_grid)] = b;
+                        counts[b] += 1;
+                    }
+                }
+            }
+            let w_lag: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+            let is_void = vec![false, false, false, false, true, true, true, true];
+            let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+                n_grid,
+                box_size,
+                8,
+                cell_basin_id,
+                w_lag.clone(),
+                is_void,
+            );
+            let dom_inputs: Vec<crate::vqza_native::DomainInput> = (0..8)
+                .map(|k| crate::vqza_native::DomainInput {
+                    w_lagrangian: w_lag[k],
+                    i_av: if k < 4 { -0.05 } else { 0.05 },
+                    ii_av: 0.001,
+                    iii_av: 0.0,
+                    sigma_v_kms: 15.0,
+                    l_eff_mpc: (w_lag[k] * box_size.powi(3)).cbrt(),
+                })
+                .collect();
+            DomainTracker::new("twd".to_string(), 2, bmesh, &dom_inputs, 0.1, h0, box_size)
+        };
+
+        let mut merged_tr = make_unmerged_tracker();
+        for k in 0..8 {
+            merged_tr.a_sub[k] = 0.35 + 0.04 * (k as f64);
+            merged_tr.adot_sub[k] = merged_tr.a_sub[k] * (0.08 - 0.01 * (k as f64));
+            merged_tr.addot_sub[k] = -0.015 * merged_tr.a_sub[k];
+            merged_tr.q_sub_gyr2[k] = 0.003 * (k as f64) - 0.004;
+            merged_tr.r_curv_sub_gyr2[k] = 0.01 - 0.003 * (k as f64);
+            merged_tr.is_virialised[k] = k < 4;
+        }
+        // Contract 8 basins -> 6 basins
+        merged_tr.apply_hierarchical_merge(
+            &[0, 0, 1, 1, 2, 3, 4, 5],
+            6,
+            5.0,
+            crate::hybrid::DomainEvolutionMode::TetpmDirect,
+        );
+        merged_tr.total_hierarchical_merges = 2;
+        assert_eq!(merged_tr.boundary_mesh.n_basins, 6);
+        assert_eq!(merged_tr.subdomains.len(), 6);
+
+        let tmp_h5 = std::env::temp_dir().join("test_stage9_merged_restart.h5");
+        write_hdf5_snapshot(
+            &tmp_h5,
+            &sim,
+            0.5,
+            1.0,
+            None,
+            &[],
+            Some(&merged_tr),
+            None,
+            false,
+        )
+        .expect("Failed to write merged checkpoint");
+
+        // Restore into a fresh unmerged 8-basin tracker (simulating --restart after merge!)
+        let mut restored_tr = make_unmerged_tracker();
+        assert_eq!(restored_tr.boundary_mesh.n_basins, 8);
+        load_hdf5_snapshot(&tmp_h5, None, Some(&mut restored_tr))
+            .expect("Failed to load merged checkpoint");
+
+        assert_eq!(restored_tr.boundary_mesh.n_basins, 6);
+        assert_eq!(restored_tr.subdomains.len(), 6);
+        assert_eq!(restored_tr.total_hierarchical_merges, 2);
+        assert_eq!(
+            restored_tr.boundary_mesh.vertex_basin_id,
+            merged_tr.boundary_mesh.vertex_basin_id
+        );
+        assert_eq!(
+            restored_tr.boundary_mesh.faces.len(),
+            merged_tr.boundary_mesh.faces.len()
+        );
+        for k in 0..6 {
+            assert!((restored_tr.a_sub[k] - merged_tr.a_sub[k]).abs() < 1e-14);
+            assert!((restored_tr.adot_sub[k] - merged_tr.adot_sub[k]).abs() < 1e-14);
+            assert!((restored_tr.q_sub_gyr2[k] - merged_tr.q_sub_gyr2[k]).abs() < 1e-14);
+            assert!((restored_tr.r_curv_sub_gyr2[k] - merged_tr.r_curv_sub_gyr2[k]).abs() < 1e-14);
+            assert!(
+                (restored_tr.subdomains[k].q_merge_mem - merged_tr.subdomains[k].q_merge_mem).abs()
+                    < 1e-14
+            );
+            assert!(
+                (restored_tr.subdomains[k].t_merge - merged_tr.subdomains[k].t_merge).abs() < 1e-14
+            );
+            assert!(
+                (restored_tr.subdomains[k].tau_merge_mem - merged_tr.subdomains[k].tau_merge_mem)
+                    .abs()
+                    < 1e-14
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp_h5);
     }
 }

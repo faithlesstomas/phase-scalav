@@ -454,14 +454,11 @@ impl LagrangianBoundaryMesh {
                         let dv_3 = (1.0 / 6.0) * dot(psi_a, dpsi_cross);
                         let dvol_flux = dv_1 + dv_2 + dv_3;
 
-                        // Conformal Riemannian face weight \bar{\psi}^6_f (1.0 in flat space)
-                        let face_w = if let Some(p6) = psi6_vert {
-                            (p6[ia] + p6[ib] + p6[ic]) / 3.0
-                        } else {
-                            1.0
-                        };
-
-                        // Velocity 2-form fluxes on Eulerian boundary element 2 * dA_f = dx_ab x dx_ac
+                        // Velocity 2-form fluxes on Eulerian boundary element 2 * dA_f = dx_ab x dx_ac.
+                        // These remain unweighted on \partial D_k so that the flat Stokes integral
+                        // \int_{\partial D_k} \omega_{I,II,III} is strictly Galilean-invariant; the
+                        // Riemannian conformal excess (\psi^6 - 1) is added per interior Kuhn simplex
+                        // below so that d(\mu \omega) boundary-gradient leakage never contaminates I, II, III.
                         let ua = vel[ia];
                         let ub = vel[ib];
                         let uc = vel[ic];
@@ -474,20 +471,20 @@ impl LagrangianBoundaryMesh {
                         let folded_lag_area = if tri_folded { lag_area } else { 0.0 };
                         let u_sum = [ua[0] + ub[0] + uc[0], ua[1] + ub[1] + uc[1], ua[2] + ub[2] + uc[2]];
 
-                        // 1. First invariant flux: (1/6) psi6_f * u_sum . (dx_ab x dx_ac)
-                        let di_flux = (1.0 / 6.0) * face_w * dot(u_sum, two_da);
+                        // 1. First invariant flux: (1/6) u_sum . (dx_ab x dx_ac)
+                        let di_flux = (1.0 / 6.0) * dot(u_sum, two_da);
 
-                        // 2. Second invariant flux: (1/12) psi6_f * u_sum . (du_ab x dx_ac - du_ac x dx_ab)
+                        // 2. Second invariant flux: (1/12) u_sum . (du_ab x dx_ac - du_ac x dx_ab)
                         let cu1 = cross(du_ab, dx_ac);
                         let cu2 = cross(du_ac, dx_ab);
                         let diff_cu = [cu1[0] - cu2[0], cu1[1] - cu2[1], cu1[2] - cu2[2]];
-                        let dii_flux = (1.0 / 12.0) * face_w * dot(u_sum, diff_cu);
+                        let dii_flux = (1.0 / 12.0) * dot(u_sum, diff_cu);
 
-                        // 3. Third invariant flux: (1/6) psi6_f * ua . (du_ab x du_ac)
+                        // 3. Third invariant flux: (1/6) ua . (du_ab x du_ac)
                         let du_cross = cross(du_ab, du_ac);
-                        let diii_flux = (1.0 / 6.0) * face_w * dot(ua, du_cross);
+                        let diii_flux = (1.0 / 6.0) * dot(ua, du_cross);
 
-                        // 4. Optional boundary gravitational acceleration flux: (1/6) psi6_f * g_sum . (dx_ab x dx_ac)
+                        // 4. Optional boundary gravitational acceleration flux: (1/6) g_sum . (dx_ab x dx_ac)
                         let dg_flux = if let Some(f_arr) = forces {
                             let ga = f_arr[ia];
                             let gb = f_arr[ib];
@@ -497,7 +494,7 @@ impl LagrangianBoundaryMesh {
                                 ga[1] + gb[1] + gc[1],
                                 ga[2] + gb[2] + gc[2],
                             ];
-                            (1.0 / 6.0) * face_w * dot(g_sum, two_da)
+                            (1.0 / 6.0) * dot(g_sum, two_da)
                         } else {
                             0.0
                         };
@@ -533,50 +530,73 @@ impl LagrangianBoundaryMesh {
                 },
             );
 
-        // Optional exact interior Kuhn-simplex Riemannian volume excess:
-        // dV_Riem(D_k) = \sum_{c \in D_k} \sum_{s=0}^5 (\bar{\psi}^6_{T_{c,s}} - 1) V_Eucl(T_{c,s})
-        // Guarantees \sum_k V_Riem(D_k) == \sum_{T \in T^3} \bar{\psi}^6_T V_T to machine precision.
-        let riem_dv_totals: Vec<f64> = if let Some(p6) = psi6_vert {
+        // Optional exact interior Kuhn-simplex Riemannian conformal excess:
+        // dX_Riem(D_k) = \sum_{c \in D_k} \sum_{s=0}^5 (\bar{\psi}^6_{T_{c,s}} - 1) F_X(T_{c,s})
+        // for X in {V, I, II, III, div(g)}.
+        // Combining with the flat boundary Stokes integral \int_{\partial D_k} \omega_X yields
+        // \sum_{T \in D_k} \bar{\psi}^6_T F_X(T) identically, preserving exact Galilean boost
+        // invariance (u -> u + u_0), exact equivalence-principle shift invariance (g -> g + g_0),
+        // exact agreement with kuhn::eval_tetrahedron_fluxes_riemannian, and zero cost when flat.
+        let riem_excess: Vec<[f64; 5]> = if let Some(p6) = psi6_vert {
             let n = self.n_grid;
             let n_cells = n * n * n;
-            let zero_v = [[0.0_f64; 3]; 4];
             (0..n_cells)
                 .into_par_iter()
                 .chunks(1024)
                 .fold(
-                    || vec![0.0_f64; nb],
+                    || vec![[0.0_f64; 5]; nb],
                     |mut acc, chunk| {
                         for c_idx in chunk {
                             let b_id = self.vertex_basin_id[c_idx];
                             if b_id >= nb {
                                 continue;
                             }
-                            let mut cell_dv = 0.0_f64;
+                            let mut cell_ex = [0.0_f64; 5];
                             for sub in 0..6 {
                                 let tv = kuhn_tet_vertices_by_cell(n, c_idx, sub);
                                 let p_arr = [pos[tv[0]], pos[tv[1]], pos[tv[2]], pos[tv[3]]];
-                                let (vol_s, _, _, _) =
-                                    eval_tetrahedron_fluxes(&p_arr, &zero_v, l, inv_box);
+                                let v_arr = [vel[tv[0]], vel[tv[1]], vel[tv[2]], vel[tv[3]]];
+                                let (vol_s, f_i, f_ii, f_iii) =
+                                    eval_tetrahedron_fluxes(&p_arr, &v_arr, l, inv_box);
                                 let psi6_avg =
                                     0.25 * (p6[tv[0]] + p6[tv[1]] + p6[tv[2]] + p6[tv[3]]);
-                                cell_dv += (psi6_avg - 1.0) * vol_s;
+                                let w_ex = psi6_avg - 1.0;
+                                cell_ex[0] += w_ex * vol_s;
+                                cell_ex[1] += w_ex * f_i;
+                                cell_ex[2] += w_ex * f_ii;
+                                cell_ex[3] += w_ex * f_iii;
+                                if let Some(f_arr) = forces {
+                                    let g_arr = [
+                                        f_arr[tv[0]],
+                                        f_arr[tv[1]],
+                                        f_arr[tv[2]],
+                                        f_arr[tv[3]],
+                                    ];
+                                    let (_, f_g, _, _) =
+                                        eval_tetrahedron_fluxes(&p_arr, &g_arr, l, inv_box);
+                                    cell_ex[4] += w_ex * f_g;
+                                }
                             }
-                            acc[b_id] += cell_dv;
+                            for m in 0..5 {
+                                acc[b_id][m] += cell_ex[m];
+                            }
                         }
                         acc
                     },
                 )
                 .reduce(
-                    || vec![0.0_f64; nb],
+                    || vec![[0.0_f64; 5]; nb],
                     |mut a, b| {
                         for k in 0..nb {
-                            a[k] += b[k];
+                            for m in 0..5 {
+                                a[k][m] += b[k][m];
+                            }
                         }
                         a
                     },
                 )
         } else {
-            vec![0.0_f64; nb]
+            vec![[0.0_f64; 5]; nb]
         };
 
         // Internal Lagrangian velocity dispersion tensor Pi_ij = <v_i v_j>_k - <v_i>_k <v_j>_k
@@ -606,7 +626,7 @@ impl LagrangianBoundaryMesh {
             .map(|k| {
                 let v_lag = self.w_lagrangian[k] * box_vol;
                 let v_eucl_raw = v_lag + flux_totals[k][0];
-                let v_raw = v_eucl_raw + riem_dv_totals[k];
+                let v_raw = v_eucl_raw + riem_excess[k][0];
                 let caustic_folded = v_raw <= 1e-3 * v_lag;
                 let vol = v_raw.max(1e-6 * v_lag);
                 let riemannian_volume_factor = if psi6_vert.is_some() && v_eucl_raw.abs() > 1e-12 * v_lag {
@@ -629,11 +649,11 @@ impl LagrangianBoundaryMesh {
                     (0.0, 0.0, 0.0, 0.0, 0.0)
                 } else {
                     let inv_vol = 1.0 / vol.max(1e-30);
-                    let i_av = (flux_totals[k][1] * inv_vol) * s1;
-                    let ii_av = (flux_totals[k][2] * inv_vol) * s2;
-                    let iii_av = (flux_totals[k][3] * inv_vol) * s3;
+                    let i_av = ((flux_totals[k][1] + riem_excess[k][1]) * inv_vol) * s1;
+                    let ii_av = ((flux_totals[k][2] + riem_excess[k][2]) * inv_vol) * s2;
+                    let iii_av = ((flux_totals[k][3] + riem_excess[k][3]) * inv_vol) * s3;
                     let q_kin = 2.0 * ii_av - (2.0 / 3.0) * i_av * i_av;
-                    let g_div_gyr2 = (flux_totals[k][6] * inv_vol) * s2;
+                    let g_div_gyr2 = ((flux_totals[k][6] + riem_excess[k][4]) * inv_vol) * s2;
                     (i_av, ii_av, iii_av, q_kin, g_div_gyr2)
                 };
 
@@ -1885,20 +1905,27 @@ mod tests {
             assert!((b.riemannian_volume_factor - 1.0).abs() < 1e-13);
         }
 
-        // 2. Curved Riemannian metric: exact periodic T^3 additivity & Stokes cancellation
+        // 2. Curved Riemannian metric: exact periodic T^3 additivity & exact agreement
+        // with kuhn::eval_tetrahedron_fluxes_riemannian for V, I, II, III.
         let st_riem = bmesh.evaluate_basins_with_forces_and_psi6(&pos, &vel, None, Some(&psi6_vert), 1.0);
         let inv_box = 1.0 / box_size;
-        let zero_v = [[0.0_f64; 3]; 4];
         let mut expected_riem_vol = 0.0_f64;
+        let mut expected_riem_fi = 0.0_f64;
+        let mut expected_riem_fii = 0.0_f64;
+        let mut expected_riem_fiii = 0.0_f64;
         for c_idx in 0..n_tot {
             for sub in 0..6 {
                 let tv = kuhn_tet_vertices_by_cell(n_grid, c_idx, sub);
                 let p_arr = [pos[tv[0]], pos[tv[1]], pos[tv[2]], pos[tv[3]]];
+                let v_arr = [vel[tv[0]], vel[tv[1]], vel[tv[2]], vel[tv[3]]];
                 let p6_arr = [psi6_vert[tv[0]], psi6_vert[tv[1]], psi6_vert[tv[2]], psi6_vert[tv[3]]];
-                let (v_riem, _, _, _) = crate::kuhn::eval_tetrahedron_fluxes_riemannian(
-                    &p_arr, &zero_v, &p6_arr, box_size, inv_box,
+                let (v_riem, fi_r, fii_r, fiii_r) = crate::kuhn::eval_tetrahedron_fluxes_riemannian(
+                    &p_arr, &v_arr, &p6_arr, box_size, inv_box,
                 );
                 expected_riem_vol += v_riem;
+                expected_riem_fi += fi_r;
+                expected_riem_fii += fii_r;
+                expected_riem_fiii += fiii_r;
             }
         }
         let sum_riem_vol: f64 = st_riem.iter().map(|s| s.v_raw_signed).sum();
@@ -1908,14 +1935,148 @@ mod tests {
             sum_riem_vol,
             expected_riem_vol
         );
-
-        // Exact Riemannian Stokes flux cancellation: \sum_k \int_{\partial D_k} \psi^6 u . dA == 0
-        let sum_riem_i_flux: f64 = st_riem.iter().map(|s| s.volume * s.i_av).sum();
+        let sum_riem_fi: f64 = st_riem.iter().map(|s| s.volume * s.i_av).sum();
+        let sum_riem_fii: f64 = st_riem.iter().map(|s| s.volume * s.ii_av).sum();
+        let sum_riem_fiii: f64 = st_riem.iter().map(|s| s.volume * s.iii_av).sum();
         assert!(
-            sum_riem_i_flux.abs() < 1e-11,
-            "Riemannian Gauss-Stokes flux cancellation failed: {:e}",
-            sum_riem_i_flux
+            (sum_riem_fi - expected_riem_fi).abs() < 1e-10 * (1.0 + expected_riem_fi.abs()),
+            "Riemannian I flux mismatch: {} vs {}",
+            sum_riem_fi,
+            expected_riem_fi
         );
+        assert!(
+            (sum_riem_fii - expected_riem_fii).abs() < 1e-10 * (1.0 + expected_riem_fii.abs()),
+            "Riemannian II flux mismatch: {} vs {}",
+            sum_riem_fii,
+            expected_riem_fii
+        );
+        assert!(
+            (sum_riem_fiii - expected_riem_fiii).abs() < 1e-10 * (1.0 + expected_riem_fiii.abs()),
+            "Riemannian III flux mismatch: {} vs {}",
+            sum_riem_fiii,
+            expected_riem_fiii
+        );
+
+        // Exact flat Gauss-Stokes flux cancellation when psi6 == 1
+        let sum_flat_i_flux: f64 = st_ones.iter().map(|s| s.volume * s.i_av).sum();
+        assert!(
+            sum_flat_i_flux.abs() < 1e-11,
+            "Flat Gauss-Stokes flux cancellation failed: {:e}",
+            sum_flat_i_flux
+        );
+    }
+
+    #[test]
+    fn test_riemannian_galilean_velocity_boost_invariance() {
+        let n_grid = 12usize;
+        let box_size = 10.0_f64;
+        let two_pi = 2.0 * PI / box_size;
+
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let n_tot = n_grid * n_grid * n_grid;
+        let mut psi6_vert = vec![1.0_f64; n_tot];
+        let mut forces = vec![[0.0_f64; 3]; n_tot];
+
+        for idx in 0..n_tot {
+            let x = sheet.x[idx];
+            let y = sheet.y[idx];
+            let z = sheet.z[idx];
+            let dx = 0.08 * (two_pi * x + two_pi * y).sin();
+            let dy = 0.07 * (two_pi * y - two_pi * z).cos();
+            let dz = 0.06 * (two_pi * z + two_pi * x).sin();
+            sheet.x[idx] = (x + dx).rem_euclid(box_size);
+            sheet.y[idx] = (y + dy).rem_euclid(box_size);
+            sheet.z[idx] = (z + dz).rem_euclid(box_size);
+
+            sheet.vx[idx] = 12.0 * (two_pi * x).sin() + 7.0 * (two_pi * y + two_pi * z).cos();
+            sheet.vy[idx] = -9.0 * (two_pi * y).cos() + 5.0 * (two_pi * x - two_pi * z).sin();
+            sheet.vz[idx] = 10.0 * (two_pi * z).sin() - 6.0 * (two_pi * x + two_pi * y).cos();
+
+            forces[idx] = [
+                -4.0 * (two_pi * x).cos(),
+                3.0 * (two_pi * y).sin(),
+                -2.5 * (two_pi * z).cos(),
+            ];
+            // Strongly varying positive conformal weight psi^6(x)
+            psi6_vert[idx] = 1.0
+                + 0.25 * (two_pi * sheet.x[idx]).cos()
+                - 0.15 * (two_pi * sheet.y[idx] - two_pi * sheet.z[idx]).sin();
+        }
+
+        let cells = compute_cell_quantities(&sheet, 1.0);
+        let part = compute_watershed_partition_full(&sheet, &cells, 8);
+        let bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &part);
+
+        let pos: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.vx[i], sheet.vy[i], sheet.vz[i]]).collect();
+        let boost = [500.0_f64, -350.0, 420.0];
+        let vel_boosted: Vec<[f64; 3]> = vel
+            .iter()
+            .map(|u| [u[0] + boost[0], u[1] + boost[1], u[2] + boost[2]])
+            .collect();
+        let g_shift = [80.0_f64, -60.0, 45.0];
+        let forces_shifted: Vec<[f64; 3]> = forces
+            .iter()
+            .map(|g| [g[0] + g_shift[0], g[1] + g_shift[1], g[2] + g_shift[2]])
+            .collect();
+
+        let base = bmesh.evaluate_basins_with_forces_and_psi6(
+            &pos,
+            &vel,
+            Some(&forces),
+            Some(&psi6_vert),
+            1.0,
+        );
+        let boosted = bmesh.evaluate_basins_with_forces_and_psi6(
+            &pos,
+            &vel_boosted,
+            Some(&forces_shifted),
+            Some(&psi6_vert),
+            1.0,
+        );
+
+        for (k, (a, b)) in base.iter().zip(&boosted).enumerate() {
+            let scale_i = 1.0 + a.i_av.abs();
+            let scale_ii = 1.0 + a.ii_av.abs();
+            let scale_iii = 1.0 + a.iii_av.abs();
+            let scale_q = 1.0 + a.q_kin.abs();
+            let scale_g = 1.0 + a.g_div_gyr2.abs();
+            assert!(
+                (a.i_av - b.i_av).abs() < 1e-10 * scale_i,
+                "Basin {} I_av violated Galilean invariance: {} vs {}",
+                k,
+                a.i_av,
+                b.i_av
+            );
+            assert!(
+                (a.ii_av - b.ii_av).abs() < 1e-9 * scale_ii,
+                "Basin {} II_av violated Galilean invariance: {} vs {}",
+                k,
+                a.ii_av,
+                b.ii_av
+            );
+            assert!(
+                (a.iii_av - b.iii_av).abs() < 1e-8 * scale_iii,
+                "Basin {} III_av violated Galilean invariance: {} vs {}",
+                k,
+                a.iii_av,
+                b.iii_av
+            );
+            assert!(
+                (a.q_kin - b.q_kin).abs() < 1e-9 * scale_q,
+                "Basin {} Q_kin violated Galilean invariance: {} vs {}",
+                k,
+                a.q_kin,
+                b.q_kin
+            );
+            assert!(
+                (a.g_div_gyr2 - b.g_div_gyr2).abs() < 1e-10 * scale_g,
+                "Basin {} g_div violated equivalence-principle shift invariance: {} vs {}",
+                k,
+                a.g_div_gyr2,
+                b.g_div_gyr2
+            );
+        }
     }
 
     #[test]

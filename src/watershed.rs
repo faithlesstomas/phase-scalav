@@ -1160,4 +1160,51 @@ mod tests {
             max_i_sm
         );
     }
+
+    #[test]
+    fn test_contract_basins_preserves_volume_and_stokes() {
+        let box_size = 32.0;
+        let mut s = PhaseSpaceSheet::new_unperturbed(12, box_size);
+        let k0 = 2.0 * std::f64::consts::PI / box_size;
+        s.apply_sinusoidal_wave(k0, k0, 0.0, 0.025);
+        s.apply_sinusoidal_wave(0.0, k0, k0, -0.02);
+        s.apply_sinusoidal_wave(2.0 * k0, 0.0, k0, 0.012);
+
+        let cells = compute_cell_quantities(&s, 1.0);
+        let mut part = compute_watershed_partition_full(&s, &cells, 8);
+        let orig_n = part.basins.len();
+        assert!(orig_n >= 4, "Need at least 4 basins to test contraction, got {}", orig_n);
+
+        let orig_vol = part.total_volume;
+        let orig_cells: usize = part.basins.iter().map(|b| b.cell_count).sum();
+        let orig_stokes_i = part.stokes_i_sum;
+        let orig_stokes_ii = part.stokes_ii_sum;
+
+        // Pair up basins (0,1) -> 0, (2,3) -> 1, rest shifted down
+        let mut old_to_new = vec![0usize; orig_n];
+        old_to_new[0] = 0;
+        old_to_new[1] = 0;
+        old_to_new[2] = 1;
+        old_to_new[3] = 1;
+        for k in 4..orig_n {
+            old_to_new[k] = k - 2;
+        }
+        let new_n = orig_n - 2;
+        let exp_vol_0 = part.basins[0].volume + part.basins[1].volume;
+        let exp_cells_0 = part.basins[0].cell_count + part.basins[1].cell_count;
+
+        part.contract_basins(&old_to_new, new_n, box_size);
+
+        assert_eq!(part.basins.len(), new_n);
+        assert_eq!(part.basins[0].cell_count, exp_cells_0);
+        assert!((part.basins[0].volume - exp_vol_0).abs() / orig_vol < 1e-14);
+        assert!((part.total_volume - orig_vol).abs() / orig_vol < 1e-14);
+        let new_cells: usize = part.basins.iter().map(|b| b.cell_count).sum();
+        assert_eq!(new_cells, orig_cells);
+        let w_sum: f64 = part.basins.iter().map(|b| b.w_lagrangian).sum();
+        assert!((w_sum - 1.0).abs() < 1e-14);
+        assert!((part.stokes_i_sum - orig_stokes_i).abs() < 1e-13);
+        assert!((part.stokes_ii_sum - orig_stokes_ii).abs() < 1e-13);
+        assert!(part.cell_basin_id.iter().all(|&b| b < new_n));
+    }
 }
