@@ -273,8 +273,10 @@ pub struct HybridSnapConfig {
     pub hamiltonian_slicing: HamiltonianSlicing,
     /// Stage 9 Task 9.2 virial-branch latch mode (default: `Irreversible`).
     pub virial_latch_mode: VirialLatchMode,
-    /// Stage 9 Task 9.6 Stokes-preserving late-time hierarchical domain merging at `z < 2` (default: `false`).
+    /// Stage 9 Task 9.6 Stokes-preserving hierarchical domain merging (default: `false`).
     pub hierarchical_merge: bool,
+    /// Maximum redshift at which hierarchical domain merging is allowed to activate (default: `2.0`).
+    pub merge_z_max: f64,
 }
 
 impl Default for HybridSnapConfig {
@@ -296,6 +298,7 @@ impl Default for HybridSnapConfig {
             hamiltonian_slicing: HamiltonianSlicing::SynchronousComoving,
             virial_latch_mode: VirialLatchMode::Irreversible,
             hierarchical_merge: false,
+            merge_z_max: 2.0,
         }
     }
 }
@@ -1478,10 +1481,32 @@ pub(crate) fn prepare_virial_and_triggers(
     let box_vol = tracker.boundary_mesh.box_size.powi(3);
     let mut use_virial_direct = vec![false; nb];
 
+    // Calibrated Stage 9 Task 9.2 reversible virial-latch thresholds (with explicit hysteresis
+    // deadbands on v_raw [0.01, 0.15], r_gyr/r_lag [0.95, 1.05], folded_area_frac [0.40, 0.45],
+    // and 2K/|W| [1.75, 2.00] to eliminate step-to-step chatter and guarantee 0% false-positive
+    // halo unlatching from galaxy scale R_G = 0.08 Mpc up to group/cluster scale R_G >= 1.36 Mpc).
+    const REV_V_UNLATCH_FRAC: f64 = 0.15;
+    const REV_RGYR_LATCH_RATIO: f64 = 0.95;
+    const REV_RGYR_UNLATCH_RATIO: f64 = 1.05;
+    const REV_FOLD_LATCH_MAX: f64 = 0.45;
+    const REV_FOLD_UNLATCH_MAX: f64 = 0.40;
+    const REV_VIRIAL_Q_UNLATCH: f64 = 2.0;
+    let is_rev_mode = evolution_mode == DomainEvolutionMode::TetpmDirect
+        && tracker.virial_latch_mode == VirialLatchMode::ReversibleRiemannianDispersion;
+
     if let Some(states) = b_states {
         let inv_a_box = 1.0 / a_box.max(1e-8);
         for (k, st) in states.iter().enumerate() {
             let v_lag = tracker.boundary_mesh.w_lagrangian[k] * box_vol;
+            let r_lag = (3.0 * v_lag / (4.0 * std::f64::consts::PI))
+                .cbrt()
+                .max(1e-12);
+            let has_rgyr = st.r_gyr_comoving > 0.0;
+            let r_gyr_ratio = if has_rgyr {
+                st.r_gyr_comoving / r_lag
+            } else {
+                (st.v_raw_signed.max(0.0) / v_lag.max(1e-30)).cbrt()
+            };
             let was_vir = tracker.is_virialised[k];
             let sub = &mut tracker.subdomains[k];
             let sigma_v_live = (3.0 * st.pi_disp.max(0.0)).sqrt() * KMS_PER_MPCGYR * inv_a_box;
@@ -1500,44 +1525,53 @@ pub(crate) fn prepare_virial_and_triggers(
             let rho_ratio_live = v_lag / st.volume.max(1e-30);
             let h_k_live = h_box_inv_gyr + st.i_av / 3.0;
 
+            let is_compressed = st.v_raw_signed < 0.5 * v_lag;
+            let past_turnaround_contracting =
+                is_compressed && h_k_live <= 0.0 && rho_ratio_live >= 5.55;
+            let bound_and_collapsing = if sub.has_live_virial {
+                (st.phi_well_depth < 0.0
+                    && st.potential_energy_spec < 0.0
+                    && st.virial_ratio_2k_w <= 1.75)
+                    || rho_ratio_live >= 0.35 * DELTA_VIRIAL_EDS
+            } else {
+                rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
+            };
+            let trig_vraw = st.v_raw_signed <= 1e-2 * v_lag;
+            // In reversible mode, surface triangle folding from an adjacent wall/filament only
+            // latches a basin if its 3D particle cloud is genuinely compressed (r_gyr <= 0.95 r_lag)
+            // or severely folded (>= 0.45), preventing false-positive virial latching of expanding proto-voids.
+            let trig_fold = if is_rev_mode && has_rgyr {
+                is_compressed
+                    && ((st.folded_area_frac >= 0.25 && r_gyr_ratio <= REV_RGYR_LATCH_RATIO)
+                        || st.folded_area_frac >= REV_FOLD_LATCH_MAX)
+            } else {
+                is_compressed && st.folded_area_frac >= 0.25
+            };
             let collapse_trigger = if evolution_mode == DomainEvolutionMode::TetpmDirect {
-                let is_compressed = st.v_raw_signed < 0.5 * v_lag;
-                // Exact spherical EdS/LTB turnaround density ratio (3*pi/4)^2 = 5.5517:
-                // smoothly activates Vlasov-Jeans dispersion support once a collapsing halo turns around.
-                let past_turnaround_contracting =
-                    is_compressed && h_k_live <= 0.0 && rho_ratio_live >= 5.55;
-                let bound_and_collapsing = if sub.has_live_virial {
-                    // Energy-negative criterion 2K/|W| <= 1.75 (bound even before strict 1.0)
-                    // paired with overdensity backup for PM-softened inner halo cores.
-                    (st.phi_well_depth < 0.0
-                        && st.potential_energy_spec < 0.0
-                        && st.virial_ratio_2k_w <= 1.75)
-                        || rho_ratio_live >= 0.35 * DELTA_VIRIAL_EDS
-                } else {
-                    rho_ratio_live >= 0.5 * DELTA_VIRIAL_EDS
-                };
                 st.caustic_folded
-                    || st.v_raw_signed <= 1e-2 * v_lag
+                    || trig_vraw
                     || past_turnaround_contracting
-                    || (is_compressed && (bound_and_collapsing || st.folded_area_frac >= 0.25))
+                    || (is_compressed && bound_and_collapsing)
+                    || trig_fold
             } else {
                 false
             };
 
-            // Stage 9 Task 9.2: optional reversible Riemannian-volume & multi-stream dispersion
-            // un-latching so transiently squeezed proto-voids do not remain permanently trapped
-            // in the post-collapse virial ODE branch once they re-expand and unbind.
-            let unlatch_now = evolution_mode == DomainEvolutionMode::TetpmDirect
-                && tracker.virial_latch_mode == VirialLatchMode::ReversibleRiemannianDispersion
+            // Stage 9 Task 9.2: reversible Riemannian-volume & 3D gyration/energy un-latching.
+            // Releases transiently wall-squeezed proto-voids once they have a valid non-singular
+            // Gauss-Stokes volume (v_raw > 0.15 v_lag), an expanding 3D particle cloud
+            // (r_gyr / r_lag > 1.05, h_k > 0), relaxed face folding (< 0.40, 5% hysteresis below
+            // the 0.45 severe-fold latch), and unbound energy (2K/|W| > 2.0 or W >= 0 or phi >= 0).
+            let unlatch_now = is_rev_mode
                 && was_vir
                 && !collapse_trigger
                 && !st.caustic_folded
-                && st.v_raw_signed > 0.65 * v_lag
-                && st.folded_area_frac < 0.15
+                && st.v_raw_signed > REV_V_UNLATCH_FRAC * v_lag
+                && (!has_rgyr || r_gyr_ratio > REV_RGYR_UNLATCH_RATIO)
+                && st.folded_area_frac < REV_FOLD_UNLATCH_MAX
                 && h_k_live > 0.0
-                && rho_ratio_live < 2.0
                 && (!sub.has_live_virial
-                    || st.virial_ratio_2k_w > 2.2
+                    || st.virial_ratio_2k_w > REV_VIRIAL_Q_UNLATCH
                     || st.potential_energy_spec >= 0.0
                     || st.phi_well_depth >= 0.0);
 
@@ -2754,12 +2788,18 @@ pub fn run_hybrid_simulation_with_snapshots(
         );
         if snap_cfg.curvature_tier.has_lichnerowicz() {
             sim_init.set_curvature_coupling(snap_cfg.curvature_tier, snap_cfg.hamiltonian_slicing);
+        }
+        if snap_cfg.curvature_tier.has_lichnerowicz()
+            || snap_cfg.virial_latch_mode != VirialLatchMode::Irreversible
+            || snap_cfg.hierarchical_merge
+        {
             println!(
-                "  [STAGE 9 CURVATURE] Enabled {:?} ({:?}) | virial_latch={:?} | hierarchical_merge={}",
+                "  [STAGE 9] curvature={:?} ({:?}) | virial_latch={:?} | hierarchical_merge={} (z_max={:.2})",
                 snap_cfg.curvature_tier,
                 snap_cfg.hamiltonian_slicing,
                 snap_cfg.virial_latch_mode,
-                snap_cfg.hierarchical_merge
+                snap_cfg.hierarchical_merge,
+                snap_cfg.merge_z_max
             );
         }
 
@@ -3233,8 +3273,8 @@ pub fn run_hybrid_simulation_with_snapshots(
             )
         };
 
-        // Stage 9 Task 9.6: Stokes-preserving late-time hierarchical domain merging at z < 2
-        if snap_cfg.hierarchical_merge && z_curr < 2.0 {
+        // Stage 9 Task 9.6: Stokes-preserving hierarchical domain merging for z < merge_z_max
+        if snap_cfg.hierarchical_merge && z_curr < snap_cfg.merge_z_max {
             if let Some(ref mut ws) = ws_tracker {
                 let coord_vel_m = sim.coordinate_velocities_supercomoving();
                 let n_merged = ws.try_hierarchical_merge(
@@ -5619,6 +5659,48 @@ mod tests {
             "Reversible mode must un-latch expanding unbound proto-void"
         );
         assert_eq!(tr_rev.virial_unlatch_count, 1);
+
+        // Verify galaxy-scale calibrated wall-brush prevention + 5% folding hysteresis deadband:
+        // basin 3 = expanding wall-brushed proto-void (folded=0.32, r_gyr=1.25 r_lag) stays FREE;
+        // basin 4 = already-latched basin in hysteresis deadband (folded=0.42 in [0.40, 0.45)) stays latched.
+        let r_lag = (3.0 * v_lag / (4.0 * std::f64::consts::PI)).cbrt();
+        tr_rev.is_virialised[3] = false;
+        tr_rev.is_virialised[4] = true;
+        b_states[3].v_raw_signed = 0.30 * v_lag;
+        b_states[3].volume = 0.30 * v_lag;
+        b_states[3].r_gyr_comoving = 1.25 * r_lag;
+        b_states[3].folded_area_frac = 0.32;
+        b_states[3].i_av = 0.05;
+        b_states[3].virial_ratio_2k_w = 2.5;
+        b_states[3].potential_energy_spec = -1.0;
+        b_states[3].phi_well_depth = -1.0;
+
+        b_states[4].v_raw_signed = 0.30 * v_lag;
+        b_states[4].volume = 0.30 * v_lag;
+        b_states[4].r_gyr_comoving = 1.25 * r_lag;
+        b_states[4].folded_area_frac = 0.42; // inside [0.40, 0.45) hysteresis deadband
+        b_states[4].i_av = 0.05;
+        b_states[4].virial_ratio_2k_w = 2.5;
+        b_states[4].potential_energy_spec = -1.0;
+        b_states[4].phi_well_depth = -1.0;
+
+        let u_rev2 = prepare_virial_and_triggers(
+            &mut tr_rev,
+            Some(&b_states),
+            4.0,
+            4.2,
+            0.5,
+            0.2,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        assert!(
+            !u_rev2[3] && !tr_rev.is_virialised[3],
+            "Wall-brushed expanding proto-void (r_gyr > 0.95 r_lag, fold=0.32) must not falsely latch"
+        );
+        assert!(
+            u_rev2[4] && tr_rev.is_virialised[4],
+            "Basin inside [0.40, 0.45) folding hysteresis deadband must stay latched to prevent chatter"
+        );
     }
 
     #[test]

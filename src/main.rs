@@ -1730,9 +1730,13 @@ struct SnapCliArgs {
     #[arg(long = "reversible-virial-latch", default_value_t = false)]
     reversible_virial_latch: bool,
 
-    /// Stage 9 Task 9.6: enable Stokes-preserving late-time hierarchical domain merging for bound groups at z < 2
+    /// Stage 9 Task 9.6: enable Stokes-preserving hierarchical domain merging for bound groups
     #[arg(long = "hierarchical-merge", default_value_t = false)]
     hierarchical_merge: bool,
+
+    /// Maximum redshift at which `--hierarchical-merge` activates (default: 2.0; e.g. 10.0 for galaxy-scale R_G < 0.1 Mpc)
+    #[arg(long = "merge-z-max", default_value_t = 2.0)]
+    merge_z_max: f64,
 }
 
 impl SnapCliArgs {
@@ -1769,6 +1773,7 @@ impl SnapCliArgs {
                 VirialLatchMode::Irreversible
             },
             hierarchical_merge: self.hierarchical_merge,
+            merge_z_max: self.merge_z_max.max(0.0),
         }
     }
 }
@@ -2744,6 +2749,8 @@ mod cli_tests {
             "newtonian",
             "--reversible-virial-latch",
             "--hierarchical-merge",
+            "--merge-z-max",
+            "12.0",
         ])
         .expect("Expected Stage 9 flags to parse");
         match parsed.command {
@@ -2756,6 +2763,7 @@ mod cli_tests {
                     VirialLatchMode::ReversibleRiemannianDispersion
                 );
                 assert!(cfg.hierarchical_merge);
+                assert!((cfg.merge_z_max - 12.0).abs() < 1e-12);
             }
             other => panic!("Expected Run command, got {:?}", other),
         }
