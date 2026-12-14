@@ -123,8 +123,11 @@ pub struct EulerianKinematicsMesh {
 /// Result of solving the nonlinear Lichnerowicz / GR Hamiltonian constraint (Task 9.1).
 #[derive(Clone, Debug)]
 pub struct LichnerowiczSolution {
-    /// Conformal factor `psi(x)` normalized to `<psi>_{T^3} = 1`.
+    /// Conformal factor `psi(x) = 1 + dpsi(x)` normalized to `<psi>_{T^3} = 1`.
     pub psi: Vec<f64>,
+    /// Zero-mean conformal perturbation `dpsi(x) = psi(x) - 1` stored at full f64 precision
+    /// (avoiding catastrophic cancellation with `1.0` in spectral Laplacian & gradient operators).
+    pub dpsi: Vec<f64>,
     /// Riemannian 3-volume element `psi^6(x) = sqrt(det g_ij) / a_D^3`.
     pub psi6: Vec<f64>,
     /// Spectral Laplacian `nabla^2 psi` [Mpc^-2].
@@ -551,7 +554,8 @@ pub fn spectral_laplacian(
     buf.into_par_iter().map(|c| c.re).collect()
 }
 
-/// Computes spectral gradient `(d_x f, d_y f, d_z f)` of a real 3D periodic field.
+/// Computes spectral gradient `(d_x f, d_y f, d_z f)` of a real 3D periodic field using
+/// 1 forward + 2 packed real-pair inverse 3D FFTs (instead of 4 FFTs).
 /// Zeroes the Nyquist plane (`k_i = N/2`) so first derivatives of real grids remain purely real
 /// and skew-adjoint (`(i k_a)^dagger = -i k_a`).
 pub fn spectral_gradient(poisson: &PoissonSolver3D, field: &[f64]) -> [Vec<f64>; 3] {
@@ -563,47 +567,48 @@ pub fn spectral_gradient(poisson: &PoissonSolver3D, field: &[f64]) -> [Vec<f64>;
 
     let dk = 2.0 * PI / poisson.box_size;
     let half_n = n / 2;
+    let k_1d: Vec<f64> = (0..n)
+        .map(|i| {
+            if n % 2 == 0 && i == half_n {
+                0.0
+            } else {
+                wave_index(i, n) * dk
+            }
+        })
+        .collect();
     let plane = n * n;
-    let i_unit = Complex64::new(0.0, 1.0);
-    let mut work = vec![Complex64::default(); n_tot];
 
-    let mut out = [Vec::new(), Vec::new(), Vec::new()];
-    for axis in 0..3 {
-        work.par_chunks_exact_mut(plane)
-            .zip(f_hat.par_chunks_exact(plane))
-            .enumerate()
-            .for_each(|(ix, (dst, src))| {
-                let kx = if n % 2 == 0 && ix == half_n {
-                    0.0
-                } else {
-                    wave_index(ix, n) * dk
-                };
-                for iy in 0..n {
-                    let ky = if n % 2 == 0 && iy == half_n {
-                        0.0
-                    } else {
-                        wave_index(iy, n) * dk
-                    };
-                    let row = iy * n;
-                    for iz in 0..n {
-                        let kz = if n % 2 == 0 && iz == half_n {
-                            0.0
-                        } else {
-                            wave_index(iz, n) * dk
-                        };
-                        let k_comp = match axis {
-                            0 => kx,
-                            1 => ky,
-                            _ => kz,
-                        };
-                        dst[row + iz] = (i_unit * k_comp) * src[row + iz];
-                    }
+    // Pack d_x f + i * d_y f = (i*kx - ky) * f_hat -> (gx, gy)
+    let mut work = vec![Complex64::default(); n_tot];
+    work.par_chunks_exact_mut(plane)
+        .zip(f_hat.par_chunks_exact(plane))
+        .enumerate()
+        .for_each(|(ix, (dst, src))| {
+            let kx = k_1d[ix];
+            for iy in 0..n {
+                let factor = Complex64::new(-k_1d[iy], kx);
+                let row = iy * n;
+                for iz in 0..n {
+                    dst[row + iz] = factor * src[row + iz];
                 }
-            });
-        poisson.fft_3d_inverse(&mut work);
-        out[axis] = work.par_iter().map(|c| c.re).collect();
-    }
-    out
+            }
+        });
+    let (gx, gy) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
+    drop(work);
+
+    // Compute d_z f in-place inside f_hat
+    let i_unit = Complex64::new(0.0, 1.0);
+    f_hat.par_chunks_exact_mut(plane).for_each(|pl| {
+        for iy in 0..n {
+            let row = iy * n;
+            for iz in 0..n {
+                pl[row + iz] *= i_unit * k_1d[iz];
+            }
+        }
+    });
+    poisson.fft_3d_inverse(&mut f_hat);
+    let gz: Vec<f64> = f_hat.into_par_iter().map(|c| c.re).collect();
+    [gx, gy, gz]
 }
 
 /// Computes spectral gradient `(d_x f, d_y f, d_z f)` and 6 symmetric Hessian components
@@ -773,15 +778,12 @@ pub fn compute_eulerian_kinematics_on_mesh(
     // remain exact without smoothing bias.
     let w_lo = 1e-4_f64;
     let w_hi = 0.15_f64;
-    let has_sparse = w_sum.iter().any(|&w| w < w_hi);
+    let has_sparse = w_sum.par_iter().any(|&w| w < w_hi);
     let (w_sm, ux_sm, uy_sm, uz_sm) = if has_sparse {
         let r_fill = 1.5 * poisson.dx;
-        (
-            poisson.smooth_field_gaussian(&w_sum, r_fill),
-            poisson.smooth_field_gaussian(&ux_sum, r_fill),
-            poisson.smooth_field_gaussian(&uy_sum, r_fill),
-            poisson.smooth_field_gaussian(&uz_sum, r_fill),
-        )
+        let (ws, uxs) = poisson.smooth_field_gaussian_pair(&w_sum, &ux_sum, r_fill);
+        let (uys, uzs) = poisson.smooth_field_gaussian_pair(&uy_sum, &uz_sum, r_fill);
+        (ws, uxs, uys, uzs)
     } else {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new())
     };
@@ -790,43 +792,53 @@ pub fn compute_eulerian_kinematics_on_mesh(
     let mut uy_grid = vec![0.0_f64; n_tot];
     let mut uz_grid = vec![0.0_f64; n_tot];
     let inv_w_span = 1.0 / (w_hi - w_lo);
-    for i in 0..n_tot {
-        let w = w_sum[i];
-        if w >= w_hi {
-            let inv_w = 1.0 / w;
-            ux_grid[i] = ux_sum[i] * inv_w;
-            uy_grid[i] = uy_sum[i] * inv_w;
-            uz_grid[i] = uz_sum[i] * inv_w;
-        } else if has_sparse {
-            let (fx, fy, fz) = if w_sm[i] > 1e-12 {
-                let inv_ws = 1.0 / w_sm[i];
-                (ux_sm[i] * inv_ws, uy_sm[i] * inv_ws, uz_sm[i] * inv_ws)
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            if w <= w_lo {
-                ux_grid[i] = fx;
-                uy_grid[i] = fy;
-                uz_grid[i] = fz;
-            } else {
-                let t = ((w - w_lo) * inv_w_span).clamp(0.0, 1.0);
-                let s = t * t * (3.0 - 2.0 * t);
+    ux_grid
+        .par_iter_mut()
+        .zip(uy_grid.par_iter_mut())
+        .zip(uz_grid.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((ux_o, uy_o), uz_o))| {
+            let w = w_sum[i];
+            if w >= w_hi {
                 let inv_w = 1.0 / w;
-                ux_grid[i] = s * (ux_sum[i] * inv_w) + (1.0 - s) * fx;
-                uy_grid[i] = s * (uy_sum[i] * inv_w) + (1.0 - s) * fy;
-                uz_grid[i] = s * (uz_sum[i] * inv_w) + (1.0 - s) * fz;
+                *ux_o = ux_sum[i] * inv_w;
+                *uy_o = uy_sum[i] * inv_w;
+                *uz_o = uz_sum[i] * inv_w;
+            } else if has_sparse {
+                let (fx, fy, fz) = if w_sm[i] > 1e-12 {
+                    let inv_ws = 1.0 / w_sm[i];
+                    (ux_sm[i] * inv_ws, uy_sm[i] * inv_ws, uz_sm[i] * inv_ws)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                if w <= w_lo {
+                    *ux_o = fx;
+                    *uy_o = fy;
+                    *uz_o = fz;
+                } else {
+                    let t = ((w - w_lo) * inv_w_span).clamp(0.0, 1.0);
+                    let s = t * t * (3.0 - 2.0 * t);
+                    let inv_w = 1.0 / w;
+                    *ux_o = s * (ux_sum[i] * inv_w) + (1.0 - s) * fx;
+                    *uy_o = s * (uy_sum[i] * inv_w) + (1.0 - s) * fy;
+                    *uz_o = s * (uz_sum[i] * inv_w) + (1.0 - s) * fz;
+                }
             }
-        }
-    }
+        });
+    drop(w_sum);
+    drop(ux_sum);
+    drop(uy_sum);
+    drop(uz_sum);
+    drop(w_sm);
+    drop(ux_sm);
+    drop(uy_sm);
+    drop(uz_sm);
 
     // 2. Physical peculiar expansion theta_pec = (1/a_D^2) div(u) and symmetric trace-free
-    //    shear tensor sigma_ij directly in Fourier space (3 fwd + 6 inv = 9 FFTs instead of 12,
-    //    using szz = -(sxx + syy)).
-    let mut ux_hat: Vec<Complex64> = ux_grid.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
-    let mut uy_hat: Vec<Complex64> = uy_grid.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    //    shear tensor sigma_ij via real-pair packed 3D FFTs (2 fwd + 3 inv = 5 FFTs instead of 9,
+    //    streaming through ONE reused Complex64 buffer to cut peak RAM 6x).
+    let (ux_hat, uy_hat) = poisson.fft_3d_forward_real_pair(&ux_grid, &uy_grid);
     let mut uz_hat: Vec<Complex64> = uz_grid.par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
-    poisson.fft_3d_forward(&mut ux_hat);
-    poisson.fft_3d_forward(&mut uy_hat);
     poisson.fft_3d_forward(&mut uz_hat);
 
     let dk = 2.0 * PI / poisson.box_size;
@@ -841,24 +853,39 @@ pub fn compute_eulerian_kinematics_on_mesh(
         })
         .collect();
     let plane = n * n;
+    let i_unit = Complex64::new(0.0, 1.0);
     let i_inv_a2 = Complex64::new(0.0, inv_a2);
 
-    let mut tp_hat = vec![Complex64::default(); n_tot];
-    let mut sxx_hat = vec![Complex64::default(); n_tot];
-    let mut syy_hat = vec![Complex64::default(); n_tot];
-    let mut sxy_hat = vec![Complex64::default(); n_tot];
-    let mut sxz_hat = vec![Complex64::default(); n_tot];
-    let mut syz_hat = vec![Complex64::default(); n_tot];
+    let mut work = vec![Complex64::default(); n_tot];
 
-    tp_hat
-        .par_chunks_exact_mut(plane)
-        .zip(sxx_hat.par_chunks_exact_mut(plane))
-        .zip(syy_hat.par_chunks_exact_mut(plane))
-        .zip(sxy_hat.par_chunks_exact_mut(plane))
-        .zip(sxz_hat.par_chunks_exact_mut(plane))
-        .zip(syz_hat.par_chunks_exact_mut(plane))
+    // Pair 1: tp + i * sxx
+    work.par_chunks_exact_mut(plane)
         .enumerate()
-        .for_each(|(ix, (((((pl_tp, pl_xx), pl_yy), pl_xy), pl_xz), pl_yz))| {
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    let vxx = i_inv_a2 * (kx * ux_hat[idx]);
+                    let vyy = i_inv_a2 * (ky * uy_hat[idx]);
+                    let vzz = i_inv_a2 * (kz * uz_hat[idx]);
+                    let tp = vxx + vyy + vzz;
+                    let sxx = vxx - tp * (1.0 / 3.0);
+                    pl[off] = tp + i_unit * sxx;
+                }
+            }
+        });
+    let (theta_pec_gyr1, sxx) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
+
+    // Pair 2: syy + i * sxy
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
             let kx = k_1d[ix];
             let base_x = ix * plane;
             for iy in 0..n {
@@ -874,31 +901,41 @@ pub fn compute_eulerian_kinematics_on_mesh(
                     let vxx = i_inv_a2 * (kx * ux_k);
                     let vyy = i_inv_a2 * (ky * uy_k);
                     let vzz = i_inv_a2 * (kz * uz_k);
-                    let tp = vxx + vyy + vzz;
-                    let third_tp = tp * (1.0 / 3.0);
-                    pl_tp[off] = tp;
-                    pl_xx[off] = vxx - third_tp;
-                    pl_yy[off] = vyy - third_tp;
-                    pl_xy[off] = i_inv_a2 * (0.5 * (ky * ux_k + kx * uy_k));
-                    pl_xz[off] = i_inv_a2 * (0.5 * (kz * ux_k + kx * uz_k));
-                    pl_yz[off] = i_inv_a2 * (0.5 * (kz * uy_k + ky * uz_k));
+                    let syy = vyy - (vxx + vyy + vzz) * (1.0 / 3.0);
+                    let sxy = i_inv_a2 * (0.5 * (ky * ux_k + kx * uy_k));
+                    pl[off] = syy + i_unit * sxy;
                 }
             }
         });
+    let (syy, sxy) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
 
-    poisson.fft_3d_inverse(&mut tp_hat);
-    poisson.fft_3d_inverse(&mut sxx_hat);
-    poisson.fft_3d_inverse(&mut syy_hat);
-    poisson.fft_3d_inverse(&mut sxy_hat);
-    poisson.fft_3d_inverse(&mut sxz_hat);
-    poisson.fft_3d_inverse(&mut syz_hat);
-
-    let theta_pec_gyr1: Vec<f64> = tp_hat.into_par_iter().map(|c| c.re).collect();
-    let sxx: Vec<f64> = sxx_hat.into_par_iter().map(|c| c.re).collect();
-    let syy: Vec<f64> = syy_hat.into_par_iter().map(|c| c.re).collect();
-    let sxy: Vec<f64> = sxy_hat.into_par_iter().map(|c| c.re).collect();
-    let sxz: Vec<f64> = sxz_hat.into_par_iter().map(|c| c.re).collect();
-    let syz: Vec<f64> = syz_hat.into_par_iter().map(|c| c.re).collect();
+    // Pair 3: sxz + i * syz
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    let ux_k = ux_hat[idx];
+                    let uy_k = uy_hat[idx];
+                    let uz_k = uz_hat[idx];
+                    let sxz = i_inv_a2 * (0.5 * (kz * ux_k + kx * uz_k));
+                    let syz = i_inv_a2 * (0.5 * (kz * uy_k + ky * uz_k));
+                    pl[off] = sxz + i_unit * syz;
+                }
+            }
+        });
+    let (sxz, syz) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
+    drop(work);
+    drop(ux_hat);
+    drop(uy_hat);
+    drop(uz_hat);
 
     let three_h = 3.0 * h_d_inv_gyr;
     let theta_gyr1: Vec<f64> = theta_pec_gyr1.par_iter().map(|&tp| three_h + tp).collect();
@@ -930,12 +967,16 @@ pub fn compute_eulerian_kinematics_on_mesh(
     let mut jy = vec![0.0_f64; n_tot];
     let mut jz = vec![0.0_f64; n_tot];
     let inv_2c2 = 0.5 / C2_MPC2_PER_GYR2;
-    for i in 0..n_tot {
-        let coeff = -sixteen_pi_g_rho[i] * inv_2c2;
-        jx[i] = coeff * ux_grid[i];
-        jy[i] = coeff * uy_grid[i];
-        jz[i] = coeff * uz_grid[i];
-    }
+    jx.par_iter_mut()
+        .zip(jy.par_iter_mut())
+        .zip(jz.par_iter_mut())
+        .enumerate()
+        .for_each(|(i, ((x, y), z))| {
+            let coeff = -sixteen_pi_g_rho[i] * inv_2c2;
+            *x = coeff * ux_grid[i];
+            *y = coeff * uy_grid[i];
+            *z = coeff * uz_grid[i];
+        });
 
     EulerianKinematicsMesh {
         theta_gyr1,
@@ -968,17 +1009,20 @@ pub fn solve_lichnerowicz_from_source(
         source_s_mpc2,
         a_d,
         initial_psi,
+        None,
         tol,
         max_newton_iters,
         true,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_lichnerowicz_from_source_inner(
     poisson: &PoissonSolver3D,
     source_s_mpc2: &[f64],
     a_d: f64,
     initial_psi: Option<&[f64]>,
+    initial_dpsi: Option<&[f64]>,
     tol: f64,
     max_newton_iters: usize,
     compute_spectral_grad: bool,
@@ -998,21 +1042,29 @@ fn solve_lichnerowicz_from_source_inner(
         .sum::<f64>()
         .sqrt();
 
-    let mut psi: Vec<f64> = if let Some(init) = initial_psi {
-        if init.len() == n_tot {
-            init.to_vec()
+    let (mut dpsi, mut is_zero_dpsi): (Vec<f64>, bool) = if let Some(init_dp) = initial_dpsi {
+        if init_dp.len() == n_tot {
+            (init_dp.to_vec(), false)
         } else {
-            vec![1.0_f64; n_tot]
+            (vec![0.0_f64; n_tot], true)
+        }
+    } else if let Some(init) = initial_psi {
+        if init.len() == n_tot {
+            (init.par_iter().map(|&p| p - 1.0).collect(), false)
+        } else {
+            (vec![0.0_f64; n_tot], true)
         }
     } else {
-        vec![1.0_f64; n_tot]
+        (vec![0.0_f64; n_tot], true)
     };
 
-    // Enforce gauge normalization <psi> = 1
-    let init_mean: f64 = psi.par_iter().sum::<f64>() * inv_n_tot;
-    if (init_mean - 1.0).abs() > 1e-15 {
-        let shift = 1.0 - init_mean;
-        psi.par_iter_mut().for_each(|v| *v = (*v + shift).clamp(0.2, 5.0));
+    // Enforce exact gauge normalization <dpsi> = 0 (<psi> = 1)
+    if !is_zero_dpsi {
+        let init_mean: f64 = dpsi.par_iter().sum::<f64>() * inv_n_tot;
+        if init_mean.abs() > 1e-18 {
+            dpsi.par_iter_mut()
+                .for_each(|v| *v = (*v - init_mean).clamp(-0.8, 4.0));
+        }
     }
 
     let mut fft_passes = 0usize;
@@ -1032,6 +1084,7 @@ fn solve_lichnerowicz_from_source_inner(
         let r0_gyr2 = C2_MPC2_PER_GYR2 * r0_geom;
         return LichnerowiczSolution {
             psi: vec![1.0_f64; n_tot],
+            dpsi: vec![0.0_f64; n_tot],
             psi6: vec![1.0_f64; n_tot],
             lap_psi,
             grad_psi,
@@ -1052,13 +1105,18 @@ fn solve_lichnerowicz_from_source_inner(
     let inv_kmin2 = (poisson.box_size / (2.0 * PI)).powi(2);
 
     for iter in 0..max_newton_iters.max(1) {
-        lap_psi = spectral_laplacian(poisson, &psi, false);
-        fft_passes += 1;
+        // Compute nabla^2(dpsi) == nabla^2(psi) without catastrophic cancellation against 1.0!
+        if is_zero_dpsi {
+            lap_psi.par_iter_mut().for_each(|v| *v = 0.0);
+        } else {
+            lap_psi = spectral_laplacian(poisson, &dpsi, false);
+            fft_passes += 1;
+        }
 
-        let psi5_s_mean: f64 = psi
+        let psi5_s_mean: f64 = dpsi
             .par_iter()
             .zip(source_s_mpc2.par_iter())
-            .map(|(&p, &s)| p.powi(5) * s)
+            .map(|(&dp, &s)| (1.0 + dp).powi(5) * s)
             .sum::<f64>()
             * inv_n_tot;
 
@@ -1066,7 +1124,8 @@ fn solve_lichnerowicz_from_source_inner(
             .par_iter_mut()
             .enumerate()
             .map(|(i, r_out)| {
-                let r = lap_psi[i] + psi[i].powi(5) * source_s_mpc2[i] - psi5_s_mean;
+                let p = 1.0 + dpsi[i];
+                let r = lap_psi[i] + p.powi(5) * source_s_mpc2[i] - psi5_s_mean;
                 *r_out = r;
                 r * r
             })
@@ -1096,20 +1155,20 @@ fn solve_lichnerowicz_from_source_inner(
         // the preconditioned Jacobian I + nabla^{-2}(5 psi^4 S) is within 1e-3 of identity,
         // so the direct preconditioned step `delta_psi = rhs_p` gives rapid convergence without
         // paying extra FFTs for Jacobian evaluations.
-        let max_jac_dimless: f64 = psi
+        let max_jac_dimless: f64 = dpsi
             .par_iter()
             .zip(source_s_mpc2.par_iter())
-            .map(|(&p, &s)| (5.0 * p.powi(4) * s).abs())
+            .map(|(&dp, &s)| (5.0 * (1.0 + dp).powi(4) * s).abs())
             .reduce(|| 0.0, f64::max)
             * inv_kmin2;
 
         let delta_psi = if max_jac_dimless < 1e-3 {
             rhs_p
         } else {
-            let jac_coeff: Vec<f64> = psi
+            let jac_coeff: Vec<f64> = dpsi
                 .par_iter()
                 .zip(source_s_mpc2.par_iter())
-                .map(|(&p, &s)| 5.0 * p.powi(4) * s)
+                .map(|(&dp, &s)| 5.0 * (1.0 + dp).powi(4) * s)
                 .collect();
 
             let apply_precond_jac = |v: &[f64], passes: &mut usize| -> Vec<f64> {
@@ -1227,13 +1286,13 @@ fn solve_lichnerowicz_from_source_inner(
             }
         };
 
-        // Backtracking positivity guard so psi stays strictly positive
+        // Backtracking positivity guard so psi = 1 + dpsi stays strictly positive
         let mut alpha = 1.0_f64;
         for _ in 0..6 {
-            let min_cand = psi
+            let min_cand = dpsi
                 .par_iter()
                 .zip(delta_psi.par_iter())
-                .map(|(&p, &dp)| p + alpha * dp)
+                .map(|(&dp0, &ddp)| 1.0 + dp0 + alpha * ddp)
                 .reduce(|| f64::INFINITY, f64::min);
             if min_cand > 0.25 {
                 break;
@@ -1241,23 +1300,26 @@ fn solve_lichnerowicz_from_source_inner(
             alpha *= 0.5;
         }
 
-        psi.par_iter_mut()
+        dpsi.par_iter_mut()
             .zip(delta_psi.par_iter())
-            .for_each(|(p, &dp)| *p = (*p + alpha * dp).clamp(0.2, 5.0));
+            .for_each(|(dp0, &ddp)| *dp0 = (*dp0 + alpha * ddp).clamp(-0.8, 4.0));
+        is_zero_dpsi = false;
 
-        // Re-enforce exact <psi> = 1 gauge normalization
-        let mean_now = psi.par_iter().sum::<f64>() * inv_n_tot;
-        let shift = 1.0 - mean_now;
-        if shift.abs() > 1e-15 {
-            psi.par_iter_mut().for_each(|p| *p = (*p + shift).clamp(0.2, 5.0));
+        // Re-enforce exact <dpsi> = 0 (<psi> = 1) gauge normalization
+        let mean_now = dpsi.par_iter().sum::<f64>() * inv_n_tot;
+        if mean_now.abs() > 1e-18 {
+            dpsi.par_iter_mut()
+                .for_each(|dp0| *dp0 = (*dp0 - mean_now).clamp(-0.8, 4.0));
         }
     }
+
+    let psi: Vec<f64> = dpsi.par_iter().map(|&dp| 1.0 + dp).collect();
 
     // Recompute final Laplacian only if the loop exited without hitting convergence on its last pass
     let (absorbed_zero_mode, rel_res) = if converged {
         (last_psi5_s_mean, last_rel_res)
     } else {
-        lap_psi = spectral_laplacian(poisson, &psi, false);
+        lap_psi = spectral_laplacian(poisson, &dpsi, false);
         fft_passes += 1;
         let psi5_s_mean: f64 = psi
             .par_iter()
@@ -1277,7 +1339,7 @@ fn solve_lichnerowicz_from_source_inner(
     };
 
     let grad_psi = if compute_spectral_grad {
-        spectral_gradient(poisson, &psi)
+        spectral_gradient(poisson, &dpsi)
     } else {
         [Vec::new(), Vec::new(), Vec::new()]
     };
@@ -1299,6 +1361,7 @@ fn solve_lichnerowicz_from_source_inner(
 
     LichnerowiczSolution {
         psi,
+        dpsi,
         psi6,
         lap_psi,
         grad_psi,
@@ -1332,6 +1395,7 @@ pub fn solve_lichnerowicz_hamiltonian(
         a_d,
         slicing,
         initial_psi,
+        None,
         tol,
         true,
     )
@@ -1346,6 +1410,7 @@ fn solve_lichnerowicz_hamiltonian_inner(
     a_d: f64,
     slicing: HamiltonianSlicing,
     initial_psi: Option<&[f64]>,
+    initial_dpsi: Option<&[f64]>,
     tol: f64,
     compute_spectral_grad: bool,
 ) -> LichnerowiczSolution {
@@ -1383,6 +1448,7 @@ fn solve_lichnerowicz_hamiltonian_inner(
         &source_s_mpc2,
         a_d,
         initial_psi,
+        initial_dpsi,
         tol,
         8,
         compute_spectral_grad,
@@ -1476,11 +1542,9 @@ pub fn eval_conformal_killing_shear(
 ) -> [Vec<f64>; 6] {
     let n = poisson.n_grid;
     let n_tot = n * n * n;
-    let mut wx_hat: Vec<Complex64> = w[0].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
-    let mut wy_hat: Vec<Complex64> = w[1].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    // 2 forward FFTs (instead of 3) via real-pair packing
+    let (wx_hat, wy_hat) = poisson.fft_3d_forward_real_pair(&w[0], &w[1]);
     let mut wz_hat: Vec<Complex64> = w[2].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
-    poisson.fft_3d_forward(&mut wx_hat);
-    poisson.fft_3d_forward(&mut wy_hat);
     poisson.fft_3d_forward(&mut wz_hat);
 
     let dk = 2.0 * PI / poisson.box_size;
@@ -1497,20 +1561,38 @@ pub fn eval_conformal_killing_shear(
     let plane = n * n;
     let i_unit = Complex64::new(0.0, 1.0);
 
-    let mut sxx_hat = vec![Complex64::default(); n_tot];
-    let mut sxy_hat = vec![Complex64::default(); n_tot];
-    let mut sxz_hat = vec![Complex64::default(); n_tot];
-    let mut syy_hat = vec![Complex64::default(); n_tot];
-    let mut syz_hat = vec![Complex64::default(); n_tot];
+    // Stream 3 inverse FFTs (instead of 5) through ONE reused Complex64 buffer
+    let mut work = vec![Complex64::default(); n_tot];
 
-    sxx_hat
-        .par_chunks_exact_mut(plane)
-        .zip(sxy_hat.par_chunks_exact_mut(plane))
-        .zip(sxz_hat.par_chunks_exact_mut(plane))
-        .zip(syy_hat.par_chunks_exact_mut(plane))
-        .zip(syz_hat.par_chunks_exact_mut(plane))
+    // Pair 1: sxx + i * syy
+    work.par_chunks_exact_mut(plane)
         .enumerate()
-        .for_each(|(ix, ((((pl_xx, pl_xy), pl_xz), pl_yy), pl_yz))| {
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    let dx_wx = i_unit * (kx * wx_hat[idx]);
+                    let dy_wy = i_unit * (ky * wy_hat[idx]);
+                    let dz_wz = i_unit * (kz * wz_hat[idx]);
+                    let two_thirds_div = (dx_wx + dy_wy + dz_wz) * (2.0 / 3.0);
+                    let sxx = dx_wx * 2.0 - two_thirds_div;
+                    let syy = dy_wy * 2.0 - two_thirds_div;
+                    pl[off] = sxx + i_unit * syy;
+                }
+            }
+        });
+    let (sxx, syy) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
+
+    // Pair 2: sxy + i * sxz
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
             let kx = k_1d[ix];
             let base_x = ix * plane;
             for iy in 0..n {
@@ -1521,32 +1603,33 @@ pub fn eval_conformal_killing_shear(
                     let off = row + iz;
                     let idx = base_x + off;
                     let wx = wx_hat[idx];
-                    let wy = wy_hat[idx];
-                    let wz = wz_hat[idx];
-                    let dx_wx = i_unit * (kx * wx);
-                    let dy_wy = i_unit * (ky * wy);
-                    let dz_wz = i_unit * (kz * wz);
-                    let two_thirds_div = (dx_wx + dy_wy + dz_wz) * (2.0 / 3.0);
-                    pl_xx[off] = dx_wx * 2.0 - two_thirds_div;
-                    pl_yy[off] = dy_wy * 2.0 - two_thirds_div;
-                    pl_xy[off] = i_unit * (ky * wx + kx * wy);
-                    pl_xz[off] = i_unit * (kz * wx + kx * wz);
-                    pl_yz[off] = i_unit * (kz * wy + ky * wz);
+                    let sxy = i_unit * (ky * wx + kx * wy_hat[idx]);
+                    let sxz = i_unit * (kz * wx + kx * wz_hat[idx]);
+                    pl[off] = sxy + i_unit * sxz;
                 }
             }
         });
+    let (sxy, sxz) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
 
-    poisson.fft_3d_inverse(&mut sxx_hat);
-    poisson.fft_3d_inverse(&mut sxy_hat);
-    poisson.fft_3d_inverse(&mut sxz_hat);
-    poisson.fft_3d_inverse(&mut syy_hat);
-    poisson.fft_3d_inverse(&mut syz_hat);
+    // Single 3: syz
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    pl[off] = i_unit * (kz * wy_hat[idx] + ky * wz_hat[idx]);
+                }
+            }
+        });
+    poisson.fft_3d_inverse(&mut work);
+    let syz: Vec<f64> = work.into_par_iter().map(|c| c.re).collect();
 
-    let sxx: Vec<f64> = sxx_hat.into_par_iter().map(|c| c.re).collect();
-    let sxy: Vec<f64> = sxy_hat.into_par_iter().map(|c| c.re).collect();
-    let sxz: Vec<f64> = sxz_hat.into_par_iter().map(|c| c.re).collect();
-    let syy: Vec<f64> = syy_hat.into_par_iter().map(|c| c.re).collect();
-    let syz: Vec<f64> = syz_hat.into_par_iter().map(|c| c.re).collect();
     // Exact trace-free identity: szz == -(sxx + syy)
     let szz: Vec<f64> = sxx
         .par_iter()
@@ -1558,7 +1641,8 @@ pub fn eval_conformal_killing_shear(
 }
 
 /// Applies `-d_a [psi^6 s^a_b]` to a trace-free symmetric tensor `s` in Voigt order
-/// `[xx, xy, xz, yy, yz, zz]` using 8 3D FFTs (5 forward + 3 inverse, exploiting `s_zz = -(s_xx + s_yy)`).
+/// `[xx, xy, xz, yy, yz, zz]` using 5 real-pair packed 3D FFTs (3 forward + 2 inverse,
+/// instead of 8 FFTs, exploiting `s_zz = -(s_xx + s_yy)`).
 fn apply_divergence_psi6_shear(
     poisson: &PoissonSolver3D,
     psi6: &[f64],
@@ -1568,36 +1652,23 @@ fn apply_divergence_psi6_shear(
     let n_tot = n * n * n;
 
     // Voigt indices: 0=xx, 1=xy, 2=xz, 3=yy, 4=yz, 5=zz (with pzz == -(pxx + pyy))
-    let mut pxx: Vec<Complex64> = psi6
-        .par_iter()
-        .zip(s[0].par_iter())
-        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
-        .collect();
-    let mut pxy: Vec<Complex64> = psi6
-        .par_iter()
-        .zip(s[1].par_iter())
-        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
-        .collect();
-    let mut pxz: Vec<Complex64> = psi6
-        .par_iter()
-        .zip(s[2].par_iter())
-        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
-        .collect();
-    let mut pyy: Vec<Complex64> = psi6
-        .par_iter()
-        .zip(s[3].par_iter())
-        .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
-        .collect();
+    let pxx_r: Vec<f64> = psi6.par_iter().zip(s[0].par_iter()).map(|(&p6, &v)| p6 * v).collect();
+    let pxy_r: Vec<f64> = psi6.par_iter().zip(s[1].par_iter()).map(|(&p6, &v)| p6 * v).collect();
+    let (pxx, pxy) = poisson.fft_3d_forward_real_pair(&pxx_r, &pxy_r);
+    drop(pxx_r);
+    drop(pxy_r);
+
+    let pxz_r: Vec<f64> = psi6.par_iter().zip(s[2].par_iter()).map(|(&p6, &v)| p6 * v).collect();
+    let pyy_r: Vec<f64> = psi6.par_iter().zip(s[3].par_iter()).map(|(&p6, &v)| p6 * v).collect();
+    let (pxz, pyy) = poisson.fft_3d_forward_real_pair(&pxz_r, &pyy_r);
+    drop(pxz_r);
+    drop(pyy_r);
+
     let mut pyz: Vec<Complex64> = psi6
         .par_iter()
         .zip(s[4].par_iter())
         .map(|(&p6, &v)| Complex64::new(p6 * v, 0.0))
         .collect();
-
-    poisson.fft_3d_forward(&mut pxx);
-    poisson.fft_3d_forward(&mut pxy);
-    poisson.fft_3d_forward(&mut pxz);
-    poisson.fft_3d_forward(&mut pyy);
     poisson.fft_3d_forward(&mut pyz);
 
     let dk = 2.0 * PI / poisson.box_size;
@@ -1613,16 +1684,13 @@ fn apply_divergence_psi6_shear(
         .collect();
     let plane = n * n;
     let neg_i = Complex64::new(0.0, -1.0);
+    let i_unit = Complex64::new(0.0, 1.0);
 
-    let mut ox = vec![Complex64::default(); n_tot];
-    let mut oy = vec![Complex64::default(); n_tot];
-    let mut oz = vec![Complex64::default(); n_tot];
-
-    ox.par_chunks_exact_mut(plane)
-        .zip(oy.par_chunks_exact_mut(plane))
-        .zip(oz.par_chunks_exact_mut(plane))
+    // Pair 1: ox + i * oy
+    let mut work = vec![Complex64::default(); n_tot];
+    work.par_chunks_exact_mut(plane)
         .enumerate()
-        .for_each(|(ix, ((plx, ply), plz))| {
+        .for_each(|(ix, pl)| {
             let kx = k_1d[ix];
             let base_x = ix * plane;
             for iy in 0..n {
@@ -1632,32 +1700,41 @@ fn apply_divergence_psi6_shear(
                     let kz = k_1d[iz];
                     let off = row + iz;
                     let idx = base_x + off;
-                    let c_xx = pxx[idx];
                     let c_xy = pxy[idx];
-                    let c_xz = pxz[idx];
-                    let c_yy = pyy[idx];
-                    let c_yz = pyz[idx];
-                    let c_zz = -(c_xx + c_yy);
-                    plx[off] = neg_i * (c_xx * kx + c_xy * ky + c_xz * kz);
-                    ply[off] = neg_i * (c_xy * kx + c_yy * ky + c_yz * kz);
-                    plz[off] = neg_i * (c_xz * kx + c_yz * ky + c_zz * kz);
+                    let ox_k = neg_i * (pxx[idx] * kx + c_xy * ky + pxz[idx] * kz);
+                    let oy_k = neg_i * (c_xy * kx + pyy[idx] * ky + pyz[idx] * kz);
+                    pl[off] = ox_k + i_unit * oy_k;
                 }
             }
         });
+    let (ox, oy) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
 
-    poisson.fft_3d_inverse(&mut ox);
-    poisson.fft_3d_inverse(&mut oy);
-    poisson.fft_3d_inverse(&mut oz);
+    // Single 2: oz
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let idx = base_x + off;
+                    let c_zz = -(pxx[idx] + pyy[idx]);
+                    pl[off] = neg_i * (pxz[idx] * kx + pyz[idx] * ky + c_zz * kz);
+                }
+            }
+        });
+    poisson.fft_3d_inverse(&mut work);
+    let oz: Vec<f64> = work.into_par_iter().map(|c| c.re).collect();
 
-    [
-        ox.into_par_iter().map(|c| c.re).collect(),
-        oy.into_par_iter().map(|c| c.re).collect(),
-        oz.into_par_iter().map(|c| c.re).collect(),
-    ]
+    [ox, oy, oz]
 }
 
 /// Applies the symmetric positive definite density-weighted Codazzi operator
-/// `B(w)_b = -d_a [psi^6 (L_flat w)^a_b]` and also returns `L_flat(w)` (16 FFTs total).
+/// `B(w)_b = -d_a [psi^6 (L_flat w)^a_b]` and also returns `L_flat(w)` (10 real-pair FFTs total).
 fn apply_weighted_codazzi_spd_with_shear(
     poisson: &PoissonSolver3D,
     psi6: &[f64],
@@ -1678,8 +1755,8 @@ fn apply_weighted_codazzi_spd(
 }
 
 /// Computes `(grad_theta, w_flat, s_long_flat)` for the flat-space comoving Codazzi problem
-/// `B_flat(w_flat) = -(2/3) grad(theta)` from ONE SINGLE forward 3D FFT of `theta`
-/// (1 fwd + 3 inv + 3 inv + 5 inv = 12 FFTs instead of 18 FFTs).
+/// `B_flat(w_flat) = -(2/3) grad(theta)` from ONE forward 3D FFT of `theta` + 6 streamed
+/// real-pair inverse FFTs (7 FFTs total instead of 12, and 11x lower peak Complex64 RAM).
 fn compute_flat_comoving_codazzi_from_theta(
     poisson: &PoissonSolver3D,
     theta_gyr1: &[f64],
@@ -1704,100 +1781,161 @@ fn compute_flat_comoving_codazzi_from_theta(
         })
         .collect();
     let plane = n * n;
-    let i_unit = Complex64::new(0.0, 1.0);
+    let mut work = vec![Complex64::default(); n_tot];
 
-    let mut gx_h = vec![Complex64::default(); n_tot];
-    let mut gy_h = vec![Complex64::default(); n_tot];
-    let mut gz_h = vec![Complex64::default(); n_tot];
-    let mut wx_h = vec![Complex64::default(); n_tot];
-    let mut wy_h = vec![Complex64::default(); n_tot];
-    let mut wz_h = vec![Complex64::default(); n_tot];
-    let mut sxx_h = vec![Complex64::default(); n_tot];
-    let mut sxy_h = vec![Complex64::default(); n_tot];
-    let mut sxz_h = vec![Complex64::default(); n_tot];
-    let mut syy_h = vec![Complex64::default(); n_tot];
-    let mut syz_h = vec![Complex64::default(); n_tot];
-
-    gx_h.par_chunks_exact_mut(plane)
-        .zip(gy_h.par_chunks_exact_mut(plane))
-        .zip(gz_h.par_chunks_exact_mut(plane))
-        .zip(wx_h.par_chunks_exact_mut(plane))
-        .zip(wy_h.par_chunks_exact_mut(plane))
-        .zip(wz_h.par_chunks_exact_mut(plane))
-        .zip(sxx_h.par_chunks_exact_mut(plane))
-        .zip(sxy_h.par_chunks_exact_mut(plane))
-        .zip(sxz_h.par_chunks_exact_mut(plane))
-        .zip(syy_h.par_chunks_exact_mut(plane))
-        .zip(syz_h.par_chunks_exact_mut(plane))
+    // Pair 1: gx + i * gy = (-ky + i * kx) * th
+    work.par_chunks_exact_mut(plane)
         .enumerate()
-        .for_each(
-            |(
-                ix,
-                ((((((((((pl_gx, pl_gy), pl_gz), pl_wx), pl_wy), pl_wz), pl_xx), pl_xy), pl_xz), pl_yy), pl_yz),
-            )| {
-                let kx = k_1d[ix];
-                let base_x = ix * plane;
-                for iy in 0..n {
-                    let ky = k_1d[iy];
-                    let row = iy * n;
-                    for iz in 0..n {
-                        let kz = k_1d[iz];
-                        let off = row + iz;
-                        let th = th_hat[base_x + off];
-                        pl_gx[off] = i_unit * (kx * th);
-                        pl_gy[off] = i_unit * (ky * th);
-                        pl_gz[off] = i_unit * (kz * th);
-                        let k2 = kx * kx + ky * ky + kz * kz;
-                        if k2 > 1e-30 {
-                            let inv_k2 = 1.0 / k2;
-                            let w_fac = Complex64::new(0.0, -0.5 * inv_k2) * th;
-                            pl_wx[off] = w_fac * kx;
-                            pl_wy[off] = w_fac * ky;
-                            pl_wz[off] = w_fac * kz;
-                            pl_xx[off] = th * (kx * kx * inv_k2 - 1.0 / 3.0);
-                            pl_yy[off] = th * (ky * ky * inv_k2 - 1.0 / 3.0);
-                            pl_xy[off] = th * (kx * ky * inv_k2);
-                            pl_xz[off] = th * (kx * kz * inv_k2);
-                            pl_yz[off] = th * (ky * kz * inv_k2);
-                        }
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let fac = Complex64::new(-k_1d[iy], kx);
+                let row = iy * n;
+                for iz in 0..n {
+                    let off = row + iz;
+                    pl[off] = fac * th_hat[base_x + off];
+                }
+            }
+        });
+    let (gx, gy) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
+
+    // Pair 2: gz + i * wx = (0.5 * kx/k2 + i * kz) * th
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let kxy2 = kx * kx + ky * ky;
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let k2 = kxy2 + kz * kz;
+                    if k2 > 1e-30 {
+                        pl[off] = Complex64::new(0.5 * kx / k2, kz) * th_hat[base_x + off];
+                    } else {
+                        pl[off] = Complex64::default();
                     }
                 }
-            },
-        );
+            }
+        });
+    let (gz, wx) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
 
-    poisson.fft_3d_inverse(&mut gx_h);
-    poisson.fft_3d_inverse(&mut gy_h);
-    poisson.fft_3d_inverse(&mut gz_h);
-    poisson.fft_3d_inverse(&mut wx_h);
-    poisson.fft_3d_inverse(&mut wy_h);
-    poisson.fft_3d_inverse(&mut wz_h);
-    poisson.fft_3d_inverse(&mut sxx_h);
-    poisson.fft_3d_inverse(&mut sxy_h);
-    poisson.fft_3d_inverse(&mut sxz_h);
-    poisson.fft_3d_inverse(&mut syy_h);
-    poisson.fft_3d_inverse(&mut syz_h);
+    // Pair 3: wy + i * wz = (0.5 * kz/k2 - i * 0.5 * ky/k2) * th
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let kxy2 = kx * kx + ky * ky;
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let k2 = kxy2 + kz * kz;
+                    if k2 > 1e-30 {
+                        let half_inv = 0.5 / k2;
+                        pl[off] = Complex64::new(kz * half_inv, -ky * half_inv) * th_hat[base_x + off];
+                    } else {
+                        pl[off] = Complex64::default();
+                    }
+                }
+            }
+        });
+    let (wy, wz) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
 
-    let grad_theta = [
-        gx_h.into_par_iter().map(|c| c.re).collect(),
-        gy_h.into_par_iter().map(|c| c.re).collect(),
-        gz_h.into_par_iter().map(|c| c.re).collect(),
-    ];
-    let w_flat = [
-        wx_h.into_par_iter().map(|c| c.re).collect(),
-        wy_h.into_par_iter().map(|c| c.re).collect(),
-        wz_h.into_par_iter().map(|c| c.re).collect(),
-    ];
-    let sxx: Vec<f64> = sxx_h.into_par_iter().map(|c| c.re).collect();
-    let sxy: Vec<f64> = sxy_h.into_par_iter().map(|c| c.re).collect();
-    let sxz: Vec<f64> = sxz_h.into_par_iter().map(|c| c.re).collect();
-    let syy: Vec<f64> = syy_h.into_par_iter().map(|c| c.re).collect();
-    let syz: Vec<f64> = syz_h.into_par_iter().map(|c| c.re).collect();
+    // Pair 4: sxx + i * syy
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let kx2 = kx * kx;
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let ky2 = ky * ky;
+                let kxy2 = kx2 + ky2;
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let k2 = kxy2 + kz * kz;
+                    if k2 > 1e-30 {
+                        let inv_k2 = 1.0 / k2;
+                        pl[off] = Complex64::new(kx2 * inv_k2 - 1.0 / 3.0, ky2 * inv_k2 - 1.0 / 3.0)
+                            * th_hat[base_x + off];
+                    } else {
+                        pl[off] = Complex64::default();
+                    }
+                }
+            }
+        });
+    let (sxx, syy) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
+
+    // Pair 5: sxy + i * sxz
+    work.par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let kx2 = kx * kx;
+            let base_x = ix * plane;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let kxy2 = kx2 + ky * ky;
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let k2 = kxy2 + kz * kz;
+                    if k2 > 1e-30 {
+                        let kx_inv = kx / k2;
+                        pl[off] = Complex64::new(kx_inv * ky, kx_inv * kz) * th_hat[base_x + off];
+                    } else {
+                        pl[off] = Complex64::default();
+                    }
+                }
+            }
+        });
+    let (sxy, sxz) = poisson.fft_3d_inverse_real_pair_in_place(&mut work);
+    drop(work);
+
+    // Single 6: syz IN-PLACE inside th_hat
+    th_hat
+        .par_chunks_exact_mut(plane)
+        .enumerate()
+        .for_each(|(ix, pl)| {
+            let kx = k_1d[ix];
+            let kx2 = kx * kx;
+            for iy in 0..n {
+                let ky = k_1d[iy];
+                let kxy2 = kx2 + ky * ky;
+                let row = iy * n;
+                for iz in 0..n {
+                    let kz = k_1d[iz];
+                    let off = row + iz;
+                    let k2 = kxy2 + kz * kz;
+                    if k2 > 1e-30 {
+                        pl[off] *= (ky * kz) / k2;
+                    } else {
+                        pl[off] = Complex64::default();
+                    }
+                }
+            }
+        });
+    poisson.fft_3d_inverse(&mut th_hat);
+    let syz: Vec<f64> = th_hat.into_par_iter().map(|c| c.re).collect();
+
     let szz: Vec<f64> = sxx
         .par_iter()
         .zip(syy.par_iter())
         .map(|(&a, &b)| -(a + b))
         .collect();
-    (grad_theta, w_flat, [sxx, sxy, sxz, syy, syz, szz])
+    ([gx, gy, gz], [wx, wy, wz], [sxx, sxy, sxz, syy, syz, szz])
 }
 
 /// Evaluates the explicit expanded Buchert & Carfora (2008, Eq. 47) Codazzi operator
@@ -1918,19 +2056,14 @@ pub fn apply_codazzi_operator_explicit_ricci(
 
 /// Applies the exact symmetric positive definite Fourier preconditioner
 /// `M^{-1} = (-\Delta \delta_{ab} - (1/3) \partial_a \partial_b)^{-1}` on periodic `T^3`
-/// (zeroing `k = 0`).
+/// (zeroing `k = 0`) using 4 real-pair packed 3D FFTs (instead of 6).
 fn apply_flat_codazzi_preconditioner(
     poisson: &PoissonSolver3D,
     r: &[Vec<f64>; 3],
 ) -> [Vec<f64>; 3] {
     let n = poisson.n_grid;
-    let n_tot = n * n * n;
-    let mut rx: Vec<Complex64> = r[0].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
-    let mut ry: Vec<Complex64> = r[1].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
+    let (mut rx, ry) = poisson.fft_3d_forward_real_pair(&r[0], &r[1]);
     let mut rz: Vec<Complex64> = r[2].par_iter().map(|&v| Complex64::new(v, 0.0)).collect();
-
-    poisson.fft_3d_forward(&mut rx);
-    poisson.fft_3d_forward(&mut ry);
     poisson.fft_3d_forward(&mut rz);
 
     let dk = 2.0 * PI / poisson.box_size;
@@ -1946,8 +2079,10 @@ fn apply_flat_codazzi_preconditioner(
         .collect();
 
     let plane = n * n;
+    let i_unit = Complex64::new(0.0, 1.0);
+    // Overwrite rx = mx + i * my, rz = mz in-place (frees ry immediately before inverse FFTs)
     rx.par_chunks_exact_mut(plane)
-        .zip(ry.par_chunks_exact_mut(plane))
+        .zip(ry.par_chunks_exact(plane))
         .zip(rz.par_chunks_exact_mut(plane))
         .enumerate()
         .for_each(|(ix, ((plx, ply), plz))| {
@@ -1961,29 +2096,31 @@ fn apply_flat_codazzi_preconditioner(
                     let idx = row + iz;
                     if k2 <= 1e-30 {
                         plx[idx] = Complex64::default();
-                        ply[idx] = Complex64::default();
                         plz[idx] = Complex64::default();
                         continue;
                     }
                     let inv_k2 = 1.0 / k2;
-                    let k_dot_r = plx[idx] * kx + ply[idx] * ky + plz[idx] * kz;
+                    let rx_v = plx[idx];
+                    let ry_v = ply[idx];
+                    let rz_v = plz[idx];
+                    let k_dot_r = rx_v * kx + ry_v * ky + rz_v * kz;
                     let factor = 0.25 * inv_k2 * k_dot_r;
-                    plx[idx] = (plx[idx] - factor * kx) * inv_k2;
-                    ply[idx] = (ply[idx] - factor * ky) * inv_k2;
-                    plz[idx] = (plz[idx] - factor * kz) * inv_k2;
+                    let mx = (rx_v - factor * kx) * inv_k2;
+                    let my = (ry_v - factor * ky) * inv_k2;
+                    let mz = (rz_v - factor * kz) * inv_k2;
+                    plx[idx] = mx + i_unit * my;
+                    plz[idx] = mz;
                 }
             }
         });
+    drop(ry);
 
-    poisson.fft_3d_inverse(&mut rx);
-    poisson.fft_3d_inverse(&mut ry);
+    let (ox, oy) = poisson.fft_3d_inverse_real_pair_in_place(&mut rx);
+    drop(rx);
     poisson.fft_3d_inverse(&mut rz);
+    let oz: Vec<f64> = rz.into_par_iter().map(|c| c.re).collect();
 
-    let mut out = [Vec::with_capacity(n_tot), Vec::with_capacity(n_tot), Vec::with_capacity(n_tot)];
-    out[0] = rx.into_par_iter().map(|c| c.re).collect();
-    out[1] = ry.into_par_iter().map(|c| c.re).collect();
-    out[2] = rz.into_par_iter().map(|c| c.re).collect();
-    out
+    [ox, oy, oz]
 }
 
 #[inline]
@@ -2312,27 +2449,31 @@ pub fn compute_ricci_flow_dressing_diagnostics(
         return RicciFlowDressingDiagnostics::default();
     }
     let rho_mean = (rho_grid.par_iter().sum::<f64>() / (n_tot as f64)).max(1e-30);
-    let mut sum_p6 = 0.0_f64;
-    let mut sum_p6_void = 0.0_f64;
-    let mut cnt_void = 0usize;
-    let mut sum_p6_halo = 0.0_f64;
-    let mut cnt_halo = 0usize;
-    let mut sum_r_geom_p6 = 0.0_f64;
-
-    for i in 0..n_tot {
-        let p6 = psi6[i];
-        sum_p6 += p6;
-        if i < ricci_geom_mpc2.len() {
-            sum_r_geom_p6 += p6 * ricci_geom_mpc2[i];
-        }
-        if rho_grid[i] < rho_mean {
-            sum_p6_void += p6;
-            cnt_void += 1;
-        } else {
-            sum_p6_halo += p6;
-            cnt_halo += 1;
-        }
-    }
+    let has_ricci = ricci_geom_mpc2.len() == n_tot;
+    let (sum_p6, sum_p6_void, cnt_void, sum_p6_halo, cnt_halo, sum_r_geom_p6) = (0..n_tot)
+        .into_par_iter()
+        .fold(
+            || (0.0_f64, 0.0_f64, 0usize, 0.0_f64, 0usize, 0.0_f64),
+            |(mut sp, mut spv, mut cv, mut sph, mut ch, mut sr), i| {
+                let p6 = psi6[i];
+                sp += p6;
+                if has_ricci {
+                    sr += p6 * ricci_geom_mpc2[i];
+                }
+                if rho_grid[i] < rho_mean {
+                    spv += p6;
+                    cv += 1;
+                } else {
+                    sph += p6;
+                    ch += 1;
+                }
+                (sp, spv, cv, sph, ch, sr)
+            },
+        )
+        .reduce(
+            || (0.0, 0.0, 0, 0.0, 0, 0.0),
+            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3, a.4 + b.4, a.5 + b.5),
+        );
 
     let nu_global = sum_p6 / (n_tot as f64);
     let nu_voids = if cnt_void > 0 {
@@ -2398,6 +2539,7 @@ pub fn solve_stage9_curvature_state(
         a_d,
         slicing,
         prev_psi,
+        None,
         tol_inner,
         false,
     );
@@ -2489,15 +2631,16 @@ pub fn solve_stage9_curvature_state(
                 &cod.sigma2_total_gyr2,
                 a_d,
                 slicing,
-                Some(&lich.psi),
+                None,
+                Some(&lich.dpsi),
                 tol_inner,
                 false,
             );
 
             let psi_diff = next_lich
-                .psi
+                .dpsi
                 .par_iter()
-                .zip(lich.psi.par_iter())
+                .zip(lich.dpsi.par_iter())
                 .map(|(&a, &b)| (a - b).abs())
                 .reduce(|| 0.0, f64::max);
 
@@ -2525,12 +2668,12 @@ pub fn solve_stage9_curvature_state(
             .collect();
     }
 
-    // Compute exact spectral grad(psi) once at the end when Tier 3 CFC geodesics need it;
-    // use zero-FFT 4th-order central finite differences for Tier 1/2 diagnostics.
+    // Compute exact spectral grad(dpsi) == grad(psi) once at the end when Tier 3 CFC geodesics need it;
+    // use zero-FFT 4th-order central finite differences on dpsi for Tier 1/2 diagnostics (no +1.0 cancellation).
     let grad_psi = if tier.has_cfc_geodesics() {
-        spectral_gradient(poisson, &lich.psi)
+        spectral_gradient(poisson, &lich.dpsi)
     } else {
-        gradient_fd4(&lich.psi, n, poisson.dx)
+        gradient_fd4(&lich.dpsi, n, poisson.dx)
     };
 
     // Compute Buchert & Carfora (2008) diagnostics & correlation lengths
