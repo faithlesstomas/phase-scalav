@@ -25,14 +25,16 @@ pub struct CurvatureMetricEval<'a> {
 
 /// Oriented boundary triangle separating `basin_out` (outward normal +dA)
 /// and `basin_in` (outward normal -dA).
+/// Uses compact `u32` indices (20 B/face instead of 40 B, supporting grids up to `1625^3`),
+/// halving boundary-mesh memory footprint and doubling memory bandwidth on large `512^3` runs.
 #[derive(Clone, Copy, Debug)]
 pub struct BoundaryFace {
     /// Vertex indices [a, b, c] in the global n_grid^3 vertex array.
-    pub v: [usize; 3],
+    pub v: [u32; 3],
     /// Basin ID for which [a, b, c] is positively (outward) oriented.
-    pub basin_out: usize,
+    pub basin_out: u32,
     /// Neighboring basin ID across this interface (for which normal points inward).
-    pub basin_in: usize,
+    pub basin_in: u32,
 }
 
 /// Precomputed material-boundary mesh for a Lagrangian partition on `T^3`.
@@ -54,8 +56,8 @@ pub struct LagrangianBoundaryMesh {
     pub w_lagrangian: Vec<f64>,
     /// Initial sign classification (true if expanding void `<I>_k > 0`).
     pub is_void: Vec<bool>,
-    /// Vertex-to-basin lookup table for evaluating internal velocity dispersion Pi_k.
-    pub vertex_basin_id: Vec<usize>,
+    /// Compact vertex-to-basin lookup table for evaluating internal velocity dispersion Pi_k.
+    pub vertex_basin_id: Vec<u32>,
 }
 
 /// Evaluated kinematic, volumetric, and virial state of a single Lagrangian domain at time t.
@@ -146,7 +148,7 @@ fn dot(u: [f64; 3], v: [f64; 3]) -> f64 {
 /// followed by one minimum-image linear refinement pass so that `\sum_v (x_v - x_cm) = 0`
 /// to machine precision (preserving exact Steiner parallel-axis identities without anchor-edge wrap bias).
 #[inline]
-fn periodic_mean_point(verts: &[usize], coords: &[[f64; 3]], l: f64) -> [f64; 3] {
+fn periodic_mean_point(verts: &[u32], coords: &[[f64; 3]], l: f64) -> [f64; 3] {
     if verts.is_empty() {
         return [0.0; 3];
     }
@@ -156,8 +158,8 @@ fn periodic_mean_point(verts: &[usize], coords: &[[f64; 3]], l: f64) -> [f64; 3]
     let to_mpc = l / two_pi;
     let mut cos_sum = [0.0_f64; 3];
     let mut sin_sum = [0.0_f64; 3];
-    for &v in verts {
-        let p = coords[v];
+    for &v_u32 in verts {
+        let p = coords[v_u32 as usize];
         for d in 0..3 {
             let (s, c) = (p[d] * to_rad).sin_cos();
             sin_sum[d] += s;
@@ -170,8 +172,8 @@ fn periodic_mean_point(verts: &[usize], coords: &[[f64; 3]], l: f64) -> [f64; 3]
         cm_circ[d] = (angle * to_mpc).rem_euclid(l);
     }
     let mut dx_sum = [0.0_f64; 3];
-    for &v in verts {
-        let dp = min_image_vec(cm_circ, coords[v], l, inv_l);
+    for &v_u32 in verts {
+        let dp = min_image_vec(cm_circ, coords[v_u32 as usize], l, inv_l);
         for d in 0..3 {
             dx_sum[d] += dp[d];
         }
@@ -198,6 +200,10 @@ impl LagrangianBoundaryMesh {
         assert_eq!(cell_basin_id.len(), n_total);
         assert_eq!(w_lagrangian.len(), n_basins);
         assert_eq!(is_void.len(), n_basins);
+        assert!(
+            n_total <= u32::MAX as usize && n_basins <= u32::MAX as usize,
+            "LagrangianBoundaryMesh u32 indexing requires n_grid^3 and n_basins <= u32::MAX"
+        );
 
         let dx = box_size / (n_grid as f64);
         let mut q_lagrangian = Vec::with_capacity(n_total);
@@ -220,15 +226,15 @@ impl LagrangianBoundaryMesh {
                 let cj1 = (cj + 1) % n_grid;
                 for ck in 0..n_grid {
                     let ck1 = (ck + 1) % n_grid;
-                    let b_curr = cell_basin_id[idx3d(ci, cj, ck, n_grid)];
+                    let b_curr = cell_basin_id[idx3d(ci, cj, ck, n_grid)] as u32;
 
                     // 1. +X interface shared with (ci1, cj, ck)
-                    let b_px = cell_basin_id[idx3d(ci1, cj, ck, n_grid)];
+                    let b_px = cell_basin_id[idx3d(ci1, cj, ck, n_grid)] as u32;
                     if b_curr != b_px {
-                        let v100 = idx3d(ci1, cj, ck, n_grid);
-                        let v110 = idx3d(ci1, cj1, ck, n_grid);
-                        let v111 = idx3d(ci1, cj1, ck1, n_grid);
-                        let v101 = idx3d(ci1, cj, ck1, n_grid);
+                        let v100 = idx3d(ci1, cj, ck, n_grid) as u32;
+                        let v110 = idx3d(ci1, cj1, ck, n_grid) as u32;
+                        let v111 = idx3d(ci1, cj1, ck1, n_grid) as u32;
+                        let v101 = idx3d(ci1, cj, ck1, n_grid) as u32;
                         faces.push(BoundaryFace {
                             v: [v100, v110, v111],
                             basin_out: b_curr,
@@ -242,12 +248,12 @@ impl LagrangianBoundaryMesh {
                     }
 
                     // 2. +Y interface shared with (ci, cj1, ck)
-                    let b_py = cell_basin_id[idx3d(ci, cj1, ck, n_grid)];
+                    let b_py = cell_basin_id[idx3d(ci, cj1, ck, n_grid)] as u32;
                     if b_curr != b_py {
-                        let v010 = idx3d(ci, cj1, ck, n_grid);
-                        let v011 = idx3d(ci, cj1, ck1, n_grid);
-                        let v111 = idx3d(ci1, cj1, ck1, n_grid);
-                        let v110 = idx3d(ci1, cj1, ck, n_grid);
+                        let v010 = idx3d(ci, cj1, ck, n_grid) as u32;
+                        let v011 = idx3d(ci, cj1, ck1, n_grid) as u32;
+                        let v111 = idx3d(ci1, cj1, ck1, n_grid) as u32;
+                        let v110 = idx3d(ci1, cj1, ck, n_grid) as u32;
                         faces.push(BoundaryFace {
                             v: [v010, v011, v111],
                             basin_out: b_curr,
@@ -261,12 +267,12 @@ impl LagrangianBoundaryMesh {
                     }
 
                     // 3. +Z interface shared with (ci, cj, ck1)
-                    let b_pz = cell_basin_id[idx3d(ci, cj, ck1, n_grid)];
+                    let b_pz = cell_basin_id[idx3d(ci, cj, ck1, n_grid)] as u32;
                     if b_curr != b_pz {
-                        let v001 = idx3d(ci, cj, ck1, n_grid);
-                        let v101 = idx3d(ci1, cj, ck1, n_grid);
-                        let v111 = idx3d(ci1, cj1, ck1, n_grid);
-                        let v011 = idx3d(ci, cj1, ck1, n_grid);
+                        let v001 = idx3d(ci, cj, ck1, n_grid) as u32;
+                        let v101 = idx3d(ci1, cj, ck1, n_grid) as u32;
+                        let v111 = idx3d(ci1, cj1, ck1, n_grid) as u32;
+                        let v011 = idx3d(ci, cj1, ck1, n_grid) as u32;
                         faces.push(BoundaryFace {
                             v: [v001, v101, v111],
                             basin_out: b_curr,
@@ -281,6 +287,8 @@ impl LagrangianBoundaryMesh {
                 }
             }
         }
+        faces.shrink_to_fit();
+        let vertex_basin_id: Vec<u32> = cell_basin_id.into_iter().map(|b| b as u32).collect();
 
         LagrangianBoundaryMesh {
             n_grid,
@@ -290,7 +298,7 @@ impl LagrangianBoundaryMesh {
             faces,
             w_lagrangian,
             is_void,
-            vertex_basin_id: cell_basin_id,
+            vertex_basin_id,
         }
     }
 
@@ -406,9 +414,9 @@ impl LagrangianBoundaryMesh {
                 || vec![[0.0_f64; 7]; nb],
                 |mut acc, chunk| {
                     for f in chunk {
-                        let ia = f.v[0];
-                        let ib = f.v[1];
-                        let ic = f.v[2];
+                        let ia = f.v[0] as usize;
+                        let ib = f.v[1] as usize;
+                        let ic = f.v[2] as usize;
 
                         let qa = self.q_lagrangian[ia];
                         let qb = self.q_lagrangian[ib];
@@ -499,21 +507,23 @@ impl LagrangianBoundaryMesh {
                             0.0
                         };
 
-                        acc[f.basin_out][0] += dvol_flux;
-                        acc[f.basin_out][1] += di_flux;
-                        acc[f.basin_out][2] += dii_flux;
-                        acc[f.basin_out][3] += diii_flux;
-                        acc[f.basin_out][4] += lag_area;
-                        acc[f.basin_out][5] += folded_lag_area;
-                        acc[f.basin_out][6] += dg_flux;
+                        let b_out = f.basin_out as usize;
+                        let b_in = f.basin_in as usize;
+                        acc[b_out][0] += dvol_flux;
+                        acc[b_out][1] += di_flux;
+                        acc[b_out][2] += dii_flux;
+                        acc[b_out][3] += diii_flux;
+                        acc[b_out][4] += lag_area;
+                        acc[b_out][5] += folded_lag_area;
+                        acc[b_out][6] += dg_flux;
 
-                        acc[f.basin_in][0] -= dvol_flux;
-                        acc[f.basin_in][1] -= di_flux;
-                        acc[f.basin_in][2] -= dii_flux;
-                        acc[f.basin_in][3] -= diii_flux;
-                        acc[f.basin_in][4] += lag_area;
-                        acc[f.basin_in][5] += folded_lag_area;
-                        acc[f.basin_in][6] -= dg_flux;
+                        acc[b_in][0] -= dvol_flux;
+                        acc[b_in][1] -= di_flux;
+                        acc[b_in][2] -= dii_flux;
+                        acc[b_in][3] -= diii_flux;
+                        acc[b_in][4] += lag_area;
+                        acc[b_in][5] += folded_lag_area;
+                        acc[b_in][6] -= dg_flux;
                     }
                     acc
                 },
@@ -547,7 +557,7 @@ impl LagrangianBoundaryMesh {
                     || vec![[0.0_f64; 5]; nb],
                     |mut acc, chunk| {
                         for c_idx in chunk {
-                            let b_id = self.vertex_basin_id[c_idx];
+                            let b_id = self.vertex_basin_id[c_idx] as usize;
                             if b_id >= nb {
                                 continue;
                             }
@@ -602,7 +612,8 @@ impl LagrangianBoundaryMesh {
         // Internal Lagrangian velocity dispersion tensor Pi_ij = <v_i v_j>_k - <v_i>_k <v_j>_k
         // Accumulate [cnt, ux, uy, uz, uxx, uxy, uxz, uyy, uyz, uzz] per basin.
         let mut v_stats = vec![[0.0_f64; 10]; nb];
-        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+        for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+            let b_id = b_id_u32 as usize;
             let u = vel[v_idx];
             let s = &mut v_stats[b_id];
             s[0] += 1.0;
@@ -789,9 +800,9 @@ impl LagrangianBoundaryMesh {
 
         // Collect interior vertex lists per basin; fall back to boundary face vertices when a
         // tiny (e.g. 1-cell) domain owns fewer than 4 vertices so tensor variance stays non-zero.
-        let mut basin_verts = vec![Vec::<usize>::new(); nb];
+        let mut basin_verts = vec![Vec::<u32>::new(); nb];
         for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
-            basin_verts[b_id].push(v_idx);
+            basin_verts[b_id as usize].push(v_idx as u32);
         }
         let need_face_fallback: Vec<bool> = basin_verts.iter().map(|v| v.len() < 4).collect();
         let mut bnd_face_sums = vec![[0.0_f64; 2]; nb]; // [weighted_phi_sum, weight_sum]
@@ -827,13 +838,16 @@ impl LagrangianBoundaryMesh {
         });
 
         for f in &self.faces {
-            let p0 = pos[f.v[0]];
-            let e1 = min_image_vec(p0, pos[f.v[1]], l, inv_l);
-            let e2 = min_image_vec(p0, pos[f.v[2]], l, inv_l);
+            let v0 = f.v[0] as usize;
+            let v1 = f.v[1] as usize;
+            let v2 = f.v[2] as usize;
+            let p0 = pos[v0];
+            let e1 = min_image_vec(p0, pos[v1], l, inv_l);
+            let e2 = min_image_vec(p0, pos[v2], l, inv_l);
             let cr = cross(e1, e2);
             let area = 0.5 * dot(cr, cr).sqrt().max(1e-18);
-            let phi_face = (phi_vert[f.v[0]] + phi_vert[f.v[1]] + phi_vert[f.v[2]]) / 3.0;
-            for b in [f.basin_out, f.basin_in] {
+            let phi_face = (phi_vert[v0] + phi_vert[v1] + phi_vert[v2]) / 3.0;
+            for b in [f.basin_out as usize, f.basin_in as usize] {
                 if b < nb {
                     bnd_face_sums[b][0] += phi_face * area;
                     bnd_face_sums[b][1] += area;
@@ -870,7 +884,8 @@ impl LagrangianBoundaryMesh {
                 let mut cod_s2_sum = 0.0_f64;
                 let mut ds2_sum = 0.0_f64;
 
-                for &v in verts {
+                for &v_u32 in verts {
+                    let v = v_u32 as usize;
                     let u = vel[v];
                     let g = forces[v];
                     for d in 0..3 {
@@ -937,7 +952,8 @@ impl LagrangianBoundaryMesh {
                 let mut x_dot_g_sum = 0.0_f64;
                 let mut x2_sum = 0.0_f64;
 
-                for &v in verts {
+                for &v_u32 in verts {
+                    let v = v_u32 as usize;
                     let dx_cm = min_image_vec(x_cm, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
@@ -981,20 +997,21 @@ impl LagrangianBoundaryMesh {
 
         let mut new_faces = Vec::with_capacity(self.faces.len());
         for f in &self.faces {
-            let out_n = old_to_new[f.basin_out];
-            let in_n = old_to_new[f.basin_in];
+            let out_n = old_to_new[f.basin_out as usize];
+            let in_n = old_to_new[f.basin_in as usize];
             if out_n != in_n {
                 new_faces.push(BoundaryFace {
                     v: f.v,
-                    basin_out: out_n,
-                    basin_in: in_n,
+                    basin_out: out_n as u32,
+                    basin_in: in_n as u32,
                 });
             }
         }
+        new_faces.shrink_to_fit();
         self.faces = new_faces;
 
         for b in &mut self.vertex_basin_id {
-            *b = old_to_new[*b];
+            *b = old_to_new[*b as usize] as u32;
         }
 
         let mut new_w = vec![0.0_f64; new_n_basins];
@@ -1027,7 +1044,8 @@ impl LagrangianBoundaryMesh {
         let mut counts = vec![0usize; nb];
         let mut cos_sum = vec![[0.0_f64; 3]; nb];
         let mut sin_sum = vec![[0.0_f64; 3]; nb];
-        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+        for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+            let b_id = b_id_u32 as usize;
             if b_id < nb {
                 counts[b_id] += 1;
                 let p = self.q_lagrangian[v_idx];
@@ -1049,7 +1067,8 @@ impl LagrangianBoundaryMesh {
         }
 
         let mut dx_sum = vec![[0.0_f64; 3]; nb];
-        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+        for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+            let b_id = b_id_u32 as usize;
             if b_id < nb && counts[b_id] >= 4 {
                 let dp = min_image_vec(cm_circ[b_id], self.q_lagrangian[v_idx], l, inv_l);
                 for d in 0..3 {
@@ -1068,7 +1087,8 @@ impl LagrangianBoundaryMesh {
         }
 
         let mut q2_sum = vec![0.0_f64; nb];
-        for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+        for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+            let b_id = b_id_u32 as usize;
             if b_id < nb && counts[b_id] >= 4 {
                 let dq = min_image_vec(q_cm[b_id], self.q_lagrangian[v_idx], l, inv_l);
                 q2_sum[b_id] += dot(dq, dq);
@@ -1083,15 +1103,16 @@ impl LagrangianBoundaryMesh {
 
         let tiny: Vec<bool> = counts.iter().map(|&c| c < 4).collect();
         if tiny.iter().any(|&t| t) {
-            let mut tiny_verts: std::collections::HashMap<usize, Vec<usize>> =
+            let mut tiny_verts: std::collections::HashMap<usize, Vec<u32>> =
                 std::collections::HashMap::new();
-            for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
+            for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+                let b_id = b_id_u32 as usize;
                 if b_id < nb && tiny[b_id] {
-                    tiny_verts.entry(b_id).or_default().push(v_idx);
+                    tiny_verts.entry(b_id).or_default().push(v_idx as u32);
                 }
             }
             for f in &self.faces {
-                for b in [f.basin_out, f.basin_in] {
+                for b in [f.basin_out as usize, f.basin_in as usize] {
                     if b < nb && tiny[b] {
                         tiny_verts.entry(b).or_default().extend_from_slice(&f.v);
                     }
@@ -1105,8 +1126,8 @@ impl LagrangianBoundaryMesh {
                 }
                 let cm = periodic_mean_point(&verts, &self.q_lagrangian, l);
                 let mut s2 = 0.0_f64;
-                for &v in &verts {
-                    let dq = min_image_vec(cm, self.q_lagrangian[v], l, inv_l);
+                for &v_u32 in &verts {
+                    let dq = min_image_vec(cm, self.q_lagrangian[v_u32 as usize], l, inv_l);
                     s2 += dot(dq, dq);
                 }
                 radii[k] = (s2 / (verts.len() as f64)).sqrt();
@@ -1153,9 +1174,9 @@ impl LagrangianBoundaryMesh {
         let h_a = h_box_inv_gyr * a_safe;
         let h02_om_inv_a = (h0_inv_gyr * h0_inv_gyr) * omega_m / a_safe;
 
-        let mut basin_verts = vec![Vec::<usize>::new(); nb];
+        let mut basin_verts = vec![Vec::<u32>::new(); nb];
         for (v_idx, &b_id) in self.vertex_basin_id.iter().enumerate() {
-            basin_verts[b_id].push(v_idx);
+            basin_verts[b_id as usize].push(v_idx as u32);
         }
         let need_face_fallback: Vec<bool> = basin_verts.iter().map(|v| v.len() < 4).collect();
 
@@ -1168,8 +1189,8 @@ impl LagrangianBoundaryMesh {
             std::collections::HashMap::new();
 
         for f in &self.faces {
-            let b_out = f.basin_out;
-            let b_in = f.basin_in;
+            let b_out = f.basin_out as usize;
+            let b_in = f.basin_in as usize;
             if b_out < nb && need_face_fallback[b_out] {
                 basin_verts[b_out].extend_from_slice(&f.v);
             }
@@ -1179,20 +1200,23 @@ impl LagrangianBoundaryMesh {
             if b_out >= nb || b_in >= nb || b_out == b_in || !eligible[b_out] || !eligible[b_in] {
                 continue;
             }
-            let p0 = pos[f.v[0]];
-            let e1 = min_image_vec(p0, pos[f.v[1]], l, inv_l);
-            let e2 = min_image_vec(p0, pos[f.v[2]], l, inv_l);
+            let v0 = f.v[0] as usize;
+            let v1 = f.v[1] as usize;
+            let v2 = f.v[2] as usize;
+            let p0 = pos[v0];
+            let e1 = min_image_vec(p0, pos[v1], l, inv_l);
+            let e2 = min_image_vec(p0, pos[v2], l, inv_l);
             let cr_x = cross(e1, e2);
             let area_x = 0.5 * dot(cr_x, cr_x).sqrt().max(1e-18);
 
-            let q0 = self.q_lagrangian[f.v[0]];
-            let qe1 = min_image_vec(q0, self.q_lagrangian[f.v[1]], l, inv_l);
-            let qe2 = min_image_vec(q0, self.q_lagrangian[f.v[2]], l, inv_l);
+            let q0 = self.q_lagrangian[v0];
+            let qe1 = min_image_vec(q0, self.q_lagrangian[v1], l, inv_l);
+            let qe2 = min_image_vec(q0, self.q_lagrangian[v2], l, inv_l);
             let cr_q = cross(qe1, qe2);
             let is_folded = dot(cr_x, cr_q) < 0.0;
 
             let phi_face_phys =
-                ((phi_vert[f.v[0]] + phi_vert[f.v[1]] + phi_vert[f.v[2]]) / 3.0) / a2;
+                ((phi_vert[v0] + phi_vert[v1] + phi_vert[v2]) / 3.0) / a2;
 
             let key = if b_out < b_in {
                 (b_out, b_in)
@@ -1245,7 +1269,8 @@ impl LagrangianBoundaryMesh {
                 let mut u_sum = [0.0_f64; 3];
                 let mut g_sum = [0.0_f64; 3];
                 let mut phi_sum = 0.0_f64;
-                for &v in verts {
+                for &v_u32 in verts {
+                    let v = v_u32 as usize;
                     let u = vel[v];
                     let g = forces[v];
                     for d in 0..3 {
@@ -1261,7 +1286,8 @@ impl LagrangianBoundaryMesh {
                 let mut k_sum = 0.0_f64;
                 let mut x_dot_g_sum = 0.0_f64;
                 let mut x2_sum = 0.0_f64;
-                for &v in verts {
+                for &v_u32 in verts {
+                    let v = v_u32 as usize;
                     let dx_cm = min_image_vec(x_cm, pos[v], l, inv_l);
                     let u = vel[v];
                     let g = forces[v];
@@ -2167,5 +2193,10 @@ mod tests {
         let radii = bmesh.lagrangian_gyration_radii();
         assert_eq!(radii.len(), new_n);
         assert!(radii.iter().all(|&r| r > 0.0 && r < 0.5 * box_size));
+        assert_eq!(
+            std::mem::size_of::<BoundaryFace>(),
+            20,
+            "BoundaryFace must stay 20 bytes (compact u32 indices) for 512^3 memory efficiency"
+        );
     }
 }

@@ -6042,7 +6042,7 @@ mod tests {
             .boundary_mesh
             .vertex_basin_id
             .iter()
-            .filter(|&&b| b == void_idx)
+            .filter(|&&b| b as usize == void_idx)
             .count();
         assert_eq!(
             new_void_cells, orig_void_cells,
