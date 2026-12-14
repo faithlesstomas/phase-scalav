@@ -267,9 +267,6 @@ pub struct HybridSnapConfig {
     pub backreaction_source: BackreactionSource,
     /// Backreaction estimator (`Total` Eq. 46 vs `Biscale` Eq. 55) used in `Backreaction` mode.
     pub backreaction_estimator: BackreactionEstimator,
-    /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source.
-    /// Default: `false` (exact flat-T^3 Poisson; opt-in via `--local-curv-poisson true`).
-    pub local_curv_poisson: bool,
     /// Stage 9 Buchert & Carfora (2008) local 3-Ricci curvature coupling tier (default: `None`).
     pub curvature_tier: CurvatureCouplingTier,
     /// Stage 9 Hamiltonian constraint hypersurface slicing convention.
@@ -295,7 +292,6 @@ impl Default for HybridSnapConfig {
             evolution_mode: DomainEvolutionMode::TetpmDirect,
             backreaction_source: BackreactionSource::Twd,
             backreaction_estimator: BackreactionEstimator::Total,
-            local_curv_poisson: false,
             curvature_tier: CurvatureCouplingTier::None,
             hamiltonian_slicing: HamiltonianSlicing::SynchronousComoving,
             virial_latch_mode: VirialLatchMode::Irreversible,
@@ -2624,24 +2620,6 @@ pub fn run_hybrid_simulation_with_snapshots(
                 .sim
                 .set_curvature_coupling(snap_cfg.curvature_tier, snap_cfg.hamiltonian_slicing);
         }
-        if loaded.sim.cosmology_mode == CosmologyMode::Backreaction
-            && snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect
-            && snap_cfg.local_curv_poisson
-        {
-            if let Some(src_tracker) = select_source_tracker(
-                &trackers,
-                ws_tracker.as_ref(),
-                loaded.sim.cosmology_mode,
-                snap_cfg.backreaction_source,
-            ) {
-                loaded.sim.update_local_curvature_fields(
-                    &src_tracker.boundary_mesh.vertex_basin_id,
-                    &src_tracker.a_sub,
-                    &src_tracker.r_curv_sub_gyr2,
-                );
-                loaded.sim.recompute_forces();
-            }
-        }
         let z_restored = ((1.0 / loaded.sim.a_d.max(1e-8)) - 1.0).max(0.0);
         for (idx, &zt) in snap_cfg.z_snap_targets.iter().enumerate() {
             if zt >= z_restored - 1e-4 {
@@ -2804,29 +2782,12 @@ pub fn run_hybrid_simulation_with_snapshots(
                     sim_init.q_a2_integral = q_a2_phase1;
                     sim_init.q_prev = q_last;
                     sim_init.q_feedback_gyr2 = q_last;
-                    if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect
-                        && snap_cfg.local_curv_poisson
-                    {
-                        sim_init.update_local_curvature_fields(
-                            &src_tracker.boundary_mesh.vertex_basin_id,
-                            &src_tracker.a_sub,
-                            &src_tracker.r_curv_sub_gyr2,
-                        );
-                        sim_init.recompute_forces();
-                    }
                     println!(
-                        "  [BACKREACTION HANDOVER] Seeded from {} ({:?}): I_Q(z_switch) = {:+.3e}, Q_fb = {:+.3e} Gyr^-2{}",
+                        "  [BACKREACTION HANDOVER] Seeded from {} ({:?}): I_Q(z_switch) = {:+.3e}, Q_fb = {:+.3e} Gyr^-2",
                         src_tracker.label,
                         snap_cfg.backreaction_estimator,
                         q_a2_phase1,
                         q_last,
-                        if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect
-                            && snap_cfg.local_curv_poisson
-                        {
-                            " | local domain curvature coupling ENABLED"
-                        } else {
-                            ""
-                        }
                     );
                 }
             }
@@ -3192,15 +3153,6 @@ pub fn run_hybrid_simulation_with_snapshots(
             let q_final = extract_backreaction_q(src_rec, snap_cfg.backreaction_estimator);
             let (h_ref, iq_ref, om_m_ref, om_r_ref, om_q_ref) =
                 sim.refine_backreaction_step(q_final);
-            if snap_cfg.evolution_mode == DomainEvolutionMode::TetpmDirect
-                && snap_cfg.local_curv_poisson
-            {
-                sim.update_local_curvature_fields(
-                    &src_tracker.boundary_mesh.vertex_basin_id,
-                    &src_tracker.a_sub,
-                    &src_tracker.r_curv_sub_gyr2,
-                );
-            }
             h_sync = h_ref;
             (h_sync, iq_ref, om_m_ref, om_r_ref, om_q_ref, q_final)
         } else {
@@ -4732,11 +4684,6 @@ mod tests {
             CosmologyMode::Backreaction,
             ApsdConfig::default(),
         );
-        sim.update_local_curvature_fields(
-            &ws_tracker.boundary_mesh.vertex_basin_id,
-            &ws_tracker.a_sub,
-            &ws_tracker.r_curv_sub_gyr2,
-        );
         sim.recompute_forces();
 
         let diag = sim.step(Some(0.01));
@@ -4892,35 +4839,34 @@ mod tests {
             )
         };
 
-        let run_pair = |enable_local_curv: bool| {
-            let mut tr = make_tracker();
-            let mut sim = TetPmSimulation::new_with_params(
-                n_grid,
-                box_size,
-                1.0e14,
-                pos_init.clone(),
-                vel_init.clone(),
-                Vec::new(),
-                h0,
-                1.0,
-                a_init,
-                t_init,
-                CosmologyMode::Backreaction,
-                crate::apsd::ApsdConfig::disabled(),
-            );
-            if enable_local_curv {
-                sim.update_local_curvature_fields(
-                    &tr.boundary_mesh.vertex_basin_id,
-                    &tr.a_sub,
-                    &tr.r_curv_sub_gyr2,
-                );
-                sim.recompute_forces();
-            }
+        let mut tr = make_tracker();
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos_init,
+            vel_init,
+            Vec::new(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::Backreaction,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        sim.recompute_forces();
 
-            for step in 1..=20 {
-                let diag = sim.step(Some(0.25));
-                let h_box = sim.hubble_inv_gyr();
-                let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+        for step in 1..=20 {
+            let diag = sim.step(Some(0.25));
+            let h_box = sim.hubble_inv_gyr();
+            let curv_eval = sim.curvature_metric_eval();
+            let b_states = tr
+                .boundary_mesh
+                .evaluate_basins_tetpm_with_virial_and_curvature(
                     &sim.pos,
                     &sim.vel,
                     &sim.forces,
@@ -4930,66 +4876,55 @@ mod tests {
                     h_box,
                     sim.h0_inv_gyr,
                     sim.omega_m,
+                    curv_eval,
                 );
-                let t_start_step = tr.prev_t_gyr;
-                let use_vir = prepare_virial_and_triggers(
-                    &mut tr,
-                    Some(&b_states),
-                    t_start_step,
-                    diag.t_cosmic_gyr,
-                    diag.a_d,
-                    h_box,
-                    DomainEvolutionMode::TetpmDirect,
-                );
-                let q_pred = preview_backreaction_q_from_prepared(
-                    &tr,
-                    Some(&b_states),
-                    &use_vir,
-                    t_start_step,
-                    diag.t_cosmic_gyr,
-                    diag.a_d,
-                    h_box,
-                    DomainEvolutionMode::TetpmDirect,
-                    BackreactionEstimator::Total,
-                );
-                let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
-                commit_tracker_step(
-                    &mut tr,
-                    Some(&b_states),
-                    &use_vir,
-                    "Phase2_TetPM_APSD",
-                    step,
-                    t_start_step,
-                    diag.t_cosmic_gyr,
-                    1.0 / diag.a_d - 1.0,
-                    a_eds_from_t(diag.t_cosmic_gyr, t1_gyr),
-                    diag.a_d,
-                    h_r,
-                    DomainEvolutionMode::TetpmDirect,
-                    diag.max_velocity_kms,
-                    0,
-                    0,
-                    0,
-                );
-                let q_final = tr.history.last().unwrap().q_total_gyr2;
-                sim.refine_backreaction_step(q_final);
-                if enable_local_curv {
-                    sim.update_local_curvature_fields(
-                        &tr.boundary_mesh.vertex_basin_id,
-                        &tr.a_sub,
-                        &tr.r_curv_sub_gyr2,
-                    );
-                }
-            }
-            (sim, tr)
-        };
-
-        let (_sim_flat, tr_flat) = run_pair(false);
-        let (sim_curv, tr_curv) = run_pair(true);
+            let t_start_step = tr.prev_t_gyr;
+            let use_vir = prepare_virial_and_triggers(
+                &mut tr,
+                Some(&b_states),
+                t_start_step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+            );
+            let q_pred = preview_backreaction_q_from_prepared(
+                &tr,
+                Some(&b_states),
+                &use_vir,
+                t_start_step,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                BackreactionEstimator::Total,
+            );
+            let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+            commit_tracker_step(
+                &mut tr,
+                Some(&b_states),
+                &use_vir,
+                "Phase2_TetPM_APSD",
+                step,
+                t_start_step,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds_from_t(diag.t_cosmic_gyr, t1_gyr),
+                diag.a_d,
+                h_r,
+                DomainEvolutionMode::TetpmDirect,
+                diag.max_velocity_kms,
+                0,
+                0,
+                0,
+            );
+            let q_final = tr.history.last().unwrap().q_total_gyr2;
+            sim.refine_backreaction_step(q_final);
+        }
 
         // 1. Exact T^3 zero-mean force preservation
         let mut f_sum = [0.0_f64; 3];
-        for f in &sim_curv.forces {
+        for f in &sim.forces {
             f_sum[0] += f[0];
             f_sum[1] += f[1];
             f_sum[2] += f[2];
@@ -5004,36 +4939,22 @@ mod tests {
 
         // 2. Local spatial curvature signs: positive in overdensity, negative in void
         assert!(
-            tr_curv.r_curv_sub_gyr2[0] > 0.0,
+            tr.r_curv_sub_gyr2[0] > 0.0,
             "Expected positive curvature in overdensity, got {}",
-            tr_curv.r_curv_sub_gyr2[0]
+            tr.r_curv_sub_gyr2[0]
         );
         assert!(
-            tr_curv.r_curv_sub_gyr2[1] < 0.0,
+            tr.r_curv_sub_gyr2[1] < 0.0,
             "Expected negative curvature in void, got {}",
-            tr_curv.r_curv_sub_gyr2[1]
+            tr.r_curv_sub_gyr2[1]
         );
 
         // 3. Domain scale hierarchy: a_void > a_box > a_over
-        assert!(tr_curv.a_sub[1] > sim_curv.a_d);
-        assert!(sim_curv.a_d > tr_curv.a_sub[0]);
+        assert!(tr.a_sub[1] > sim.a_d);
+        assert!(sim.a_d > tr.a_sub[0]);
 
-        // 4. Local curvature enhances void expansion & overdensity collapse vs flat T^3
-        assert!(
-            tr_curv.a_sub[1] > tr_flat.a_sub[1],
-            "Void should expand faster with negative local curvature: {} vs {}",
-            tr_curv.a_sub[1],
-            tr_flat.a_sub[1]
-        );
-        assert!(
-            tr_curv.a_sub[0] < tr_flat.a_sub[0],
-            "Overdensity should collapse deeper with positive local curvature: {} vs {}",
-            tr_curv.a_sub[0],
-            tr_flat.a_sub[0]
-        );
-
-        // 5. Buchert Hamiltonian constraint closure
-        let last = tr_curv.history.last().unwrap();
+        // 4. Buchert Hamiltonian constraint closure
+        let last = tr.history.last().unwrap();
         assert!(
             (last.om_m_eff + last.om_r_eff + last.om_q_eff - 1.0).abs() < 1e-10,
             "Buchert Hamiltonian closure violated: sum = {}",
@@ -5150,10 +5071,9 @@ mod tests {
             CosmologyMode::Backreaction,
             crate::apsd::ApsdConfig::disabled(),
         );
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::SynchronousComoving,
         );
         sim.recompute_forces();
 
@@ -5191,11 +5111,6 @@ mod tests {
             );
             let q_final = tr.history.last().unwrap().q_total_gyr2;
             sim.refine_backreaction_step(q_final);
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
         }
 
         let growth_measured = rms_disp(&sim.pos) / rms_init;
@@ -5273,10 +5188,9 @@ mod tests {
             CosmologyMode::Backreaction,
             crate::apsd::ApsdConfig::disabled(),
         );
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::SynchronousComoving,
         );
         sim.recompute_forces();
 
@@ -5316,11 +5230,6 @@ mod tests {
             assert!(rec.om_q_eff.abs() < 1e-12, "Nonzero Q_D in homogeneous EdS: {}", rec.om_q_eff);
             assert!(rec.om_r_eff.abs() < 1e-12, "Nonzero R_D in homogeneous EdS: {}", rec.om_r_eff);
             sim.refine_backreaction_step(rec.q_total_gyr2);
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
         }
     }
 

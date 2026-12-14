@@ -46,15 +46,6 @@ impl Default for GravityUnits {
     }
 }
 
-/// Local domain-averaged metric scale and spatial curvature fields on the 3D Eulerian grid.
-#[derive(Clone, Copy, Debug)]
-pub struct LocalCurvatureField<'a> {
-    /// Smoothed local scale ratio `a_loc(x) / a_d` on the 3D Eulerian grid (mean ~ 1.0).
-    pub scale_ratio: &'a [f64],
-    /// Smoothed local spatial curvature `<R>_loc(x)` [Gyr^-2] on the 3D Eulerian grid.
-    pub r_curv_gyr2: &'a [f64],
-}
-
 /// High-performance 3D periodic Poisson solver for cosmological grids.
 pub struct PoissonSolver3D {
     pub n_grid: usize,
@@ -352,6 +343,11 @@ impl PoissonSolver3D {
     /// Returns (potential \phi, force_x, force_y, force_z) on the 3D grid.
     ///
     /// Parameters:
+    /// Solves the Buchert-closed-loop periodic Poisson equation on flat T^3:
+    ///   \nabla^2 \phi = 4\pi G \bar{\rho}_0 a_D \delta(x)
+    /// Zeroing the k = 0 mode in Fourier space enforces exact periodic T^3 zero-mean force.
+    ///
+    /// Parameters:
     /// - `rho`: Real density field on the grid of size n_grid^3.
     /// - `a_d`: Current domain effective scale factor a_D(t).
     /// - `use_discrete_greens`: If true, uses standard 7-point Laplacian kernel
@@ -362,28 +358,9 @@ impl PoissonSolver3D {
         a_d: f64,
         use_discrete_greens: bool,
     ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-        self.solve_poisson_and_forces_with_local_curvature(rho, a_d, use_discrete_greens, None)
-    }
-
-    /// Solves the Buchert-closed-loop Poisson equation with optional local domain scale & curvature:
-    ///   \nabla^2 \phi = 4\pi G \bar{\rho}_0 a_D [ s(x)\delta(x) - <s\delta> ]
-    ///                 + (1/6) a_D^4 [ R_loc(x) - <R_loc> ]
-    /// where `s(x) = a_loc(x) / a_D` and `R_loc(x)` are smooth Eulerian domain fields.
-    /// Zeroing the k = 0 mode in Fourier space enforces exact periodic T^3 zero-mean force.
-    pub fn solve_poisson_and_forces_with_local_curvature(
-        &self,
-        rho: &[f64],
-        a_d: f64,
-        use_discrete_greens: bool,
-        local_curv: Option<LocalCurvatureField<'_>>,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         let n = self.n_grid;
         let total_cells = n * n * n;
         assert_eq!(rho.len(), total_cells);
-        if let Some(lc) = local_curv {
-            assert_eq!(lc.scale_ratio.len(), total_cells);
-            assert_eq!(lc.r_curv_gyr2.len(), total_cells);
-        }
 
         // 1. Mean density subtraction to satisfy periodic torus T^3 constraint: <delta_rho> = 0
         let sum_rho: f64 = rho.par_iter().sum();
@@ -400,36 +377,20 @@ impl PoissonSolver3D {
 
         // Source prefactor in supercomoving time d\tau = dt / a_D^2: (3/2) H_0^2 \Omega_m0 * a_D
         let source_scale = factor_4pi_g * a_d;
-        let curv_scale = (1.0 / 6.0) * a_d.powi(4);
 
-        // Convert combined density + local curvature source to complex grid.
+        // Convert density contrast source to complex grid.
         // Note: k = 0 mode is zeroed in Fourier space below, subtracting the T^3 mean identically.
-        let mut fourier_grid: Vec<Complex64> = if let Some(lc) = local_curv {
-            rho.par_iter()
-                .zip(lc.scale_ratio.par_iter().zip(lc.r_curv_gyr2.par_iter()))
-                .map(|(&r, (&s_loc, &r_loc))| {
-                    let d = if normalize_by_mean {
-                        (r - rho_mean) * inv_mean
-                    } else {
-                        r - rho_mean
-                    };
-                    let s_clamped = s_loc.clamp(0.2, 5.0);
-                    let src = source_scale * (s_clamped * d) + curv_scale * r_loc;
-                    Complex64::new(src, 0.0)
-                })
-                .collect()
-        } else {
-            rho.par_iter()
-                .map(|&r| {
-                    let d = if normalize_by_mean {
-                        (r - rho_mean) * inv_mean
-                    } else {
-                        r - rho_mean
-                    };
-                    Complex64::new(source_scale * d, 0.0)
-                })
-                .collect()
-        };
+        let mut fourier_grid: Vec<Complex64> = rho
+            .par_iter()
+            .map(|&r| {
+                let d = if normalize_by_mean {
+                    (r - rho_mean) * inv_mean
+                } else {
+                    r - rho_mean
+                };
+                Complex64::new(source_scale * d, 0.0)
+            })
+            .collect();
 
         // 2. Forward 3D FFT: source(x) -> source(k)
         self.fft_3d_forward(&mut fourier_grid);
@@ -517,57 +478,6 @@ impl PoissonSolver3D {
         let (gz_real, phi_real) = self.fft_3d_inverse_real_pair_in_place(&mut fourier_grid);
 
         (phi_real, gx_real, gy_real, gz_real)
-    }
-
-    /// Projects per-domain scale factor ratio `a_k / a_d` and spatial curvature `<R>_k`
-    /// from Lagrangian vertices onto the 3D Eulerian grid via CIC trilinear deposition
-    /// followed by normalized Gaussian convolution (`smooth(num) / smooth(weight)`).
-    /// This avoids sharp inter-domain jumps and empty-void division-by-zero artifacts.
-    pub fn deposit_smoothed_domain_fields(
-        &self,
-        pos: &[[f64; 3]],
-        vertex_basin_id: &[usize],
-        a_sub: &[f64],
-        r_curv_sub_gyr2: &[f64],
-        a_d: f64,
-        r_smooth_mpc: f64,
-    ) -> (Vec<f64>, Vec<f64>) {
-        let n_cells = self.n_grid * self.n_grid * self.n_grid;
-        assert_eq!(pos.len(), vertex_basin_id.len());
-        let inv_ad = 1.0 / a_d.max(1e-8);
-
-        let mut w_grid = vec![0.0_f64; n_cells];
-        let mut s_num = vec![0.0_f64; n_cells];
-        let mut r_num = vec![0.0_f64; n_cells];
-
-        for (p, &bid) in pos.iter().zip(vertex_basin_id.iter()) {
-            let s_val = (a_sub[bid] * inv_ad).clamp(0.2, 5.0);
-            let r_val = r_curv_sub_gyr2[bid];
-            let (indices, weights) = self.trilinear_stencil(*p);
-            for c in 0..8 {
-                let idx = indices[c];
-                let w = weights[c];
-                w_grid[idx] += w;
-                s_num[idx] += w * s_val;
-                r_num[idx] += w * r_val;
-            }
-        }
-
-        let r_eff = r_smooth_mpc.max(1.5 * self.dx);
-        let w_smooth = self.smooth_field_gaussian(&w_grid, r_eff);
-        let s_smooth = self.smooth_field_gaussian(&s_num, r_eff);
-        let r_smooth = self.smooth_field_gaussian(&r_num, r_eff);
-
-        let mut scale_grid = vec![1.0_f64; n_cells];
-        let mut r_curv_grid = vec![0.0_f64; n_cells];
-        for i in 0..n_cells {
-            let w = w_smooth[i];
-            if w > 1e-12 {
-                scale_grid[i] = (s_smooth[i] / w).clamp(0.2, 5.0);
-                r_curv_grid[i] = r_smooth[i] / w;
-            }
-        }
-        (scale_grid, r_curv_grid)
     }
 
     /// Computes periodic 8-corner trilinear (CIC) grid indices and weights for `pos \in [0, box_size)^3`.

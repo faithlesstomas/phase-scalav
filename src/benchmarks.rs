@@ -1513,7 +1513,6 @@ pub fn eval_exact_ltb_state(t_gyr: f64, h0_inv_gyr: f64, k_curv_gyr2: f64) -> (f
 #[derive(Clone, Debug)]
 pub struct LtbCaseMetrics {
     pub label: String,
-    pub local_curv_enabled: bool,
     pub a_core_final: f64,
     pub a_core_exact: f64,
     pub a_core_max_rel_err: f64,
@@ -1526,9 +1525,7 @@ pub struct LtbCaseMetrics {
 #[derive(Clone, Debug)]
 pub struct LtbBenchmarkResults {
     pub void_flat: LtbCaseMetrics,
-    pub void_curv: LtbCaseMetrics,
     pub over_flat: LtbCaseMetrics,
-    pub over_curv: LtbCaseMetrics,
 }
 
 fn run_single_ltb_case(
@@ -1537,7 +1534,6 @@ fn run_single_ltb_case(
     n_grid: usize,
     a_init: f64,
     a_end: f64,
-    enable_local_curv: bool,
     csv_writer: &mut BufWriter<File>,
 ) -> LtbCaseMetrics {
     let box_size = 64.0_f64;
@@ -1661,14 +1657,7 @@ fn run_single_ltb_case(
         CosmologyMode::Backreaction,
         crate::apsd::ApsdConfig::disabled(),
     );
-    if enable_local_curv {
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
-        );
-        sim.recompute_forces();
-    }
+    sim.recompute_forces();
 
     let mut a_core_max_err = 0.0_f64;
     let mut a_core_final_err = 0.0_f64;
@@ -1737,13 +1726,6 @@ fn run_single_ltb_case(
         );
         let q_final = tr.history.last().unwrap().q_total_gyr2;
         sim.refine_backreaction_step(q_final);
-        if enable_local_curv {
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
-        }
 
         let (a_ex, adot_ex, r_ex) = eval_exact_ltb_state(diag.t_cosmic_gyr, h0, k0);
         let h_ex = adot_ex / a_ex;
@@ -1766,9 +1748,8 @@ fn run_single_ltb_case(
 
         writeln!(
             csv_writer,
-            "{},{},{},{:.6e},{:.6},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.6e},{:.6e},{:.4e}",
+            "{},false,{},{:.6e},{:.6},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.6e},{:.6e},{:.4e}",
             label,
-            enable_local_curv,
             step,
             diag.t_cosmic_gyr,
             diag.a_d,
@@ -1787,7 +1768,6 @@ fn run_single_ltb_case(
 
     LtbCaseMetrics {
         label: label.to_string(),
-        local_curv_enabled: enable_local_curv,
         a_core_final,
         a_core_exact: a_core_exact_final,
         a_core_max_rel_err: a_core_max_err,
@@ -1799,8 +1779,7 @@ fn run_single_ltb_case(
 }
 
 /// Runs Benchmark 8: Compensated LTB (Swiss-Cheese) spherical void and closed overdensity
-/// in an EdS periodic 3-torus, comparing `local_curv = false` vs `true` against the exact
-/// parametric LTB dust solution.
+/// in an EdS periodic 3-torus against the exact parametric LTB dust solution.
 pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchmarkResults {
     fs::create_dir_all(out_dir).expect("Failed to create out_dir");
     println!("------------------------------------------------------------");
@@ -1816,18 +1795,15 @@ pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchm
     .unwrap();
 
     // 1. Open void: k0 = -3.0 * H0^2 from a_init=0.05 to a_end=0.45 (delta_void ~ -0.49)
-    let void_flat = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, false, &mut w);
-    let void_curv = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, true, &mut w);
+    let void_flat = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, &mut w);
 
     // 2. Closed overdensity: k0 = +2.95 * H0^2 (turnaround at a_bg ~ 0.60, evolve to a_end=0.45)
-    let over_flat = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, false, &mut w);
-    let over_curv = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, true, &mut w);
+    let over_flat = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, &mut w);
 
-    for m in [&void_flat, &void_curv, &over_flat, &over_curv] {
+    for m in [&void_flat, &over_flat] {
         println!(
-            "  [{:11} | curv={:5}] a_core={:.5} (exact={:.5}) | max_a_err={:.3e} | H_err={:.3e} | R_err={:.3e} | ext_err={:.3e}",
+            "  [{:11}] a_core={:.5} (exact={:.5}) | max_a_err={:.3e} | H_err={:.3e} | R_err={:.3e} | ext_err={:.3e}",
             m.label,
-            m.local_curv_enabled,
             m.a_core_final,
             m.a_core_exact,
             m.a_core_max_rel_err,
@@ -1839,9 +1815,7 @@ pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchm
 
     LtbBenchmarkResults {
         void_flat,
-        void_curv,
         over_flat,
-        over_curv,
     }
 }
 
@@ -1851,7 +1825,6 @@ pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchm
 
 #[derive(Clone, Debug)]
 pub struct Szekeres2Metrics {
-    pub local_curv_enabled: bool,
     pub a_final: f64,
     pub x_l2_rel_err: f64,
     pub v_l2_rel_err: f64,
@@ -1863,12 +1836,10 @@ pub struct Szekeres2Metrics {
 #[derive(Clone, Debug)]
 pub struct Szekeres2BenchmarkResults {
     pub flat: Szekeres2Metrics,
-    pub curv: Szekeres2Metrics,
 }
 
 fn run_single_szekeres2_case(
     n_grid: usize,
-    enable_local_curv: bool,
     csv_writer: &mut BufWriter<File>,
 ) -> Szekeres2Metrics {
     let box_size = 64.0_f64;
@@ -1976,14 +1947,7 @@ fn run_single_szekeres2_case(
         CosmologyMode::Backreaction,
         crate::apsd::ApsdConfig::disabled(),
     );
-    if enable_local_curv {
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
-        );
-        sim.recompute_forces();
-    }
+    sim.recompute_forces();
 
     let inv_box = 1.0 / box_size;
     let mut x_l2_rel_err = 0.0_f64;
@@ -2051,13 +2015,6 @@ fn run_single_szekeres2_case(
         );
         let q_final = tr.history.last().unwrap().q_total_gyr2;
         sim.refine_backreaction_step(q_final);
-        if enable_local_curv {
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
-        }
 
         // Exact Szekeres Class II / EdS 1D Zel'dovich profiles at a_eds
         let dx_amp_ex = (a_eds / a_cross) / k;
@@ -2089,8 +2046,7 @@ fn run_single_szekeres2_case(
 
         writeln!(
             csv_writer,
-            "{},{},{:.6e},{:.6},{:.4e},{:.4e},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.4e}",
-            enable_local_curv,
+            "false,{},{:.6e},{:.6},{:.4e},{:.4e},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.4e}",
             step,
             diag.t_cosmic_gyr,
             diag.a_d,
@@ -2108,7 +2064,6 @@ fn run_single_szekeres2_case(
     }
 
     Szekeres2Metrics {
-        local_curv_enabled: enable_local_curv,
         a_final: sim.a_d,
         x_l2_rel_err,
         v_l2_rel_err,
@@ -2119,7 +2074,7 @@ fn run_single_szekeres2_case(
 }
 
 /// Runs Benchmark 9: Nonlinear 1D Zel'dovich plane wave in EdS (Szekeres Class II)
-/// up to `a / a_cross = 0.84` (`delta_max = 5.25`), comparing `local_curv = false` vs `true`.
+/// up to `a / a_cross = 0.84` (`delta_max = 5.25`).
 pub fn run_benchmark_szekeres2_zeldovich(
     out_dir: &Path,
     n_grid: usize,
@@ -2137,23 +2092,19 @@ pub fn run_benchmark_szekeres2_zeldovich(
     )
     .unwrap();
 
-    let flat = run_single_szekeres2_case(n_grid, false, &mut w);
-    let curv = run_single_szekeres2_case(n_grid, true, &mut w);
+    let flat = run_single_szekeres2_case(n_grid, &mut w);
 
-    for m in [&flat, &curv] {
-        println!(
-            "  [curv={:5}] a={:.4} | x_L2={:.3e} | v_L2={:.3e} | a_over_err={:.3e} | a_void_err={:.3e} | max|Q_T3|={:.3e}",
-            m.local_curv_enabled,
-            m.a_final,
-            m.x_l2_rel_err,
-            m.v_l2_rel_err,
-            m.a_over_rel_err,
-            m.a_void_rel_err,
-            m.q_torus_max_abs
-        );
-    }
+    println!(
+        "  a={:.4} | x_L2={:.3e} | v_L2={:.3e} | a_over_err={:.3e} | a_void_err={:.3e} | max|Q_T3|={:.3e}",
+        flat.a_final,
+        flat.x_l2_rel_err,
+        flat.v_l2_rel_err,
+        flat.a_over_rel_err,
+        flat.a_void_rel_err,
+        flat.q_torus_max_abs
+    );
 
-    Szekeres2BenchmarkResults { flat, curv }
+    Szekeres2BenchmarkResults { flat }
 }
 
 // ==============================================================================
@@ -2162,7 +2113,6 @@ pub fn run_benchmark_szekeres2_zeldovich(
 
 #[derive(Clone, Debug)]
 pub struct Szekeres1Metrics {
-    pub local_curv_enabled: bool,
     pub n_basins: usize,
     pub max_hamiltonian_err: f64,
     pub median_integrability_err: f64,
@@ -2177,12 +2127,10 @@ pub struct Szekeres1Metrics {
 #[derive(Clone, Debug)]
 pub struct Szekeres1BenchmarkResults {
     pub flat: Szekeres1Metrics,
-    pub curv: Szekeres1Metrics,
 }
 
 fn run_single_szekeres1_case(
     n_grid: usize,
-    enable_local_curv: bool,
     csv_writer: &mut BufWriter<File>,
 ) -> Szekeres1Metrics {
     let box_size = 64.0_f64;
@@ -2306,13 +2254,6 @@ fn run_single_szekeres1_case(
         CosmologyMode::Backreaction,
         crate::apsd::ApsdConfig::disabled(),
     );
-    if enable_local_curv {
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
-        );
-    }
     sim.recompute_forces();
 
     let mut max_ham_err = 0.0_f64;
@@ -2395,8 +2336,7 @@ fn run_single_szekeres1_case(
 
         writeln!(
             csv_writer,
-            "{},{},{:.6e},{:.6},{:.4},{:.6},{:+.6},{:+.6},{:.3e},{:.3e}",
-            enable_local_curv,
+            "false,{},{:.6e},{:.6},{:.4},{:.6},{:+.6},{:+.6},{:.3e},{:.3e}",
             step,
             rec.t_gyr,
             rec.a_eff,
@@ -2410,13 +2350,6 @@ fn run_single_szekeres1_case(
         .unwrap();
 
         sim.refine_backreaction_step(rec.q_total_gyr2);
-        if enable_local_curv {
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
-        }
     }
 
     let mut integ_errs = Vec::new();
@@ -2440,7 +2373,6 @@ fn run_single_szekeres1_case(
     let last = tr.history.last().unwrap();
 
     Szekeres1Metrics {
-        local_curv_enabled: enable_local_curv,
         n_basins,
         max_hamiltonian_err: max_ham_err,
         median_integrability_err: median_integ,
@@ -2473,25 +2405,21 @@ pub fn run_benchmark_szekeres1_integrability(
     )
     .unwrap();
 
-    let flat = run_single_szekeres1_case(n_grid, false, &mut w);
-    let curv = run_single_szekeres1_case(n_grid, true, &mut w);
+    let flat = run_single_szekeres1_case(n_grid, &mut w);
 
-    for m in [&flat, &curv] {
-        println!(
-            "  [curv={:5}] basins={} | max|II|={:.2e} max|III|={:.2e} | ham_err={:.2e} | integ(med/max)={:.2e}/{:.2e} | Om_R={:+.4} Om_Q={:+.4}",
-            m.local_curv_enabled,
-            m.n_basins,
-            m.max_abs_ii,
-            m.max_abs_iii,
-            m.max_hamiltonian_err,
-            m.median_integrability_err,
-            m.max_integrability_err,
-            m.final_om_r,
-            m.final_om_q
-        );
-    }
+    println!(
+        "  basins={} | max|II|={:.2e} max|III|={:.2e} | ham_err={:.2e} | integ(med/max)={:.2e}/{:.2e} | Om_R={:+.4} Om_Q={:+.4}",
+        flat.n_basins,
+        flat.max_abs_ii,
+        flat.max_abs_iii,
+        flat.max_hamiltonian_err,
+        flat.median_integrability_err,
+        flat.max_integrability_err,
+        flat.final_om_r,
+        flat.final_om_q
+    );
 
-    Szekeres1BenchmarkResults { flat, curv }
+    Szekeres1BenchmarkResults { flat }
 }
 
 // ==============================================================================
@@ -3203,26 +3131,25 @@ mod analytic_tests {
     fn test_bench10_szekeres1_anisotropic_and_tetpm_integrability() {
         let dir = std::env::temp_dir().join("phase_scalav_test_bench10");
         let res = run_benchmark_szekeres1_integrability(&dir, 16);
-        for m in [&res.flat, &res.curv] {
-            assert!(m.n_basins >= 2, "Expected >=2 TWD basins in Szekeres I dipole");
-            assert!(m.max_abs_ii > 1e-4, "Expected non-zero shear invariant II");
-            assert!(m.max_abs_iii > 1e-6, "Expected non-zero triaxial invariant III");
-            assert!(
-                m.max_hamiltonian_err < 1e-12,
-                "Buchert Hamiltonian closure violated: {:.3e}",
-                m.max_hamiltonian_err
-            );
-            assert!(
-                m.max_q_torus_abs < 1e-15,
-                "T^3 signed Stokes Q_D should vanish: {:.3e}",
-                m.max_q_torus_abs
-            );
-            assert!(
-                m.median_integrability_err < 5e-3,
-                "TetpmDirect Buchert integrability median err too large: {:.3e}",
-                m.median_integrability_err
-            );
-        }
+        let m = &res.flat;
+        assert!(m.n_basins >= 2, "Expected >=2 TWD basins in Szekeres I dipole");
+        assert!(m.max_abs_ii > 1e-4, "Expected non-zero shear invariant II");
+        assert!(m.max_abs_iii > 1e-6, "Expected non-zero triaxial invariant III");
+        assert!(
+            m.max_hamiltonian_err < 1e-12,
+            "Buchert Hamiltonian closure violated: {:.3e}",
+            m.max_hamiltonian_err
+        );
+        assert!(
+            m.max_q_torus_abs < 1e-15,
+            "T^3 signed Stokes Q_D should vanish: {:.3e}",
+            m.max_q_torus_abs
+        );
+        assert!(
+            m.median_integrability_err < 5e-3,
+            "TetpmDirect Buchert integrability median err too large: {:.3e}",
+            m.median_integrability_err
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

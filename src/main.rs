@@ -1718,10 +1718,6 @@ struct SnapCliArgs {
     #[arg(long = "evolution", value_enum, default_value_t = CliEvolutionMode::Direct)]
     evolution: CliEvolutionMode,
 
-    /// Couple local domain scale and nonlinear curvature into the Phase-2 TetPM Poisson source (`true` / `false`, default: `false`)
-    #[arg(long = "local-curv-poisson", default_value_t = false, action = clap::ArgAction::Set)]
-    local_curv_poisson: bool,
-
     /// Stage 9 Buchert & Carfora (2008) local 3-Ricci curvature coupling tier (`none`, `tier1`, `tier2`, `tier3`)
     #[arg(long = "curvature-tier", value_enum, default_value_t = CliCurvatureTier::None)]
     curvature_tier: CliCurvatureTier,
@@ -1765,7 +1761,6 @@ impl SnapCliArgs {
             evolution_mode: self.evolution.into(),
             backreaction_source: self.backreaction_source,
             backreaction_estimator: self.backreaction_estimator.into(),
-            local_curv_poisson: self.local_curv_poisson,
             curvature_tier: self.curvature_tier.into(),
             hamiltonian_slicing: self.hamiltonian_slicing.into(),
             virial_latch_mode: if self.reversible_virial_latch {
@@ -2685,19 +2680,18 @@ mod cli_tests {
     }
 
     #[test]
-    fn test_local_curv_poisson_flag_default_and_override() {
+    fn test_removed_local_curv_poisson_flag_is_rejected() {
         let def = parse(&["phase-scalav", "run", "/tmp/ic", "/tmp/out", "run0"])
             .expect("Expected default run to parse");
         match def.command {
             Commands::Run { snap, .. } => {
                 let cfg = snap.to_config();
-                assert!(!cfg.local_curv_poisson);
                 assert_eq!(cfg.twd_min_scale_mpc, 0.0);
             }
             other => panic!("Expected Run command, got {:?}", other),
         }
 
-        let on = parse(&[
+        let err = parse(&[
             "phase-scalav",
             "run",
             "/tmp/ic",
@@ -2705,14 +2699,11 @@ mod cli_tests {
             "run0",
             "--local-curv-poisson",
             "true",
-        ])
-        .expect("Expected --local-curv-poisson true to parse");
-        match on.command {
-            Commands::Run { snap, .. } => {
-                assert!(snap.to_config().local_curv_poisson);
-            }
-            other => panic!("Expected Run command, got {:?}", other),
-        }
+        ]);
+        assert!(
+            err.is_err(),
+            "Removed ad-hoc --local-curv-poisson flag must be rejected by CLI"
+        );
     }
 
     #[test]
@@ -2732,7 +2723,6 @@ mod cli_tests {
                 let cfg = snap.to_config();
                 assert_eq!(cfg.evolution_mode, DomainEvolutionMode::TetpmDirect);
                 assert_eq!(cfg.cosmology_mode, CosmologyMode::Backreaction);
-                assert!(!cfg.local_curv_poisson);
             }
             other => panic!("Expected Run command, got {:?}", other),
         }
