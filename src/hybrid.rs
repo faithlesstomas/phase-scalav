@@ -342,6 +342,9 @@ pub struct SubdomainRaychaudhuri {
     pub t_merge: f64,
     /// Exponential relaxation timescale `tau_merge_mem` [Gyr] for `q_merge_mem`.
     pub tau_merge_mem: f64,
+    /// Scale factor `a_c` at `t_merge`, used to dilute positive merge memory as `(a_merge / a)^4`
+    /// so transient merger shear acts as self-stabilizing dispersion rather than repulsive de Sitter expansion.
+    pub a_merge: f64,
 }
 
 /// Tracks boundary volume and BOB26 scalar averaging history for a given domain partition.
@@ -554,7 +557,8 @@ impl DomainTracker {
                     caustic_folded: false,
                     q_merge_mem: 0.0,
                     t_merge: t1_gyr,
-                    tau_merge_mem: 0.5,
+                    tau_merge_mem: 0.02,
+                    a_merge: a_0,
                 };
                 (sub, a_0, adot_0, addot_0, kin_q_i, curv_r_i, w_sp)
             })
@@ -849,7 +853,15 @@ impl DomainTracker {
                 t_curr + 0.5 * gate_w
             };
 
-            let tau_merge_mem = (1.0 / omega_vir.max(0.25)).clamp(0.15, 1.5);
+            // Violent-relaxation decay timescale for transient post-merge shear memory:
+            // virialized mergers thermalize rapidly (~5-30 Myr) rather than persisting for Gyr
+            // across hundreds of consecutive cluster accretion steps on 512^3 galaxy-scale grids.
+            let tau_merge_mem = match evolution_mode {
+                DomainEvolutionMode::TetpmDirect if any_vir => {
+                    (0.05 / omega_vir.max(0.5)).clamp(0.005, 0.03)
+                }
+                _ => (0.25 / omega_vir.max(0.5)).clamp(0.02, 0.25),
+            };
             // Compute exact bare ODE effective Q at t_curr^+ so that q_merge_mem restores
             // C^0 continuity of both Q_c and a''_c across t_merge -> t_merge + dt.
             let (a_val_ode, q_bare) = match evolution_mode {
@@ -912,7 +924,15 @@ impl DomainTracker {
                     }
                 }
             };
-            let q_merge_mem = (q_c - q_bare) * (a_c / a_val_ode.max(1e-8));
+            let q_merge_mem_raw = (q_c - q_bare) * (a_c / a_val_ode.max(1e-8));
+            // Cap positive merge memory on virialized halos strictly within the local gravitational
+            // binding scale so extreme-tail multi-stream shear outliers cannot unbind a halo.
+            let q_merge_mem = if evolution_mode == DomainEvolutionMode::TetpmDirect && any_vir {
+                let q_pos_cap = (3.0 * a_const_lag / a_val_ode.powi(3).max(1e-24)).max(0.25);
+                q_merge_mem_raw.min(q_pos_cap)
+            } else {
+                q_merge_mem_raw
+            };
 
             let sub_c = SubdomainRaychaudhuri {
                 w_lag: w_c,
@@ -944,6 +964,7 @@ impl DomainTracker {
                 q_merge_mem,
                 t_merge: t_curr,
                 tau_merge_mem,
+                a_merge: a_c,
             };
 
             l_eff_weighted_mpch += w_c * l_eff_mpch;
@@ -1013,10 +1034,17 @@ impl DomainTracker {
                 if is_protected_void {
                     return false;
                 }
-                self.is_virialised[k]
-                    || s.will_collapse
-                    || s.inv_i < 0.0
-                    || s.caustic_folded
+                if evolution_mode == DomainEvolutionMode::TetpmDirect {
+                    // Only merge domains that have already collapsed/turned around or virialized,
+                    // preventing still-expanding linear proto-halos from injecting giant shear
+                    // jumps into collapsed virial cores.
+                    self.is_virialised[k] || s.caustic_folded || self.adot_sub[k] <= 0.0
+                } else {
+                    self.is_virialised[k]
+                        || s.will_collapse
+                        || s.inv_i < 0.0
+                        || s.caustic_folded
+                }
             })
             .collect();
 
@@ -1341,7 +1369,7 @@ fn q_merge_memory_at(sub: &SubdomainRaychaudhuri, t: f64) -> f64 {
         0.0
     } else {
         let dt = (t - sub.t_merge).max(0.0);
-        sub.q_merge_mem * (-dt / sub.tau_merge_mem.max(0.05)).exp()
+        sub.q_merge_mem * (-dt / sub.tau_merge_mem.max(1e-3)).exp()
     }
 }
 
@@ -1410,9 +1438,19 @@ fn evolve_subdomain_ode(
                 let a_val = y[0].max(0.2 * sub.a_vir_safe).max(1e-6);
                 let p_disp_term =
                     s_vir * a_const_lag * (sub.a_vir_safe * sub.a_vir_safe) / a_val.powi(4);
+                // Positive merge shear memory dilutes as (a_merge / a)^4 (pressure-like, decaying
+                // faster than gravity -A/a^2) so a bound virialized halo can never experience a
+                // runaway de Sitter blowup when expanding past a_merge.
+                let q_mem_eff = if q_mem > 0.0 {
+                    let a_ref = sub.a_merge.max(sub.a_vir_safe).max(1e-6);
+                    let dil = (a_ref / a_val).min(1.0);
+                    q_mem * (dil * dil * dil * dil)
+                } else {
+                    q_mem
+                };
                 let damping = 2.0 * s_vir * sub.omega_vir * y[1];
                 let addot = (1.0 / 3.0)
-                    * (-a_const_lag / (a_val * a_val) + q_mem * a_val + p_disp_term)
+                    * (-a_const_lag / (a_val * a_val) + q_mem_eff * a_val + p_disp_term)
                     - damping;
                 [y[1], addot]
             }
@@ -6047,6 +6085,101 @@ mod tests {
         assert_eq!(
             new_void_cells, orig_void_cells,
             "Expanding void must be strictly protected from merging"
+        );
+    }
+
+    #[test]
+    fn test_hierarchical_merge_extreme_shear_stays_lyapunov_stable() {
+        // Stress test replicating the 512^3 galaxy-scale extreme-value tail: a collapsed virialized
+        // halo merges with a caustic/high-shear outlier carrying Q_k = +200 Gyr^-2 and H_k = +1500 km/s/Mpc.
+        // With fast violent-relaxation tau_merge_mem, gravitational binding cap, and (a_merge/a)^4
+        // pressure dilution, the merged virialized halo MUST remain bound near a_vir_safe instead of
+        // undergoing an exponential de Sitter blowup.
+        let n_grid = 4usize;
+        let box_size = 10.0_f64;
+        let n_tot = n_grid * n_grid * n_grid;
+        let mut cell_basin_id = vec![0usize; n_tot];
+        for i in 0..n_tot {
+            cell_basin_id[i] = if i < n_tot / 2 { 0 } else { 1 };
+        }
+        let w_lag = vec![0.5, 0.5];
+        let is_void = vec![false, false];
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            2,
+            cell_basin_id,
+            w_lag.clone(),
+            is_void,
+        );
+        let h0 = 37.6934 * COSM_H_0_INV_GYR;
+        let a_init = 1.0 / 51.0;
+        let dom_inputs = vec![
+            DomainInput {
+                w_lagrangian: 0.5,
+                i_av: -0.05,
+                ii_av: 0.001,
+                iii_av: 0.0,
+                sigma_v_kms: 10.0,
+                l_eff_mpc: 5.0,
+            };
+            2
+        ];
+        let mut tr = DomainTracker::new(
+            "lyapunov_merge".to_string(),
+            2,
+            bmesh,
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        for k in 0..2 {
+            tr.is_virialised[k] = true;
+            tr.subdomains[k].will_collapse = true;
+            tr.subdomains[k].t_turn = 1.0;
+            tr.subdomains[k].t_gate = 1.2;
+            tr.subdomains[k].a_vir_safe = 0.085;
+            tr.a_sub[k] = 0.085;
+        }
+        tr.adot_sub[0] = tr.a_sub[0] * (-75.0 * COSM_H_0_INV_GYR);
+        tr.adot_sub[1] = tr.a_sub[1] * (1500.0 * COSM_H_0_INV_GYR);
+        tr.q_sub_gyr2[0] = 3.5;
+        tr.q_sub_gyr2[1] = 200.0;
+        tr.addot_sub[0] = 0.0;
+        tr.addot_sub[1] =
+            (1.0 / 3.0) * (200.0 * tr.a_sub[1] - tr.a_const_lag / tr.a_sub[1].powi(2));
+
+        let t_merge = 2.5;
+        tr.apply_hierarchical_merge(&[0, 0], 1, t_merge, DomainEvolutionMode::TetpmDirect);
+
+        let mut y = [tr.a_sub[0], tr.adot_sub[0]];
+        let mut t = t_merge;
+        for _ in 0..100 {
+            let (a_next, adot_next, _) = evolve_subdomain_ode(
+                &tr.subdomains[0],
+                SubdomainOdeKind::DirectPostCollapseVirial {
+                    a_const_lag: tr.a_const_lag,
+                },
+                t,
+                t + 0.01,
+                tr.t1_gyr,
+                tr.a_init,
+                y,
+            );
+            y = [a_next, adot_next];
+            t += 0.01;
+        }
+        let h_final_kms = (y[1] / y[0]) * KMS_PER_MPCGYR;
+        assert!(
+            y[0] < 0.20,
+            "Merged virialized halo blew up to a = {} (expected bound near 0.085)",
+            y[0]
+        );
+        assert!(
+            h_final_kms.abs() < 150.0,
+            "Merged virialized halo Hubble rate blew up to {} km/s/Mpc",
+            h_final_kms
         );
     }
 }
