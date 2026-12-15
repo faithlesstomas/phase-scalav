@@ -864,7 +864,7 @@ impl DomainTracker {
             };
             // Compute exact bare ODE effective Q at t_curr^+ so that q_merge_mem restores
             // C^0 continuity of both Q_c and a''_c across t_merge -> t_merge + dt.
-            let (a_val_ode, q_bare) = match evolution_mode {
+            let (a_val_ode, q_bare, addot_bare_ode, s_vir_ode) = match evolution_mode {
                 DomainEvolutionMode::TetpmDirect => {
                     let a_val = a_c.max(0.2 * a_vir_safe).max(1e-6);
                     if any_vir {
@@ -883,10 +883,10 @@ impl DomainTracker {
                             (1.0 / 3.0) * (-a_const_lag / (a_val * a_val) + p_disp_bare)
                                 - damp_bare;
                         let q_b = 3.0 * (addot_bare / a_c) + a_const_lag / (a_c * a_c * a_c);
-                        (a_val, q_b)
+                        (a_val, q_b, addot_bare, s_vir)
                     } else {
                         // Non-virial TetpmDirect uses live Stokes; no ODE memory needed.
-                        (a_val, q_c)
+                        (a_val, q_c, addot_c, 0.0)
                     }
                 }
                 DomainEvolutionMode::Rza2 => {
@@ -914,22 +914,28 @@ impl DomainTracker {
                                 + p_disp_bare)
                             - damp_bare;
                         let q_b = 3.0 * (addot_bare / a_c) + a_const / (a_c * a_c * a_c);
-                        (a_val, q_b)
+                        (a_val, q_b, addot_bare, s_vir)
                     } else {
                         let a_val = a_c.max(1e-8);
                         let addot_bare =
                             (1.0 / 3.0) * (q_rza_now * a_val - a_const / (a_val * a_val));
                         let q_b = 3.0 * (addot_bare / a_c) + a_const / (a_c * a_c * a_c);
-                        (a_val, q_b)
+                        (a_val, q_b, addot_bare, 0.0)
                     }
                 }
             };
             let q_merge_mem_raw = (q_c - q_bare) * (a_c / a_val_ode.max(1e-8));
-            // Cap positive merge memory on virialized halos strictly within the local gravitational
-            // binding scale so extreme-tail multi-stream shear outliers cannot unbind a halo.
+            // Bound positive merge acceleration on virialized halos so that:
+            //   (1) any decelerating merge (addot_c <= 0) keeps exact C^0 continuity, and
+            //   (2) an already-expanding virialized halo (adot_c > 0) can never be accelerated
+            //       past the sub-gravitational ceiling a''_max = max(0, A/(6 a^2) - s_vir * omega * adot),
+            //       making exponential de Sitter blowup mathematically impossible.
             let q_merge_mem = if evolution_mode == DomainEvolutionMode::TetpmDirect && any_vir {
-                let q_pos_cap = (3.0 * a_const_lag / a_val_ode.powi(3).max(1e-24)).max(0.25);
-                q_merge_mem_raw.min(q_pos_cap)
+                let addot_max = ((a_const_lag / (6.0 * a_val_ode * a_val_ode))
+                    - s_vir_ode * omega_vir * adot_c.max(0.0))
+                .max(0.0);
+                let q_cap = 3.0 * (addot_max - addot_bare_ode) / a_val_ode.max(1e-8);
+                q_merge_mem_raw.min(q_cap)
             } else {
                 q_merge_mem_raw
             };
@@ -6180,6 +6186,46 @@ mod tests {
             h_final_kms.abs() < 150.0,
             "Merged virialized halo Hubble rate blew up to {} km/s/Mpc",
             h_final_kms
+        );
+
+        // Adversarial 200-step consecutive merge test: every single step injects the maximum
+        // allowed positive merge memory and resets t_merge/a_merge -> must remain strictly bound.
+        let mut sub_adv = tr.subdomains[0];
+        let mut y_adv = [0.085_f64, 0.085 * (-75.0 * COSM_H_0_INV_GYR)];
+        let mut t_adv = t_merge;
+        let mut max_a_adv = y_adv[0];
+        let mut max_h_adv = 0.0_f64;
+        for _ in 0..200 {
+            let a_val = y_adv[0].max(0.2 * sub_adv.a_vir_safe).max(1e-6);
+            sub_adv.q_merge_mem = 0.5 * tr.a_const_lag / a_val.powi(3);
+            sub_adv.t_merge = t_adv;
+            sub_adv.a_merge = y_adv[0];
+            let (a_next, adot_next, _) = evolve_subdomain_ode(
+                &sub_adv,
+                SubdomainOdeKind::DirectPostCollapseVirial {
+                    a_const_lag: tr.a_const_lag,
+                },
+                t_adv,
+                t_adv + 0.011,
+                tr.t1_gyr,
+                tr.a_init,
+                y_adv,
+            );
+            y_adv = [a_next, adot_next];
+            t_adv += 0.011;
+            max_a_adv = max_a_adv.max(y_adv[0]);
+            max_h_adv = max_h_adv.max((y_adv[1] / y_adv[0]).abs() * KMS_PER_MPCGYR);
+        }
+        assert!(
+            max_a_adv < 1.35 * sub_adv.a_vir_safe,
+            "200 consecutive adversarial merges inflated halo to a={} (> 1.35 * a_vir={})",
+            max_a_adv,
+            sub_adv.a_vir_safe
+        );
+        assert!(
+            max_h_adv < 150.0,
+            "200 consecutive adversarial merges drove |H|={} km/s/Mpc",
+            max_h_adv
         );
     }
 }
