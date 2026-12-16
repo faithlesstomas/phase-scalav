@@ -936,7 +936,6 @@ fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<()
     let sub_q_merge_mem: Vec<f64> = tracker.subdomains.iter().map(|s| s.q_merge_mem).collect();
     let sub_t_merge: Vec<f64> = tracker.subdomains.iter().map(|s| s.t_merge).collect();
     let sub_tau_merge_mem: Vec<f64> = tracker.subdomains.iter().map(|s| s.tau_merge_mem).collect();
-    let sub_a_merge: Vec<f64> = tracker.subdomains.iter().map(|s| s.a_merge).collect();
 
     write_dataset_f64(grp.id, "sub_inv_i", &[nb], &sub_inv_i)?;
     write_dataset_f64(grp.id, "sub_inv_ii", &[nb], &sub_inv_ii)?;
@@ -950,7 +949,6 @@ fn write_tracker_to_group(grp: &Hdf5Group, tracker: &DomainTracker) -> Result<()
     write_dataset_f64(grp.id, "sub_q_merge_mem", &[nb], &sub_q_merge_mem)?;
     write_dataset_f64(grp.id, "sub_t_merge", &[nb], &sub_t_merge)?;
     write_dataset_f64(grp.id, "sub_tau_merge_mem", &[nb], &sub_tau_merge_mem)?;
-    write_dataset_f64(grp.id, "sub_a_merge", &[nb], &sub_a_merge)?;
 
     let nh = tracker.history.len() as u64;
     if nh > 0 {
@@ -1341,18 +1339,6 @@ pub fn restore_tracker_from_group(
                 for (s, x) in tracker.subdomains.iter_mut().zip(v) {
                     s.tau_merge_mem = x;
                 }
-            }
-        }
-        if grp.link_exists("sub_a_merge") {
-            let v = read_dataset_f64(grp.id, "sub_a_merge")?;
-            if v.len() == nb {
-                for (s, x) in tracker.subdomains.iter_mut().zip(v) {
-                    s.a_merge = x;
-                }
-            }
-        } else {
-            for (s, &ak) in tracker.subdomains.iter_mut().zip(&tracker.a_sub) {
-                s.a_merge = ak;
             }
         }
     }
