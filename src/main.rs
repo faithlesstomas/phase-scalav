@@ -1730,13 +1730,17 @@ struct SnapCliArgs {
     #[arg(long = "reversible-virial-latch", default_value_t = false)]
     reversible_virial_latch: bool,
 
-    /// Stage 9 Task 9.6: enable Stokes-preserving hierarchical domain merging for bound groups
-    #[arg(long = "hierarchical-merge", default_value_t = false)]
+    /// Stage 9 Task 9.6: enable Stokes-preserving hierarchical domain merging for bound groups (enabled by default)
+    #[arg(long = "hierarchical-merge", default_value_t = false, conflicts_with = "no_hierarchical_merge")]
     hierarchical_merge: bool,
 
-    /// Maximum redshift at which `--hierarchical-merge` activates (default: 2.0; e.g. 10.0 for galaxy-scale R_G < 0.1 Mpc)
-    #[arg(long = "merge-z-max", default_value_t = 2.0)]
-    merge_z_max: f64,
+    /// Disable Stage 9 Task 9.6 hierarchical domain merging
+    #[arg(long = "no-hierarchical-merge", default_value_t = false)]
+    no_hierarchical_merge: bool,
+
+    /// Maximum redshift at which hierarchical domain merging activates: `auto` (= z_switch, default) or a non-negative redshift <Z>
+    #[arg(long = "merge-z-max", default_value_t = ZSwitchSpec::Auto)]
+    merge_z_max: ZSwitchSpec,
 }
 
 impl SnapCliArgs {
@@ -1772,8 +1776,11 @@ impl SnapCliArgs {
             } else {
                 VirialLatchMode::Irreversible
             },
-            hierarchical_merge: self.hierarchical_merge,
-            merge_z_max: self.merge_z_max.max(0.0),
+            hierarchical_merge: !self.no_hierarchical_merge || self.hierarchical_merge,
+            merge_z_max: match self.merge_z_max {
+                ZSwitchSpec::Auto => None,
+                ZSwitchSpec::Manual(z) => Some(z),
+            },
         }
     }
 }
@@ -2763,7 +2770,46 @@ mod cli_tests {
                     VirialLatchMode::ReversibleRiemannianDispersion
                 );
                 assert!(cfg.hierarchical_merge);
-                assert!((cfg.merge_z_max - 12.0).abs() < 1e-12);
+                assert_eq!(cfg.merge_z_max, Some(12.0));
+            }
+            other => panic!("Expected Run command, got {:?}", other),
+        }
+
+        // Verify defaults: hierarchical_merge=true and merge_z_max=auto (None)
+        let parsed_default = parse(&[
+            "phase-scalav",
+            "run",
+            "/tmp/ic",
+            "/tmp/out",
+            "run_defaults",
+        ])
+        .expect("Expected default run args to parse");
+        match parsed_default.command {
+            Commands::Run { snap, .. } => {
+                let cfg = snap.to_config();
+                assert!(cfg.hierarchical_merge, "hierarchical_merge must default to true");
+                assert_eq!(cfg.merge_z_max, None, "merge_z_max must default to auto (None)");
+            }
+            other => panic!("Expected Run command, got {:?}", other),
+        }
+
+        // Verify explicit opt-out via --no-hierarchical-merge and explicit `--merge-z-max auto`
+        let parsed_no_hm = parse(&[
+            "phase-scalav",
+            "run",
+            "/tmp/ic",
+            "/tmp/out",
+            "run_no_hm",
+            "--no-hierarchical-merge",
+            "--merge-z-max",
+            "auto",
+        ])
+        .expect("Expected --no-hierarchical-merge and --merge-z-max auto to parse");
+        match parsed_no_hm.command {
+            Commands::Run { snap, .. } => {
+                let cfg = snap.to_config();
+                assert!(!cfg.hierarchical_merge);
+                assert_eq!(cfg.merge_z_max, None);
             }
             other => panic!("Expected Run command, got {:?}", other),
         }

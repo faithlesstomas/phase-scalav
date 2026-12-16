@@ -273,10 +273,11 @@ pub struct HybridSnapConfig {
     pub hamiltonian_slicing: HamiltonianSlicing,
     /// Stage 9 Task 9.2 virial-branch latch mode (default: `Irreversible`).
     pub virial_latch_mode: VirialLatchMode,
-    /// Stage 9 Task 9.6 Stokes-preserving hierarchical domain merging (default: `false`).
+    /// Stage 9 Task 9.6 Stokes-preserving hierarchical domain merging (default: `true`).
     pub hierarchical_merge: bool,
-    /// Maximum redshift at which hierarchical domain merging is allowed to activate (default: `2.0`).
-    pub merge_z_max: f64,
+    /// Maximum redshift at which hierarchical domain merging activates
+    /// (`None` = `auto`, i.e., active from Phase-2 start `z_switch`; `Some(z)` = explicit ceiling).
+    pub merge_z_max: Option<f64>,
 }
 
 impl Default for HybridSnapConfig {
@@ -297,8 +298,8 @@ impl Default for HybridSnapConfig {
             curvature_tier: CurvatureCouplingTier::None,
             hamiltonian_slicing: HamiltonianSlicing::SynchronousComoving,
             virial_latch_mode: VirialLatchMode::Irreversible,
-            hierarchical_merge: false,
-            merge_z_max: 2.0,
+            hierarchical_merge: true,
+            merge_z_max: None,
         }
     }
 }
@@ -1066,12 +1067,18 @@ impl DomainTracker {
                     self.is_virialised[k] || s.caustic_folded || self.adot_sub[k] <= 0.0
                 } else {
                     self.is_virialised[k]
-                        || s.will_collapse
-                        || s.inv_i < 0.0
                         || s.caustic_folded
+                        || self.adot_sub[k] <= 0.0
+                        || (s.will_collapse && t_curr >= s.t_turn)
                 }
             })
             .collect();
+
+        // Zero-cost fast path before the first two collapsing/virialized domains exist:
+        // allows `--merge-z-max auto` (= z_switch) with negligible overhead in early Phase 2.
+        if eligible.iter().filter(|&&e| e).count() < 2 {
+            return 0;
+        }
 
         let Some((old_to_new, new_n, n_merges)) = self.boundary_mesh.compute_hierarchical_merge_map(
             pos,
@@ -2841,17 +2848,22 @@ pub fn run_hybrid_simulation_with_snapshots(
         if snap_cfg.curvature_tier.has_lichnerowicz() {
             sim_init.set_curvature_coupling(snap_cfg.curvature_tier, snap_cfg.hamiltonian_slicing);
         }
+        let resolved_merge_z_max = snap_cfg.merge_z_max.unwrap_or(z_switch);
         if snap_cfg.curvature_tier.has_lichnerowicz()
             || snap_cfg.virial_latch_mode != VirialLatchMode::Irreversible
             || snap_cfg.hierarchical_merge
         {
+            let merge_z_label = match snap_cfg.merge_z_max {
+                None => format!("auto (z_switch={:.2})", resolved_merge_z_max),
+                Some(z) => format!("{:.2}", z),
+            };
             println!(
-                "  [STAGE 9] curvature={:?} ({:?}) | virial_latch={:?} | hierarchical_merge={} (z_max={:.2})",
+                "  [STAGE 9] curvature={:?} ({:?}) | virial_latch={:?} | hierarchical_merge={} (z_max={})",
                 snap_cfg.curvature_tier,
                 snap_cfg.hamiltonian_slicing,
                 snap_cfg.virial_latch_mode,
                 snap_cfg.hierarchical_merge,
-                snap_cfg.merge_z_max
+                merge_z_label
             );
         }
 
@@ -3325,8 +3337,10 @@ pub fn run_hybrid_simulation_with_snapshots(
             )
         };
 
-        // Stage 9 Task 9.6: Stokes-preserving hierarchical domain merging for z < merge_z_max
-        if snap_cfg.hierarchical_merge && z_curr < snap_cfg.merge_z_max {
+        // Stage 9 Task 9.6: Stokes-preserving hierarchical domain merging for z <= merge_z_max
+        // (default `auto` = z_switch; fast-path skips early steps before 2+ collapsed domains exist)
+        let merge_z_max = snap_cfg.merge_z_max.unwrap_or(z_switch);
+        if snap_cfg.hierarchical_merge && z_curr <= merge_z_max {
             if let Some(ref mut ws) = ws_tracker {
                 let coord_vel_m = sim.coordinate_velocities_supercomoving();
                 let n_merged = ws.try_hierarchical_merge(
