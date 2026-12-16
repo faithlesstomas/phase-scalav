@@ -217,15 +217,47 @@ pub enum VirialLatchMode {
     /// Legacy one-way latch (`was_vir || collapse_trigger`): once a domain enters virial
     /// relaxation it remains in the virial ODE branch permanently.
     Irreversible,
-    /// Reversible Riemannian-volume & multi-stream dispersion criteria: allows transiently
-    /// squeezed proto-voids that re-expand and become unbound (`2K/|W| > 2.2`, unfolded,
-    /// `v_raw > 0.65 * v_lag`, `H_k > 0`) to exit back to the live Gauss–Stokes direct branch.
+    /// Reversible Riemannian-volume & 3D particle-cloud gyration/energy criteria with explicit
+    /// hysteresis deadbands (default): prevents false-positive wall-brush latching of expanding
+    /// proto-voids (`r_gyr / r_lag > rgyr_latch_ratio`) and releases transiently squeezed unbound
+    /// proto-voids once `v_raw > v_unlatch_frac * v_lag`, `r_gyr / r_lag > rgyr_unlatch_ratio`,
+    /// `folded_area_frac < fold_unlatch_max`, `H_k > 0`, and `2K/|W| > virial_q_unlatch` (or `W >= 0` / `phi >= 0`).
     ReversibleRiemannianDispersion,
 }
 
 impl Default for VirialLatchMode {
     fn default() -> Self {
-        Self::Irreversible
+        Self::ReversibleRiemannianDispersion
+    }
+}
+
+/// Calibrated geometric & thermodynamic thresholds for `VirialLatchMode::ReversibleRiemannianDispersion`.
+///
+/// The defaults define explicit hysteresis deadbands between latching and unlatching:
+/// - Signed Gauss–Stokes volume: latch `<= 0.01 v_lag`, unlatch `> 0.15 v_lag`
+/// - 3D particle-cloud gyration ratio `r_gyr / r_lag`: latch `<= 0.95`, unlatch `> 1.05`
+/// - Surface triangle folding `folded_area_frac`: severe latch `>= 0.45`, unlatch `< 0.40`
+/// - Gravitational binding `2K / |W|`: bound latch `<= 1.75`, unbound unlatch `> 2.00` ($E = K + W > 0$)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReversibleLatchParams {
+    pub v_unlatch_frac: f64,
+    pub rgyr_latch_ratio: f64,
+    pub rgyr_unlatch_ratio: f64,
+    pub fold_latch_max: f64,
+    pub fold_unlatch_max: f64,
+    pub virial_q_unlatch: f64,
+}
+
+impl Default for ReversibleLatchParams {
+    fn default() -> Self {
+        Self {
+            v_unlatch_frac: 0.15,
+            rgyr_latch_ratio: 0.95,
+            rgyr_unlatch_ratio: 1.05,
+            fold_latch_max: 0.45,
+            fold_unlatch_max: 0.40,
+            virial_q_unlatch: 2.0,
+        }
     }
 }
 
@@ -271,8 +303,10 @@ pub struct HybridSnapConfig {
     pub curvature_tier: CurvatureCouplingTier,
     /// Stage 9 Hamiltonian constraint hypersurface slicing convention.
     pub hamiltonian_slicing: HamiltonianSlicing,
-    /// Stage 9 Task 9.2 virial-branch latch mode (default: `Irreversible`).
+    /// Stage 9 Task 9.2 virial-branch latch mode (default: `ReversibleRiemannianDispersion`).
     pub virial_latch_mode: VirialLatchMode,
+    /// Calibrated hysteresis thresholds for `VirialLatchMode::ReversibleRiemannianDispersion`.
+    pub virial_latch_params: ReversibleLatchParams,
     /// Stage 9 Task 9.6 Stokes-preserving hierarchical domain merging (default: `true`).
     pub hierarchical_merge: bool,
     /// Maximum redshift at which hierarchical domain merging activates
@@ -297,7 +331,8 @@ impl Default for HybridSnapConfig {
             backreaction_estimator: BackreactionEstimator::Total,
             curvature_tier: CurvatureCouplingTier::None,
             hamiltonian_slicing: HamiltonianSlicing::SynchronousComoving,
-            virial_latch_mode: VirialLatchMode::Irreversible,
+            virial_latch_mode: VirialLatchMode::ReversibleRiemannianDispersion,
+            virial_latch_params: ReversibleLatchParams::default(),
             hierarchical_merge: true,
             merge_z_max: None,
         }
@@ -380,6 +415,8 @@ pub struct DomainTracker {
     pub history: Vec<HybridStepRecord>,
     /// Stage 9 Task 9.2 virial-branch latch mode.
     pub virial_latch_mode: VirialLatchMode,
+    /// Calibrated hysteresis parameters for `VirialLatchMode::ReversibleRiemannianDispersion`.
+    pub virial_latch_params: ReversibleLatchParams,
     /// Cumulative number of domains un-latched from virial branch under `ReversibleRiemannianDispersion`.
     pub virial_unlatch_count: usize,
     /// Stage 9 Task 9.6 Stokes-preserving late-time hierarchical domain merging flag.
@@ -627,7 +664,8 @@ impl DomainTracker {
             h_d_prev_inv_gyr: h_i,
             prev_t_gyr: t_init,
             history: Vec::new(),
-            virial_latch_mode: VirialLatchMode::Irreversible,
+            virial_latch_mode: VirialLatchMode::default(),
+            virial_latch_params: ReversibleLatchParams::default(),
             virial_unlatch_count: 0,
             hierarchical_merge: false,
             total_hierarchical_merges: 0,
@@ -1540,16 +1578,11 @@ pub(crate) fn prepare_virial_and_triggers(
     let box_vol = tracker.boundary_mesh.box_size.powi(3);
     let mut use_virial_direct = vec![false; nb];
 
-    // Calibrated Stage 9 Task 9.2 reversible virial-latch thresholds (with explicit hysteresis
-    // deadbands on v_raw [0.01, 0.15], r_gyr/r_lag [0.95, 1.05], folded_area_frac [0.40, 0.45],
+    // Calibrated Stage 9 Task 9.2 reversible virial-latch thresholds (default explicit hysteresis
+    // deadbands: v_raw [0.01, 0.15], r_gyr/r_lag [0.95, 1.05], folded_area_frac [0.40, 0.45],
     // and 2K/|W| [1.75, 2.00] to eliminate step-to-step chatter and guarantee 0% false-positive
     // halo unlatching from galaxy scale R_G = 0.08 Mpc up to group/cluster scale R_G >= 1.36 Mpc).
-    const REV_V_UNLATCH_FRAC: f64 = 0.15;
-    const REV_RGYR_LATCH_RATIO: f64 = 0.95;
-    const REV_RGYR_UNLATCH_RATIO: f64 = 1.05;
-    const REV_FOLD_LATCH_MAX: f64 = 0.45;
-    const REV_FOLD_UNLATCH_MAX: f64 = 0.40;
-    const REV_VIRIAL_Q_UNLATCH: f64 = 2.0;
+    let lp = tracker.virial_latch_params;
     let is_rev_mode = evolution_mode == DomainEvolutionMode::TetpmDirect
         && tracker.virial_latch_mode == VirialLatchMode::ReversibleRiemannianDispersion;
 
@@ -1557,12 +1590,23 @@ pub(crate) fn prepare_virial_and_triggers(
         let inv_a_box = 1.0 / a_box.max(1e-8);
         for (k, st) in states.iter().enumerate() {
             let v_lag = tracker.boundary_mesh.w_lagrangian[k] * box_vol;
-            let r_lag = (3.0 * v_lag / (4.0 * std::f64::consts::PI))
-                .cbrt()
-                .max(1e-12);
+            // Exact shape-independent initial Lagrangian RMS gyration radius R_gyr,0(k)
+            // (fallback to exact uniform-sphere RMS radius sqrt(3/5) * R_lag for < 4-cell basins).
+            let r_gyr_ref = tracker
+                .boundary_mesh
+                .r_gyr_lagrangian
+                .get(k)
+                .copied()
+                .filter(|&r| r > 0.0)
+                .unwrap_or_else(|| {
+                    let r_lag = (3.0 * v_lag / (4.0 * std::f64::consts::PI))
+                        .cbrt()
+                        .max(1e-12);
+                    (0.6_f64).sqrt() * r_lag
+                });
             let has_rgyr = st.r_gyr_comoving > 0.0;
             let r_gyr_ratio = if has_rgyr {
-                st.r_gyr_comoving / r_lag
+                st.r_gyr_comoving / r_gyr_ref
             } else {
                 (st.v_raw_signed.max(0.0) / v_lag.max(1e-30)).cbrt()
             };
@@ -1601,8 +1645,8 @@ pub(crate) fn prepare_virial_and_triggers(
             // or severely folded (>= 0.45), preventing false-positive virial latching of expanding proto-voids.
             let trig_fold = if is_rev_mode && has_rgyr {
                 is_compressed
-                    && ((st.folded_area_frac >= 0.25 && r_gyr_ratio <= REV_RGYR_LATCH_RATIO)
-                        || st.folded_area_frac >= REV_FOLD_LATCH_MAX)
+                    && ((st.folded_area_frac >= 0.25 && r_gyr_ratio <= lp.rgyr_latch_ratio)
+                        || st.folded_area_frac >= lp.fold_latch_max)
             } else {
                 is_compressed && st.folded_area_frac >= 0.25
             };
@@ -1618,19 +1662,19 @@ pub(crate) fn prepare_virial_and_triggers(
 
             // Stage 9 Task 9.2: reversible Riemannian-volume & 3D gyration/energy un-latching.
             // Releases transiently wall-squeezed proto-voids once they have a valid non-singular
-            // Gauss-Stokes volume (v_raw > 0.15 v_lag), an expanding 3D particle cloud
-            // (r_gyr / r_lag > 1.05, h_k > 0), relaxed face folding (< 0.40, 5% hysteresis below
-            // the 0.45 severe-fold latch), and unbound energy (2K/|W| > 2.0 or W >= 0 or phi >= 0).
+            // Gauss-Stokes volume (v_raw > v_unlatch_frac * v_lag), an expanding 3D particle cloud
+            // (r_gyr / r_lag > rgyr_unlatch_ratio, h_k > 0), relaxed face folding (< fold_unlatch_max),
+            // and unbound energy (2K/|W| > virial_q_unlatch or W >= 0 or phi >= 0).
             let unlatch_now = is_rev_mode
                 && was_vir
                 && !collapse_trigger
                 && !st.caustic_folded
-                && st.v_raw_signed > REV_V_UNLATCH_FRAC * v_lag
-                && (!has_rgyr || r_gyr_ratio > REV_RGYR_UNLATCH_RATIO)
-                && st.folded_area_frac < REV_FOLD_UNLATCH_MAX
+                && st.v_raw_signed > lp.v_unlatch_frac * v_lag
+                && (!has_rgyr || r_gyr_ratio > lp.rgyr_unlatch_ratio)
+                && st.folded_area_frac < lp.fold_unlatch_max
                 && h_k_live > 0.0
                 && (!sub.has_live_virial
-                    || st.virial_ratio_2k_w > REV_VIRIAL_Q_UNLATCH
+                    || st.virial_ratio_2k_w > lp.virial_q_unlatch
                     || st.potential_energy_spec >= 0.0
                     || st.phi_well_depth >= 0.0);
 
@@ -2619,6 +2663,7 @@ pub fn run_hybrid_simulation_with_snapshots(
             box_size,
         );
         ws_tr.virial_latch_mode = snap_cfg.virial_latch_mode;
+        ws_tr.virial_latch_params = snap_cfg.virial_latch_params;
         ws_tr.hierarchical_merge = snap_cfg.hierarchical_merge;
         let (void_w_sum, void_l_sum, halo_w_sum, halo_l_sum) = ws_p.basins.iter().fold(
             (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
@@ -2676,6 +2721,7 @@ pub fn run_hybrid_simulation_with_snapshots(
     // Apply Stage 9 virial latch mode to all CLD trackers too
     for tr in &mut trackers {
         tr.virial_latch_mode = snap_cfg.virial_latch_mode;
+        tr.virial_latch_params = snap_cfg.virial_latch_params;
     }
 
     // Track which target redshifts in `--z-snap` have already been saved
@@ -5654,6 +5700,7 @@ mod tests {
             h0,
             box_size,
         );
+        tr_irrev.virial_latch_mode = VirialLatchMode::Irreversible;
         let mut tr_rev = DomainTracker::new(
             "rev".to_string(),
             2,

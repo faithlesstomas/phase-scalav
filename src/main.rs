@@ -10,7 +10,8 @@ use phase_scalav::benchmarks::{
     run_benchmark_etk_3dsin, run_benchmark_ltb_compensated, run_benchmark_momentum_layzer_irvine,
     run_benchmark_ramses_compare, run_benchmark_rza2_integrability, run_benchmark_simsilun_compare,
     run_benchmark_stokes_hamilton, run_benchmark_szekeres1_integrability,
-    run_benchmark_szekeres2_zeldovich, run_benchmark_tophat, run_benchmark_wiegand_buchert_2010,
+    run_benchmark_szekeres2_zeldovich, run_benchmark_tophat,
+    run_benchmark_virial_latch_calibration, run_benchmark_wiegand_buchert_2010,
     run_benchmark_zeldovich,
 };
 use phase_scalav::curvature::{CurvatureCouplingTier, HamiltonianSlicing};
@@ -1726,9 +1727,13 @@ struct SnapCliArgs {
     #[arg(long = "hamiltonian-slicing", value_enum, default_value_t = CliHamiltonianSlicing::Synchronous)]
     hamiltonian_slicing: CliHamiltonianSlicing,
 
-    /// Stage 9 Task 9.2: allow re-expanding unbound proto-voids to un-latch from the TetpmDirect virial branch
-    #[arg(long = "reversible-virial-latch", default_value_t = false)]
+    /// Stage 9 Task 9.2: allow re-expanding unbound proto-voids to un-latch from the TetpmDirect virial branch (enabled by default)
+    #[arg(long = "reversible-virial-latch", default_value_t = false, conflicts_with = "no_reversible_virial_latch")]
     reversible_virial_latch: bool,
+
+    /// Disable Stage 9 Task 9.2 reversible virial-branch latching (revert to legacy irreversible latch)
+    #[arg(long = "no-reversible-virial-latch", default_value_t = false)]
+    no_reversible_virial_latch: bool,
 
     /// Stage 9 Task 9.6: enable Stokes-preserving hierarchical domain merging for bound groups (enabled by default)
     #[arg(long = "hierarchical-merge", default_value_t = false, conflicts_with = "no_hierarchical_merge")]
@@ -1771,11 +1776,12 @@ impl SnapCliArgs {
             backreaction_estimator: self.backreaction_estimator.into(),
             curvature_tier: self.curvature_tier.into(),
             hamiltonian_slicing: self.hamiltonian_slicing.into(),
-            virial_latch_mode: if self.reversible_virial_latch {
-                VirialLatchMode::ReversibleRiemannianDispersion
-            } else {
+            virial_latch_mode: if self.no_reversible_virial_latch && !self.reversible_virial_latch {
                 VirialLatchMode::Irreversible
+            } else {
+                VirialLatchMode::ReversibleRiemannianDispersion
             },
+            virial_latch_params: phase_scalav::hybrid::ReversibleLatchParams::default(),
             hierarchical_merge: !self.no_hierarchical_merge || self.hierarchical_merge,
             merge_z_max: match self.merge_z_max {
                 ZSwitchSpec::Auto => None,
@@ -2085,6 +2091,16 @@ enum Commands {
         #[arg(default_value_t = 32)]
         n_grid: usize,
     },
+    /// Benchmark 13: Reversible virial-latch calibration physics & threshold sensitivity audit
+    #[command(name = "bench-virial-latch")]
+    BenchVirialLatch {
+        /// Output directory
+        #[arg(default_value = "benchmarks")]
+        out_dir: PathBuf,
+        /// 3D grid resolution
+        #[arg(default_value_t = 24)]
+        n_grid: usize,
+    },
 }
 
 /// Normalizes legacy CLI flags (`--hybrid` subcommand style and multi-value `--enable-apsd T D` /
@@ -2361,6 +2377,9 @@ fn main() {
         }
         Commands::BenchEtk3dSin { out_dir, n_grid } => {
             run_benchmark_etk_3dsin(&out_dir, n_grid);
+        }
+        Commands::BenchVirialLatch { out_dir, n_grid } => {
+            run_benchmark_virial_latch_calibration(&out_dir, n_grid);
         }
         Commands::BenchAll {
             out_dir,
@@ -2775,7 +2794,7 @@ mod cli_tests {
             other => panic!("Expected Run command, got {:?}", other),
         }
 
-        // Verify defaults: hierarchical_merge=true and merge_z_max=auto (None)
+        // Verify defaults: reversible_virial_latch=Reversible, hierarchical_merge=true, merge_z_max=auto (None)
         let parsed_default = parse(&[
             "phase-scalav",
             "run",
@@ -2787,27 +2806,34 @@ mod cli_tests {
         match parsed_default.command {
             Commands::Run { snap, .. } => {
                 let cfg = snap.to_config();
+                assert_eq!(
+                    cfg.virial_latch_mode,
+                    VirialLatchMode::ReversibleRiemannianDispersion,
+                    "virial_latch_mode must default to ReversibleRiemannianDispersion"
+                );
                 assert!(cfg.hierarchical_merge, "hierarchical_merge must default to true");
                 assert_eq!(cfg.merge_z_max, None, "merge_z_max must default to auto (None)");
             }
             other => panic!("Expected Run command, got {:?}", other),
         }
 
-        // Verify explicit opt-out via --no-hierarchical-merge and explicit `--merge-z-max auto`
+        // Verify explicit opt-outs via --no-reversible-virial-latch, --no-hierarchical-merge, and `--merge-z-max auto`
         let parsed_no_hm = parse(&[
             "phase-scalav",
             "run",
             "/tmp/ic",
             "/tmp/out",
             "run_no_hm",
+            "--no-reversible-virial-latch",
             "--no-hierarchical-merge",
             "--merge-z-max",
             "auto",
         ])
-        .expect("Expected --no-hierarchical-merge and --merge-z-max auto to parse");
+        .expect("Expected opt-out flags and --merge-z-max auto to parse");
         match parsed_no_hm.command {
             Commands::Run { snap, .. } => {
                 let cfg = snap.to_config();
+                assert_eq!(cfg.virial_latch_mode, VirialLatchMode::Irreversible);
                 assert!(!cfg.hierarchical_merge);
                 assert_eq!(cfg.merge_z_max, None);
             }

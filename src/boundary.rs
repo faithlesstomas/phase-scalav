@@ -56,6 +56,11 @@ pub struct LagrangianBoundaryMesh {
     pub w_lagrangian: Vec<f64>,
     /// Initial sign classification (true if expanding void `<I>_k > 0`).
     pub is_void: Vec<bool>,
+    /// Exact initial comoving Lagrangian RMS gyration radius `sqrt(<|q - q_cm|^2>)` [Mpc]
+    /// per basin (0.0 for tiny `< 4`-cell basins), giving a shape-independent reference for
+    /// 3D cloud expansion/compression `r_gyr_comoving / r_gyr_lagrangian` (exact 1.0 at t=0
+    /// for spheres, cubes, and irregular watershed basins alike).
+    pub r_gyr_lagrangian: Vec<f64>,
     /// Compact vertex-to-basin lookup table for evaluating internal velocity dispersion Pi_k.
     pub vertex_basin_id: Vec<u32>,
 }
@@ -290,7 +295,7 @@ impl LagrangianBoundaryMesh {
         faces.shrink_to_fit();
         let vertex_basin_id: Vec<u32> = cell_basin_id.into_iter().map(|b| b as u32).collect();
 
-        LagrangianBoundaryMesh {
+        let mut mesh = LagrangianBoundaryMesh {
             n_grid,
             n_basins,
             box_size,
@@ -298,8 +303,11 @@ impl LagrangianBoundaryMesh {
             faces,
             w_lagrangian,
             is_void,
+            r_gyr_lagrangian: Vec::new(),
             vertex_basin_id,
-        }
+        };
+        mesh.r_gyr_lagrangian = mesh.lagrangian_gyration_radii();
+        mesh
     }
 
     /// Constructs the boundary mesh from a 3D topological watershed partition.
@@ -1016,15 +1024,93 @@ impl LagrangianBoundaryMesh {
 
         let mut new_w = vec![0.0_f64; new_n_basins];
         let mut new_is_void = vec![true; new_n_basins];
+        let mut child_count = vec![0usize; new_n_basins];
+        let mut new_r_gyr = vec![0.0_f64; new_n_basins];
         for (old_id, &new_id) in old_to_new.iter().enumerate() {
             new_w[new_id] += self.w_lagrangian[old_id];
             if !self.is_void[old_id] {
                 new_is_void[new_id] = false;
             }
+            child_count[new_id] += 1;
+            if child_count[new_id] == 1 && old_id < self.r_gyr_lagrangian.len() {
+                new_r_gyr[new_id] = self.r_gyr_lagrangian[old_id];
+            }
         }
         self.w_lagrangian = new_w;
         self.is_void = new_is_void;
         self.n_basins = new_n_basins;
+
+        // Recompute exact Lagrangian gyration radius only for newly merged parent basins
+        // (unmerged basins retain their cached value in O(1), keeping 512^3 merges fast).
+        let needs_recompute: Vec<bool> = child_count.iter().map(|&c| c > 1).collect();
+        if needs_recompute.iter().any(|&f| f) && !self.q_lagrangian.is_empty() {
+            let l = self.box_size;
+            let inv_l = 1.0 / l;
+            let two_pi = 2.0 * std::f64::consts::PI;
+            let to_rad = two_pi * inv_l;
+            let to_mpc = l / two_pi;
+            let mut counts = vec![0usize; new_n_basins];
+            let mut cos_sum = vec![[0.0_f64; 3]; new_n_basins];
+            let mut sin_sum = vec![[0.0_f64; 3]; new_n_basins];
+            for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+                let b_id = b_id_u32 as usize;
+                if b_id < new_n_basins && needs_recompute[b_id] {
+                    counts[b_id] += 1;
+                    let p = self.q_lagrangian[v_idx];
+                    for d in 0..3 {
+                        let (s, c) = (p[d] * to_rad).sin_cos();
+                        sin_sum[b_id][d] += s;
+                        cos_sum[b_id][d] += c;
+                    }
+                }
+            }
+            let mut cm_circ = vec![[0.0_f64; 3]; new_n_basins];
+            for k in 0..new_n_basins {
+                if needs_recompute[k] && counts[k] >= 4 {
+                    for d in 0..3 {
+                        let angle = sin_sum[k][d].atan2(cos_sum[k][d]).rem_euclid(two_pi);
+                        cm_circ[k][d] = (angle * to_mpc).rem_euclid(l);
+                    }
+                }
+            }
+            let mut dx_sum = vec![[0.0_f64; 3]; new_n_basins];
+            for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+                let b_id = b_id_u32 as usize;
+                if b_id < new_n_basins && needs_recompute[b_id] && counts[b_id] >= 4 {
+                    let dp = min_image_vec(cm_circ[b_id], self.q_lagrangian[v_idx], l, inv_l);
+                    for d in 0..3 {
+                        dx_sum[b_id][d] += dp[d];
+                    }
+                }
+            }
+            let mut q_cm = vec![[0.0_f64; 3]; new_n_basins];
+            for k in 0..new_n_basins {
+                if needs_recompute[k] && counts[k] >= 4 {
+                    let inv_n = 1.0 / (counts[k] as f64);
+                    for d in 0..3 {
+                        q_cm[k][d] = (cm_circ[k][d] + dx_sum[k][d] * inv_n).rem_euclid(l);
+                    }
+                }
+            }
+            let mut q2_sum = vec![0.0_f64; new_n_basins];
+            for (v_idx, &b_id_u32) in self.vertex_basin_id.iter().enumerate() {
+                let b_id = b_id_u32 as usize;
+                if b_id < new_n_basins && needs_recompute[b_id] && counts[b_id] >= 4 {
+                    let dq = min_image_vec(q_cm[b_id], self.q_lagrangian[v_idx], l, inv_l);
+                    q2_sum[b_id] += dot(dq, dq);
+                }
+            }
+            for k in 0..new_n_basins {
+                if needs_recompute[k] {
+                    new_r_gyr[k] = if counts[k] >= 4 {
+                        (q2_sum[k] / (counts[k] as f64)).sqrt()
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        self.r_gyr_lagrangian = new_r_gyr;
     }
 
     /// Computes exact initial comoving Lagrangian RMS gyration radius

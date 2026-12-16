@@ -20,7 +20,8 @@ use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
 use crate::hybrid::{
     commit_tracker_step, prepare_virial_and_triggers, preview_backreaction_q_from_prepared,
-    BackreactionEstimator, DomainEvolutionMode, DomainTracker,
+    BackreactionEstimator, DomainEvolutionMode, DomainTracker, ReversibleLatchParams,
+    VirialLatchMode,
 };
 use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::kuhn::eval_tetrahedron_fluxes;
@@ -3079,6 +3080,1423 @@ pub fn run_benchmark_etk_3dsin(out_dir: &Path, n_grid: usize) -> Etk3dSinResults
     }
 }
 
+// ==============================================================================
+// BENCHMARK 13: REVERSIBLE VIRIAL-LATCH CALIBRATION & PHYSICAL ROBUSTNESS AUDIT
+// ==============================================================================
+
+#[derive(Clone, Debug)]
+pub struct LatchHaloBounceResult {
+    pub latched_step: usize,
+    pub unlatch_count: usize,
+    pub final_virialized: bool,
+    pub max_rgyr_post_latch: f64,
+    pub max_2k_w_post_latch: f64,
+    pub max_a_diff_vs_irrev: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchVoidGrazeResult {
+    pub a_exact_final: f64,
+    pub a_irrev_mild_final: f64,
+    pub a_rev_mild_final: f64,
+    pub a_irrev_pinch_final: f64,
+    pub a_rev_pinch_final: f64,
+    pub err_irrev_mild_pct: f64,
+    pub err_rev_mild_pct: f64,
+    pub err_irrev_pinch_pct: f64,
+    pub err_rev_pinch_pct: f64,
+    pub rev_mild_latched: bool,
+    pub rev_pinch_unlatch_count: usize,
+    pub rev_pinch_final_virialized: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchVoidInCloudResult {
+    pub peak_rgyr_early: f64,
+    pub min_rgyr_late: f64,
+    pub latched_step: usize,
+    pub post_crush_unlatches: usize,
+    pub final_virialized: bool,
+    pub final_2k_w: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchSweepEntry {
+    pub name: String,
+    pub n_basins: usize,
+    pub final_virialized: usize,
+    pub unlatch_total: usize,
+    pub chatter_events: usize,
+    pub fp_halo_unlatches: usize,
+    pub i_med_pct: f64,
+    pub i_max_pct: f64,
+    pub a_d_final: f64,
+    pub h_d_final: f64,
+    pub om_r_final: f64,
+    pub om_q_final: f64,
+    pub rel_dh_vs_default_pct: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchChatterStressResult {
+    pub zero_hyst_transitions: usize,
+    pub calibrated_transitions: usize,
+    pub zero_hyst_chatter_events: usize,
+    pub calibrated_chatter_events: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct VirialLatchCalibrationResults {
+    pub halo_bounce: LatchHaloBounceResult,
+    pub void_graze: LatchVoidGrazeResult,
+    pub void_in_cloud: LatchVoidInCloudResult,
+    pub sweep: Vec<LatchSweepEntry>,
+    pub chatter_stress: LatchChatterStressResult,
+}
+
+/// Helper: builds an exact compensated 3-zone LTB initial condition (`core`, `shell`, `exterior`).
+fn build_ltb_3zone_ic(
+    n_grid: usize,
+    box_size: f64,
+    h0: f64,
+    a_init: f64,
+    t_init: f64,
+    r1: f64,
+    r2: f64,
+    k_profile: &dyn Fn(f64) -> f64,
+    core_is_void: bool,
+) -> (
+    Vec<[f64; 3]>,
+    Vec<[f64; 3]>,
+    LagrangianBoundaryMesh,
+    Vec<DomainInput>,
+) {
+    let half_l = 0.5 * box_size;
+    let dx = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+    let h_init = h0 / a_init.powf(1.5);
+
+    let mut pos_init = Vec::with_capacity(n_tot);
+    let mut vel_init = Vec::with_capacity(n_tot);
+    let mut cell_basin_id = vec![2usize; n_tot];
+    let mut counts = [0usize; 3];
+    let mut i_sums = [0.0_f64; 3];
+
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = (ix * n_grid + iy) * n_grid + iz;
+                let mut dq = [qx - half_l, qy - half_l, qz - half_l];
+                for c in 0..3 {
+                    dq[c] -= box_size * (dq[c] / box_size).round();
+                }
+                let q = (dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2]).sqrt();
+                let k_q = k_profile(q);
+                let (a_q, adot_q, _) = eval_exact_ltb_state(t_init, h0, k_q);
+                let ratio = a_q / a_init;
+                pos_init.push([
+                    (half_l + ratio * dq[0]).rem_euclid(box_size),
+                    (half_l + ratio * dq[1]).rem_euclid(box_size),
+                    (half_l + ratio * dq[2]).rem_euclid(box_size),
+                ]);
+                let u_fac = a_init * (adot_q - h_init * a_q);
+                vel_init.push([u_fac * dq[0], u_fac * dq[1], u_fac * dq[2]]);
+
+                let i_loc = 3.0 * (ratio - 1.0);
+                let bid = if q <= r1 {
+                    0usize
+                } else if q < r2 {
+                    1usize
+                } else {
+                    2usize
+                };
+                cell_basin_id[idx] = bid;
+                counts[bid] += 1;
+                i_sums[bid] += i_loc;
+            }
+        }
+    }
+
+    assert!(counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+    let w: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+    let i_av: Vec<f64> = (0..3).map(|b| i_sums[b] / (counts[b] as f64)).collect();
+    let is_void_vec = vec![core_is_void, !core_is_void, false];
+
+    let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+        n_grid,
+        box_size,
+        3,
+        cell_basin_id,
+        w.clone(),
+        is_void_vec,
+    );
+    let dom_inputs: Vec<DomainInput> = (0..3)
+        .map(|b| {
+            let ib = i_av[b];
+            DomainInput {
+                w_lagrangian: w[b],
+                i_av: ib,
+                ii_av: (ib * ib) / 3.0,
+                iii_av: (ib * ib * ib) / 27.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: (w[b] * box_size.powi(3)).cbrt(),
+            }
+        })
+        .collect();
+    (pos_init, vel_init, bmesh, dom_inputs)
+}
+
+/// Part A: Bound spherical top-hat/LTB overdensity collapse through turnaround, caustic crossing,
+/// and multi-stream virial bounce. Verifies 0% false-positive halo unlatching under reversible mode.
+fn bench13_part_a_bound_halo_bounce(n_grid: usize) -> LatchHaloBounceResult {
+    let box_size = 64.0_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.90_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let r1 = 0.24 * box_size;
+    let r2 = 0.42 * box_size;
+    // Strong positive curvature -> turnaround at a ~ 0.16, shell-crossing & virial bounce by a ~ 0.30
+    let k0 = 12.0 * h0 * h0;
+    let k_prof = |q: f64| -> f64 {
+        if q <= r1 {
+            k0
+        } else if q >= r2 {
+            0.0
+        } else {
+            let s = (q - r1) / (r2 - r1);
+            k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+        }
+    };
+
+    let (pos0, vel0, bmesh, dom_inputs) =
+        build_ltb_3zone_ic(n_grid, box_size, h0, a_init, t_init, r1, r2, &k_prof, false);
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos0,
+        vel0,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::EdS,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    sim.recompute_forces();
+
+    let mut tr_irrev = DomainTracker::new(
+        "halo_irrev".to_string(),
+        0,
+        bmesh.clone(),
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    tr_irrev.virial_latch_mode = VirialLatchMode::Irreversible;
+
+    let mut tr_rev = DomainTracker::new(
+        "halo_rev".to_string(),
+        0,
+        bmesh,
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    tr_rev.virial_latch_mode = VirialLatchMode::ReversibleRiemannianDispersion;
+    tr_rev.virial_latch_params = ReversibleLatchParams::default();
+
+    let r_gyr0 = tr_rev.boundary_mesh.r_gyr_lagrangian[0];
+
+    let mut latched_step = 0usize;
+    let mut max_rgyr_post_latch = 0.0_f64;
+    let mut max_2k_w_post_latch = 0.0_f64;
+    let mut max_a_diff_vs_irrev = 0.0_f64;
+    let mut step = 0usize;
+
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let coord_vel = sim.coordinate_velocities_supercomoving();
+        let b_states = tr_rev.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &coord_vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start = tr_rev.prev_t_gyr;
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+
+        let use_irrev = prepare_virial_and_triggers(
+            &mut tr_irrev,
+            Some(&b_states),
+            t_start,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        commit_tracker_step(
+            &mut tr_irrev,
+            Some(&b_states),
+            &use_irrev,
+            "Phase2_TetPM",
+            step,
+            t_start,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+
+        let use_rev = prepare_virial_and_triggers(
+            &mut tr_rev,
+            Some(&b_states),
+            t_start,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        commit_tracker_step(
+            &mut tr_rev,
+            Some(&b_states),
+            &use_rev,
+            "Phase2_TetPM",
+            step,
+            t_start,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+
+        if tr_rev.is_virialised[0] && latched_step == 0 {
+            latched_step = step;
+        }
+        if latched_step > 0 {
+            let r_ratio = b_states[0].r_gyr_comoving / r_gyr0;
+            max_rgyr_post_latch = max_rgyr_post_latch.max(r_ratio);
+            if b_states[0].virial_ratio_2k_w.is_finite() {
+                max_2k_w_post_latch = max_2k_w_post_latch.max(b_states[0].virial_ratio_2k_w);
+            }
+        }
+        let a_diff = (tr_rev.a_sub[0] - tr_irrev.a_sub[0]).abs() / tr_irrev.a_sub[0].max(1e-12);
+        max_a_diff_vs_irrev = max_a_diff_vs_irrev.max(a_diff);
+    }
+
+    LatchHaloBounceResult {
+        latched_step,
+        unlatch_count: tr_rev.virial_unlatch_count,
+        final_virialized: tr_rev.is_virialised[0],
+        max_rgyr_post_latch,
+        max_2k_w_post_latch,
+        max_a_diff_vs_irrev,
+    }
+}
+
+/// Part B: Compensated LTB void subjected to transient wall-grazing (mild face folding) and
+/// transient severe pinch, compared directly against the exact analytical LTB void trajectory.
+fn bench13_part_b_ltb_void_wall_graze(n_grid: usize) -> LatchVoidGrazeResult {
+    let box_size = 64.0_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.55_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let r1 = 0.24 * box_size;
+    let r2 = 0.42 * box_size;
+    let k0 = -4.0 * h0 * h0;
+    let k_prof = |q: f64| -> f64 {
+        if q <= r1 {
+            k0
+        } else if q >= r2 {
+            0.0
+        } else {
+            let s = (q - r1) / (r2 - r1);
+            k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+        }
+    };
+
+    let (pos0, vel0, bmesh, dom_inputs) =
+        build_ltb_3zone_ic(n_grid, box_size, h0, a_init, t_init, r1, r2, &k_prof, true);
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos0,
+        vel0,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::EdS,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    sim.recompute_forces();
+
+    let make_tracker = |name: &str, mode: VirialLatchMode| -> DomainTracker {
+        let mut tr = DomainTracker::new(
+            name.to_string(),
+            0,
+            bmesh.clone(),
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        tr.virial_latch_mode = mode;
+        tr.virial_latch_params = ReversibleLatchParams::default();
+        tr
+    };
+
+    // Two scenarios tracked in parallel on the exact same 3D N-body void evolution:
+    // 1) Mild wall-brush at a ~ 0.14: surface face folding = 0.32 & v_raw = 0.35 v_lag while 3D cloud is expanding
+    // 2) Severe transient pinch at a ~ 0.14: folded_area_frac = 0.50 (forces initial latch in both modes),
+    //    then returns to live 3D N-body geometry so reversible latch must recover the exact LTB void.
+    let mut tr_irrev_mild = make_tracker("void_irrev_mild", VirialLatchMode::Irreversible);
+    let mut tr_rev_mild = make_tracker(
+        "void_rev_mild",
+        VirialLatchMode::ReversibleRiemannianDispersion,
+    );
+    let mut tr_irrev_pinch = make_tracker("void_irrev_pinch", VirialLatchMode::Irreversible);
+    let mut tr_rev_pinch = make_tracker(
+        "void_rev_pinch",
+        VirialLatchMode::ReversibleRiemannianDispersion,
+    );
+
+    let v_lag0 = bmesh.w_lagrangian[0] * box_size.powi(3);
+    let mut injected = false;
+    let mut rev_mild_latched = false;
+    let mut step = 0usize;
+
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let coord_vel = sim.coordinate_velocities_supercomoving();
+        let b_live = bmesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &coord_vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let mut b_mild = b_live.clone();
+        let mut b_pinch = b_live.clone();
+
+        if !injected && diag.a_d >= 0.14 {
+            injected = true;
+            // Mild wall brush on the expanding void boundary (3D cloud r_gyr_comoving stays untouched!)
+            b_mild[0].v_raw_signed = 0.35 * v_lag0;
+            b_mild[0].folded_area_frac = 0.32;
+            // Severe 1-step transient pinch on the boundary (exceeds 0.45 severe-fold threshold)
+            b_pinch[0].v_raw_signed = 0.35 * v_lag0;
+            b_pinch[0].folded_area_frac = 0.50;
+        }
+
+        let t_start = tr_rev_mild.prev_t_gyr;
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+
+        for (tr, bs) in [
+            (&mut tr_irrev_mild, &b_mild),
+            (&mut tr_rev_mild, &b_mild),
+            (&mut tr_irrev_pinch, &b_pinch),
+            (&mut tr_rev_pinch, &b_pinch),
+        ] {
+            let use_v = prepare_virial_and_triggers(
+                tr,
+                Some(bs),
+                t_start,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+            );
+            commit_tracker_step(
+                tr,
+                Some(bs),
+                &use_v,
+                "Phase2_TetPM",
+                step,
+                t_start,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                diag.max_velocity_kms,
+                0,
+                0,
+                diag.inverted_tets,
+            );
+        }
+        if tr_rev_mild.is_virialised[0] {
+            rev_mild_latched = true;
+        }
+    }
+
+    let (a_exact_final, _, _) = eval_exact_ltb_state(sim.t_cosmic_gyr, h0, k0);
+    let rel_pct = |a_num: f64| 100.0 * (a_num - a_exact_final).abs() / a_exact_final;
+
+    LatchVoidGrazeResult {
+        a_exact_final,
+        a_irrev_mild_final: tr_irrev_mild.a_sub[0],
+        a_rev_mild_final: tr_rev_mild.a_sub[0],
+        a_irrev_pinch_final: tr_irrev_pinch.a_sub[0],
+        a_rev_pinch_final: tr_rev_pinch.a_sub[0],
+        err_irrev_mild_pct: rel_pct(tr_irrev_mild.a_sub[0]),
+        err_rev_mild_pct: rel_pct(tr_rev_mild.a_sub[0]),
+        err_irrev_pinch_pct: rel_pct(tr_irrev_pinch.a_sub[0]),
+        err_rev_pinch_pct: rel_pct(tr_rev_pinch.a_sub[0]),
+        rev_mild_latched,
+        rev_pinch_unlatch_count: tr_rev_pinch.virial_unlatch_count,
+        rev_pinch_final_virialized: tr_rev_pinch.is_virialised[0],
+    }
+}
+
+/// Part C: Sheth & van de Weygaert (2004) void-in-cloud gravitational crushing.
+/// A small mildly underdense pocket (`r <= r_inner`) embedded inside a much stronger collapsing
+/// overdense cloud (`r_inner < r <= r_cloud`). The pocket initially expands (`r_gyr > r_lag`)
+/// before the collapsing enclosing shell overtakes and crushes it into a bound virialized object.
+fn bench13_part_c_void_in_cloud(n_grid: usize) -> LatchVoidInCloudResult {
+    let box_size = 64.0_f64;
+    let half_l = 0.5 * box_size;
+    let dx = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.90_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init = h0 / a_init.powf(1.5);
+
+    let r_inner = 0.14 * box_size;
+    let r_cloud = 0.30 * box_size;
+    let r_comp = 0.45 * box_size;
+
+    // Construct a smooth compensated radial overdensity profile:
+    //   delta_init(q) = -0.05 for q < r_inner (mild underdense void pocket)
+    //                 = +0.42 for r_inner < q < r_cloud (massive collapsing enclosing cloud)
+    //                 = compensated negative rim for r_cloud < q < r_comp so total M_excess = 0.
+    // Integrate M_excess(q) = 3/q^3 \int_0^q delta(r) r^2 dr on a fine 1D radial grid to obtain
+    // the exact spherical Zel'dovich displacement Psi_r(q) = -(q/3) * bar_delta(q).
+    let n_rad = 4096usize;
+    let r_max = r_comp;
+    let dr = r_max / (n_rad as f64);
+    let smooth_step = |x: f64| -> f64 {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let delta_raw = |r: f64| -> f64 {
+        if r >= r_comp {
+            return 0.0;
+        }
+        let w_in = 1.0 - smooth_step((r - r_inner) / (0.25 * r_inner));
+        let w_cloud = smooth_step((r - r_inner) / (0.25 * r_inner))
+            * (1.0 - smooth_step((r - 0.88 * r_cloud) / (0.24 * r_cloud)));
+        -0.05 * w_in + 0.42 * w_cloud
+    };
+    let rim_window = |r: f64| -> f64 {
+        if r <= r_cloud || r >= r_comp {
+            0.0
+        } else {
+            let s = (r - r_cloud) / (r_comp - r_cloud);
+            (PI * s).sin().powi(2)
+        }
+    };
+    // Solve compensation amplitude c_rim so \int_0^{r_comp} (delta_raw + c_rim * rim_window) r^2 dr = 0
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for i in 0..n_rad {
+        let r = (i as f64 + 0.5) * dr;
+        num += delta_raw(r) * r * r * dr;
+        den += rim_window(r) * r * r * dr;
+    }
+    let c_rim = -num / den.max(1e-30);
+
+    let mut bar_delta_tab = vec![0.0_f64; n_rad + 1];
+    let mut cum_m = 0.0_f64;
+    bar_delta_tab[0] = delta_raw(0.0);
+    for i in 1..=n_rad {
+        let r_mid = (i as f64 - 0.5) * dr;
+        let d_mid = delta_raw(r_mid) + c_rim * rim_window(r_mid);
+        cum_m += d_mid * r_mid * r_mid * dr;
+        let r_hi = (i as f64) * dr;
+        bar_delta_tab[i] = 3.0 * cum_m / (r_hi * r_hi * r_hi);
+    }
+    let lookup_bar_delta = |q: f64| -> f64 {
+        if q >= r_max {
+            return 0.0;
+        }
+        let u = (q / dr).clamp(0.0, (n_rad - 1) as f64);
+        let i0 = u.floor() as usize;
+        let frac = u - (i0 as f64);
+        bar_delta_tab[i0] * (1.0 - frac) + bar_delta_tab[i0 + 1] * frac
+    };
+
+    let mut pos_init = Vec::with_capacity(n_tot);
+    let mut vel_init = Vec::with_capacity(n_tot);
+    let mut cell_basin_id = vec![2usize; n_tot];
+    let mut counts = [0usize; 3];
+    let mut i_sums = [0.0_f64; 3];
+
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = (ix * n_grid + iy) * n_grid + iz;
+                let mut dq = [qx - half_l, qy - half_l, qz - half_l];
+                for c in 0..3 {
+                    dq[c] -= box_size * (dq[c] / box_size).round();
+                }
+                let q = (dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2]).sqrt();
+                let bd = lookup_bar_delta(q);
+                // Linear growing-mode Zel'dovich displacement Psi = -(bd / 3) * dq
+                let disp_fac = -bd / 3.0;
+                let px = disp_fac * dq[0];
+                let py = disp_fac * dq[1];
+                let pz = disp_fac * dq[2];
+                pos_init.push([
+                    (qx + px).rem_euclid(box_size),
+                    (qy + py).rem_euclid(box_size),
+                    (qz + pz).rem_euclid(box_size),
+                ]);
+                // Supercomoving velocity u = a^2 * (dx/dt) = a^2 * H * Psi
+                let u_fac = a_init * a_init * h_init;
+                vel_init.push([u_fac * px, u_fac * py, u_fac * pz]);
+
+                let d_loc = delta_raw(q) + c_rim * rim_window(q);
+                let bid = if q <= r_inner {
+                    0usize
+                } else if q <= r_comp {
+                    1usize
+                } else {
+                    2usize
+                };
+                cell_basin_id[idx] = bid;
+                counts[bid] += 1;
+                i_sums[bid] += -d_loc; // I = div_q Psi = -delta
+            }
+        }
+    }
+
+    assert!(counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+    let w: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+    let i_av: Vec<f64> = (0..3).map(|b| i_sums[b] / (counts[b] as f64)).collect();
+    // Basin 0 starts out genuinely underdense (void-in-cloud)!
+    assert!(
+        i_av[0] > 0.0,
+        "Expected void-in-cloud inner pocket to start underdense (I > 0), got {}",
+        i_av[0]
+    );
+
+    let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+        n_grid,
+        box_size,
+        3,
+        cell_basin_id,
+        w.clone(),
+        vec![true, false, false],
+    );
+    let dom_inputs: Vec<DomainInput> = (0..3)
+        .map(|b| {
+            let ib = i_av[b];
+            DomainInput {
+                w_lagrangian: w[b],
+                i_av: ib,
+                ii_av: (ib * ib) / 3.0,
+                iii_av: (ib * ib * ib) / 27.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: (w[b] * box_size.powi(3)).cbrt(),
+            }
+        })
+        .collect();
+
+    let mut tr = DomainTracker::new(
+        "void_in_cloud".to_string(),
+        0,
+        bmesh,
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    tr.virial_latch_mode = VirialLatchMode::ReversibleRiemannianDispersion;
+    tr.virial_latch_params = ReversibleLatchParams::default();
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos_init,
+        vel_init,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::EdS,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    sim.recompute_forces();
+
+    let r_gyr0 = tr.boundary_mesh.r_gyr_lagrangian[0];
+
+    let mut peak_rgyr_early = 0.0_f64;
+    let mut min_rgyr_late = f64::INFINITY;
+    let mut latched_step = 0usize;
+    let mut unlatches_at_latch = 0usize;
+    let mut final_2k_w = 0.0_f64;
+    let mut step = 0usize;
+
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let coord_vel = sim.coordinate_velocities_supercomoving();
+        let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &coord_vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start = tr.prev_t_gyr;
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+        let use_v = prepare_virial_and_triggers(
+            &mut tr,
+            Some(&b_states),
+            t_start,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        commit_tracker_step(
+            &mut tr,
+            Some(&b_states),
+            &use_v,
+            "Phase2_TetPM",
+            step,
+            t_start,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+
+        let r_ratio = b_states[0].r_gyr_comoving / r_gyr0;
+        if diag.a_d <= 0.16 {
+            peak_rgyr_early = peak_rgyr_early.max(r_ratio);
+        }
+        min_rgyr_late = min_rgyr_late.min(r_ratio);
+        final_2k_w = b_states[0].virial_ratio_2k_w;
+
+        if tr.is_virialised[0] && latched_step == 0 {
+            latched_step = step;
+            unlatches_at_latch = tr.virial_unlatch_count;
+        }
+    }
+
+    LatchVoidInCloudResult {
+        peak_rgyr_early,
+        min_rgyr_late,
+        latched_step,
+        post_crush_unlatches: tr.virial_unlatch_count.saturating_sub(unlatches_at_latch),
+        final_virialized: tr.is_virialised[0],
+        final_2k_w,
+    }
+}
+
+/// Part D: Deterministic 3D Gaussian cosmic-web multi-basin nonlinear sweep across irreversible,
+/// zero-hysteresis, calibrated default, and perturbed deadband variants.
+fn bench13_part_d_multibasin_sensitivity_sweep(n_grid: usize) -> Vec<LatchSweepEntry> {
+    let box_size = 32.0_f64;
+    let dx = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+    let h0_kmsmpc = 70.0_f64;
+    let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 1.00_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+
+    // Deterministic SplitMix64 + Box-Muller 3D Gaussian random density field smoothed at 1.0 dx,
+    // then solved via exact periodic FFT Poisson (nabla^2 phi = delta => Psi = -nabla phi).
+    // Produces a realistic multi-scale cosmic web of halos, walls, filaments, and sandwiched
+    // proto-voids (~80-300+ basins across n_grid = 16..24) where genuine wall-grazing & unlatching occur.
+    let mut rng_state: u64 = 0x5CA1_AB13_9E37_79B9;
+    let mut next_u01 = || -> f64 {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+    };
+    let mut delta_raw = vec![0.0_f64; n_tot];
+    for i in 0..n_tot {
+        let u1 = next_u01().max(1e-12);
+        let u2 = next_u01();
+        delta_raw[i] = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
+    }
+
+    let solver = crate::poisson::PoissonSolver3D::new(
+        n_grid,
+        box_size,
+        crate::poisson::GravityUnits::DirectFactor(1.0),
+    );
+    let delta_smooth = solver.smooth_field_gaussian(&delta_raw, 0.85 * dx);
+    let mean_d = delta_smooth.iter().sum::<f64>() / (n_tot as f64);
+    let var_d = delta_smooth
+        .iter()
+        .map(|&d| (d - mean_d).powi(2))
+        .sum::<f64>()
+        / (n_tot as f64);
+    let std_d = var_d.sqrt().max(1e-12);
+    // Target sigma(delta_init) = 0.28 at a_init = 0.05 -> linear sigma(a=1.0) = 5.6
+    // (galaxy-to-group nonlinear cosmic web where ~60% of basins collapse and walls pinch proto-voids).
+    let delta_ic: Vec<f64> = delta_smooth
+        .iter()
+        .map(|&d| 0.28 * (d - mean_d) / std_d)
+        .collect();
+    let (_phi, raw_px, raw_py, raw_pz) = solver.solve_poisson_and_forces(&delta_ic, 1.0, false);
+
+    let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = sheet.idx(ix, iy, iz);
+                let px = raw_px[idx];
+                let py = raw_py[idx];
+                let pz = raw_pz[idx];
+                sheet.psi_x[idx] = px;
+                sheet.psi_y[idx] = py;
+                sheet.psi_z[idx] = pz;
+                sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                sheet.vx[idx] = a_init * h_init_kmsmpc * px;
+                sheet.vy[idx] = a_init * h_init_kmsmpc * py;
+                sheet.vz[idx] = a_init * h_init_kmsmpc * pz;
+            }
+        }
+    }
+
+    let cells = crate::watershed::compute_cell_quantities(&sheet, a_init.sqrt() / h0_kmsmpc);
+    let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells, 2);
+    let n_basins = ws_p.basins.len();
+    let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+    let ws_inputs: Vec<DomainInput> = ws_p
+        .basins
+        .iter()
+        .map(|b| DomainInput {
+            w_lagrangian: b.w_lagrangian,
+            i_av: b.i_av,
+            ii_av: b.ii_av,
+            iii_av: b.iii_av,
+            sigma_v_kms: b.sigma_v,
+            l_eff_mpc: b.l_eff_mpch / crate::watershed::H_EFF_REF,
+        })
+        .collect();
+    let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+
+    let (mut pos0, tets0) = generate_kuhn_mesh(n_grid);
+    for i in 0..n_tot {
+        pos0[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+    }
+    let u_scale = a_init / KMS_PER_MPCGYR;
+    let vel0: Vec<[f64; 3]> = (0..n_tot)
+        .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+        .collect();
+
+    let configs: [(&str, VirialLatchMode, ReversibleLatchParams); 6] = [
+        (
+            "irreversible",
+            VirialLatchMode::Irreversible,
+            ReversibleLatchParams::default(),
+        ),
+        (
+            "zero_hysteresis",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.01,
+                rgyr_latch_ratio: 0.95,
+                rgyr_unlatch_ratio: 0.95,
+                fold_latch_max: 0.45,
+                fold_unlatch_max: 0.45,
+                virial_q_unlatch: 1.75,
+            },
+        ),
+        (
+            "calibrated_default",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams::default(),
+        ),
+        (
+            "tighter_deadband",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.10,
+                rgyr_latch_ratio: 0.97,
+                rgyr_unlatch_ratio: 1.03,
+                fold_latch_max: 0.45,
+                fold_unlatch_max: 0.42,
+                virial_q_unlatch: 1.90,
+            },
+        ),
+        (
+            "wider_deadband",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.22,
+                rgyr_latch_ratio: 0.92,
+                rgyr_unlatch_ratio: 1.08,
+                fold_latch_max: 0.50,
+                fold_unlatch_max: 0.35,
+                virial_q_unlatch: 2.20,
+            },
+        ),
+        (
+            "strict_energy",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.20,
+                rgyr_latch_ratio: 0.95,
+                rgyr_unlatch_ratio: 1.10,
+                fold_latch_max: 0.45,
+                fold_unlatch_max: 0.38,
+                virial_q_unlatch: 2.50,
+            },
+        ),
+    ];
+
+    let box_vol = box_size.powi(3);
+    let r_gyr_refs: Vec<f64> = (0..n_basins)
+        .map(|k| {
+            let rg = ws_bmesh.r_gyr_lagrangian[k];
+            if rg > 0.0 {
+                rg
+            } else {
+                let r_lag = (3.0 * ws_bmesh.w_lagrangian[k] * box_vol / (4.0 * PI))
+                    .cbrt()
+                    .max(1e-12);
+                (0.6_f64).sqrt() * r_lag
+            }
+        })
+        .collect();
+
+    let mut entries = Vec::with_capacity(configs.len());
+
+    for &(name, mode, params) in &configs {
+        let mut tr = DomainTracker::new_with_spatial_weights(
+            name.to_string(),
+            0,
+            ws_bmesh.clone(),
+            &ws_inputs,
+            Some(&ws_w_spatial),
+            a_init,
+            h0,
+            box_size,
+        );
+        tr.virial_latch_mode = mode;
+        tr.virial_latch_params = params;
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos0.clone(),
+            vel0.clone(),
+            tets0.clone(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::Backreaction,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.recompute_forces();
+
+        let mut last_unlatch_step = vec![0usize; n_basins];
+        let mut ever_unlatched = vec![false; n_basins];
+        let mut chatter_events = 0usize;
+        let mut final_b_states = Vec::new();
+        let mut step = 0usize;
+
+        while sim.a_d < a_end && step < 300 {
+            step += 1;
+            let diag = sim.step(None);
+            let h_box = sim.hubble_inv_gyr();
+            let coord_vel = sim.coordinate_velocities_supercomoving();
+            let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                &sim.pos,
+                &coord_vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                diag.a_d,
+                h_box,
+                sim.h0_inv_gyr,
+                sim.omega_m,
+            );
+            let prev_vir = tr.is_virialised.clone();
+            let t_start = tr.prev_t_gyr;
+            let use_v = prepare_virial_and_triggers(
+                &mut tr,
+                Some(&b_states),
+                t_start,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+            );
+
+            for k in 0..n_basins {
+                if prev_vir[k] && !tr.is_virialised[k] {
+                    ever_unlatched[k] = true;
+                    last_unlatch_step[k] = step;
+                } else if !prev_vir[k]
+                    && tr.is_virialised[k]
+                    && last_unlatch_step[k] > 0
+                    && step.saturating_sub(last_unlatch_step[k]) <= 3
+                {
+                    chatter_events += 1;
+                }
+            }
+
+            let q_pred = preview_backreaction_q_from_prepared(
+                &tr,
+                Some(&b_states),
+                &use_v,
+                t_start,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                BackreactionEstimator::Total,
+            );
+            let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+            let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+            commit_tracker_step(
+                &mut tr,
+                Some(&b_states),
+                &use_v,
+                "Phase2_TetPM",
+                step,
+                t_start,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds,
+                diag.a_d,
+                h_r,
+                DomainEvolutionMode::TetpmDirect,
+                diag.max_velocity_kms,
+                0,
+                0,
+                diag.inverted_tets,
+            );
+            let rec = tr.history.last().unwrap();
+            sim.refine_backreaction_step(rec.q_total_gyr2);
+            final_b_states = b_states;
+        }
+
+        // Count false-positive halo unlatches: basins unlatched during the run that end up
+        // genuinely collapsed & gravitationally bound (r_gyr < 0.80 r_lag && 2K/|W| < 1.5).
+        let mut fp_halo_unlatches = 0usize;
+        for k in 0..n_basins {
+            if ever_unlatched[k] && k < final_b_states.len() {
+                let st = &final_b_states[k];
+                let r_ratio = st.r_gyr_comoving / r_gyr_refs[k];
+                if r_ratio < 0.80
+                    && st.potential_energy_spec < 0.0
+                    && st.virial_ratio_2k_w < 1.5
+                {
+                    fp_halo_unlatches += 1;
+                }
+            }
+        }
+
+        let n_hist = tr.history.len();
+        let mut integ_errs: Vec<f64> = Vec::with_capacity(n_hist);
+        for i in 1..n_hist.saturating_sub(1) {
+            let r_prev = &tr.history[i - 1];
+            let r_curr = &tr.history[i];
+            let r_next = &tr.history[i + 1];
+            let dt = r_next.t_gyr - r_prev.t_gyr;
+            if dt <= 1e-12 {
+                continue;
+            }
+            let h_prev = r_prev.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let h_curr = r_curr.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let h_next = r_next.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let q_prev = -6.0 * h_prev * h_prev * r_prev.om_q_eff;
+            let q_next = -6.0 * h_next * h_next * r_next.om_q_eff;
+            let rc_prev = -6.0 * h_prev * h_prev * r_prev.om_r_eff;
+            let rc_next = -6.0 * h_next * h_next * r_next.om_r_eff;
+            let d_a6q = (r_next.a_eff.powi(6) * q_next - r_prev.a_eff.powi(6) * q_prev) / dt;
+            let d_a2r = (r_next.a_eff.powi(2) * rc_next - r_prev.a_eff.powi(2) * rc_prev) / dt;
+            let lhs = (d_a6q + r_curr.a_eff.powi(4) * d_a2r).abs();
+            let norm = (6.0 * r_curr.a_eff.powi(6) * h_curr.powi(3)).max(1e-30);
+            let val = 100.0 * lhs / norm;
+            if val.is_finite() {
+                integ_errs.push(val);
+            }
+        }
+        integ_errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let i_med_pct = if integ_errs.is_empty() {
+            0.0
+        } else {
+            integ_errs[integ_errs.len() / 2]
+        };
+        let i_max_pct = integ_errs.last().copied().unwrap_or(0.0);
+        let last = tr.history.last().unwrap();
+
+        entries.push(LatchSweepEntry {
+            name: name.to_string(),
+            n_basins,
+            final_virialized: tr.is_virialised.iter().filter(|&&v| v).count(),
+            unlatch_total: tr.virial_unlatch_count,
+            chatter_events,
+            fp_halo_unlatches,
+            i_med_pct,
+            i_max_pct,
+            a_d_final: last.a_eff,
+            h_d_final: last.h_eff_kmsmpc,
+            om_r_final: last.om_r_eff,
+            om_q_final: last.om_q_eff,
+            rel_dh_vs_default_pct: 0.0,
+        });
+    }
+
+    let h_default = entries
+        .iter()
+        .find(|e| e.name == "calibrated_default")
+        .map(|e| e.h_d_final)
+        .unwrap_or(1.0);
+    for e in &mut entries {
+        e.rel_dh_vs_default_pct = 100.0 * (e.h_d_final - h_default).abs() / h_default.max(1e-12);
+    }
+    entries
+}
+
+/// Part E: Direct hysteresis anti-chatter stress test on an oscillating caustic-margin boundary.
+/// Feeds a 40-step noisy oscillation crossing the exact single-threshold fold/gyration boundary
+/// (`folded_area_frac` oscillating in `[0.41, 0.46]`, `r_gyr / r_gyr_0` in `[0.97, 1.03]`,
+/// `2K/|W|` in `[1.80, 2.05]`), contrasting `zero_hysteresis` vs `calibrated_default`.
+fn bench13_part_e_hysteresis_chatter_stress() -> LatchChatterStressResult {
+    let n_grid = 8usize;
+    let box_size = 32.0_f64;
+    let box_vol = box_size.powi(3);
+    let a_init = 0.05_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let bmesh = LagrangianBoundaryMesh::from_cubic_partition(n_grid, box_size, 2, &[0.02; 8]);
+    let dom_inputs: Vec<DomainInput> = (0..8)
+        .map(|_| DomainInput {
+            w_lagrangian: 0.125,
+            i_av: 0.02,
+            ii_av: 0.0,
+            iii_av: 0.0,
+            sigma_v_kms: 0.0,
+            l_eff_mpc: 16.0,
+        })
+        .collect();
+
+    let run_osc = |params: ReversibleLatchParams| -> (usize, usize) {
+        let mut tr = DomainTracker::new(
+            "chatter".to_string(),
+            2,
+            bmesh.clone(),
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        tr.virial_latch_mode = VirialLatchMode::ReversibleRiemannianDispersion;
+        tr.virial_latch_params = params;
+        tr.is_virialised[0] = true;
+
+        let v_lag = 0.125 * box_vol;
+        let r_gyr0 = tr.boundary_mesh.r_gyr_lagrangian[0];
+        let mut transitions = 0usize;
+        let mut chatter_events = 0usize;
+        let mut last_unlatch_step = 0usize;
+
+        for step in 1..=40usize {
+            let mut b_states = vec![crate::boundary::BasinBoundaryState::default(); 8];
+            let hi = step % 2 == 0;
+            for (k, st) in b_states.iter_mut().enumerate() {
+                st.volume = v_lag;
+                st.v_raw_signed = v_lag;
+                st.r_gyr_comoving = r_gyr0;
+                st.i_av = 0.05;
+                if k == 0 {
+                    // Oscillate directly across the folding (0.45) and gyration/energy margin
+                    st.volume = 0.35 * v_lag;
+                    st.v_raw_signed = 0.35 * v_lag;
+                    st.r_gyr_comoving = if hi { 1.03 * r_gyr0 } else { 0.97 * r_gyr0 };
+                    st.folded_area_frac = if hi { 0.41 } else { 0.46 };
+                    st.potential_energy_spec = -10.0;
+                    st.kinetic_energy_spec = if hi { 10.5 } else { 9.0 };
+                    st.virial_ratio_2k_w = if hi { 2.10 } else { 1.80 };
+                    st.phi_well_depth = -10.0;
+                    st.i_av = 0.2;
+                }
+            }
+            let prev = tr.is_virialised[0];
+            let t0 = 1.0 + 0.1 * (step as f64);
+            let use_v = prepare_virial_and_triggers(
+                &mut tr,
+                Some(&b_states),
+                t0,
+                t0 + 0.1,
+                0.5,
+                h0,
+                DomainEvolutionMode::TetpmDirect,
+            );
+            // Mirror `commit_tracker_step`: latching persists onto `tr.is_virialised`.
+            tr.is_virialised[0] = use_v[0];
+            let now = tr.is_virialised[0];
+            if now != prev {
+                transitions += 1;
+                if prev && !now {
+                    last_unlatch_step = step;
+                } else if !prev && now && last_unlatch_step > 0 && step - last_unlatch_step <= 3 {
+                    chatter_events += 1;
+                }
+            }
+        }
+        (transitions, chatter_events)
+    };
+
+    let (zero_t, zero_c) = run_osc(ReversibleLatchParams {
+        v_unlatch_frac: 0.01,
+        rgyr_latch_ratio: 0.95,
+        rgyr_unlatch_ratio: 0.95,
+        fold_latch_max: 0.45,
+        fold_unlatch_max: 0.45,
+        virial_q_unlatch: 1.75,
+    });
+    let (cal_t, cal_c) = run_osc(ReversibleLatchParams::default());
+
+    LatchChatterStressResult {
+        zero_hyst_transitions: zero_t,
+        calibrated_transitions: cal_t,
+        zero_hyst_chatter_events: zero_c,
+        calibrated_chatter_events: cal_c,
+    }
+}
+
+/// Runs Benchmark 13: Physical validation and calibration robustness audit for Stage 9 Task 9.2
+/// (`--reversible-virial-latch`).
+pub fn run_benchmark_virial_latch_calibration(
+    out_dir: &Path,
+    n_grid: usize,
+) -> VirialLatchCalibrationResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 13: Reversible Virial-Latch Calibration ({}^3)  ", n_grid);
+    println!("------------------------------------------------------------");
+
+    let halo_bounce = bench13_part_a_bound_halo_bounce(n_grid);
+    println!(
+        "  [Part A: Bound Halo Bounce] latched_step={} | unlatches={} | final_vir={} | max_rgyr_post={:.3} | max_2K/|W|_post={:.3} | max_da_vs_irrev={:.2e}",
+        halo_bounce.latched_step,
+        halo_bounce.unlatch_count,
+        halo_bounce.final_virialized,
+        halo_bounce.max_rgyr_post_latch,
+        halo_bounce.max_2k_w_post_latch,
+        halo_bounce.max_a_diff_vs_irrev
+    );
+
+    let void_graze = bench13_part_b_ltb_void_wall_graze(n_grid);
+    println!(
+        "  [Part B: LTB Void Wall-Graze] a_exact={:.4} | mild_brush err: irrev={:.2}% vs rev={:.2}% (rev_latched={}) | severe_pinch err: irrev={:.2}% vs rev={:.2}% (unlatches={}, final_vir={})",
+        void_graze.a_exact_final,
+        void_graze.err_irrev_mild_pct,
+        void_graze.err_rev_mild_pct,
+        void_graze.rev_mild_latched,
+        void_graze.err_irrev_pinch_pct,
+        void_graze.err_rev_pinch_pct,
+        void_graze.rev_pinch_unlatch_count,
+        void_graze.rev_pinch_final_virialized
+    );
+
+    let void_in_cloud = bench13_part_c_void_in_cloud(n_grid);
+    println!(
+        "  [Part C: Void-in-Cloud Crush] peak_rgyr_early={:.3} -> min_rgyr_late={:.3} | latched_step={} | post_crush_unlatches={} | final_vir={} | final_2K/|W|={:.3}",
+        void_in_cloud.peak_rgyr_early,
+        void_in_cloud.min_rgyr_late,
+        void_in_cloud.latched_step,
+        void_in_cloud.post_crush_unlatches,
+        void_in_cloud.final_virialized,
+        void_in_cloud.final_2k_w
+    );
+
+    let sweep = bench13_part_d_multibasin_sensitivity_sweep(n_grid);
+    let csv_path = out_dir.join("bench13_virial_latch_sweep.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("Failed to create bench13 CSV"));
+    writeln!(
+        w,
+        "config,n_basins,final_vir,unlatch_total,chatter_events,fp_halo_unlatches,i_med_pct,i_max_pct,a_d_final,h_d_final,om_r_final,om_q_final,rel_dh_vs_default_pct"
+    )
+    .unwrap();
+    println!("  [Part D: 3D Multi-Basin Calibration Sensitivity Sweep]");
+    for e in &sweep {
+        println!(
+            "    {:18} | basins={:2} vir={:2} | unlatch={:2} chatter={:2} fp_halo={} | i_med={:.3}% i_max={:.3}% | H_D={:.2} (dH={:.3}%) OmR={:+.4}",
+            e.name,
+            e.n_basins,
+            e.final_virialized,
+            e.unlatch_total,
+            e.chatter_events,
+            e.fp_halo_unlatches,
+            e.i_med_pct,
+            e.i_max_pct,
+            e.h_d_final,
+            e.rel_dh_vs_default_pct,
+            e.om_r_final
+        );
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
+            e.name,
+            e.n_basins,
+            e.final_virialized,
+            e.unlatch_total,
+            e.chatter_events,
+            e.fp_halo_unlatches,
+            e.i_med_pct,
+            e.i_max_pct,
+            e.a_d_final,
+            e.h_d_final,
+            e.om_r_final,
+            e.om_q_final,
+            e.rel_dh_vs_default_pct
+        )
+        .unwrap();
+    }
+
+    let chatter_stress = bench13_part_e_hysteresis_chatter_stress();
+    println!(
+        "  [Part E: Hysteresis Chatter Stress] zero_hyst: transitions={} chatter={} | calibrated_default: transitions={} chatter={}",
+        chatter_stress.zero_hyst_transitions,
+        chatter_stress.zero_hyst_chatter_events,
+        chatter_stress.calibrated_transitions,
+        chatter_stress.calibrated_chatter_events
+    );
+
+    let json_path = out_dir.join("bench13_virial_latch_summary.json");
+    let mut wj = BufWriter::new(File::create(&json_path).expect("Failed to create bench13 JSON"));
+    writeln!(wj, "{{").unwrap();
+    writeln!(wj, "  \"n_grid\": {},", n_grid).unwrap();
+    writeln!(
+        wj,
+        "  \"part_a_bound_halo_bounce\": {{\"latched_step\": {}, \"unlatch_count\": {}, \"final_virialized\": {}, \"max_rgyr_post_latch\": {:.6}, \"max_2k_w_post_latch\": {:.6}, \"max_a_diff_vs_irrev\": {:.6e}}},",
+        halo_bounce.latched_step,
+        halo_bounce.unlatch_count,
+        halo_bounce.final_virialized,
+        halo_bounce.max_rgyr_post_latch,
+        halo_bounce.max_2k_w_post_latch,
+        halo_bounce.max_a_diff_vs_irrev
+    )
+    .unwrap();
+    writeln!(
+        wj,
+        "  \"part_b_ltb_void_wall_graze\": {{\"a_exact_final\": {:.6}, \"err_irrev_mild_pct\": {:.4}, \"err_rev_mild_pct\": {:.4}, \"rev_mild_latched\": {}, \"err_irrev_pinch_pct\": {:.4}, \"err_rev_pinch_pct\": {:.4}, \"rev_pinch_unlatch_count\": {}, \"rev_pinch_final_virialized\": {}}},",
+        void_graze.a_exact_final,
+        void_graze.err_irrev_mild_pct,
+        void_graze.err_rev_mild_pct,
+        void_graze.rev_mild_latched,
+        void_graze.err_irrev_pinch_pct,
+        void_graze.err_rev_pinch_pct,
+        void_graze.rev_pinch_unlatch_count,
+        void_graze.rev_pinch_final_virialized
+    )
+    .unwrap();
+    writeln!(
+        wj,
+        "  \"part_c_void_in_cloud\": {{\"peak_rgyr_early\": {:.6}, \"min_rgyr_late\": {:.6}, \"latched_step\": {}, \"post_crush_unlatches\": {}, \"final_virialized\": {}, \"final_2k_w\": {:.6}}},",
+        void_in_cloud.peak_rgyr_early,
+        void_in_cloud.min_rgyr_late,
+        void_in_cloud.latched_step,
+        void_in_cloud.post_crush_unlatches,
+        void_in_cloud.final_virialized,
+        void_in_cloud.final_2k_w
+    )
+    .unwrap();
+    writeln!(
+        wj,
+        "  \"part_e_hysteresis_chatter\": {{\"zero_hyst_transitions\": {}, \"zero_hyst_chatter\": {}, \"calibrated_transitions\": {}, \"calibrated_chatter\": {}}},",
+        chatter_stress.zero_hyst_transitions,
+        chatter_stress.zero_hyst_chatter_events,
+        chatter_stress.calibrated_transitions,
+        chatter_stress.calibrated_chatter_events
+    )
+    .unwrap();
+    writeln!(wj, "  \"part_d_sweep_csv\": \"bench13_virial_latch_sweep.csv\"").unwrap();
+    writeln!(wj, "}}").unwrap();
+
+    VirialLatchCalibrationResults {
+        halo_bounce,
+        void_graze,
+        void_in_cloud,
+        sweep,
+        chatter_stress,
+    }
+}
+
 #[cfg(test)]
 mod analytic_tests {
     use super::*;
@@ -4187,5 +5605,118 @@ mod analytic_tests {
             r_ltb_exact_gyr2,
             100.0 * rel_ltb_r
         );
+    }
+
+    #[test]
+    fn test_bench13_reversible_virial_latch_calibration_physics() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench13");
+        let res = run_benchmark_virial_latch_calibration(&dir, 16);
+
+        // Part A: Genuine collapsing & bouncing bound halo must latch and NEVER falsely unlatch.
+        assert!(
+            res.halo_bounce.latched_step > 0 && res.halo_bounce.final_virialized,
+            "Part A: bound LTB overdensity failed to latch into virial branch"
+        );
+        assert_eq!(
+            res.halo_bounce.unlatch_count, 0,
+            "Part A: bound halo falsely unlatched during multi-stream core bounce!"
+        );
+        assert!(
+            res.halo_bounce.max_a_diff_vs_irrev < 1e-12,
+            "Part A: reversible latch perturbed bound halo evolution: max_da={:.3e}",
+            res.halo_bounce.max_a_diff_vs_irrev
+        );
+
+        // Part B: Expanding LTB void grazed by a wall must resist mild-brush false latching,
+        // unlatch cleanly after a severe transient pinch, and track exact analytical LTB far better
+        // than the legacy irreversible latch.
+        assert!(
+            !res.void_graze.rev_mild_latched,
+            "Part B: mild wall brush falsely latched expanding LTB void under reversible mode"
+        );
+        assert!(
+            res.void_graze.err_rev_mild_pct < 7.0
+                && (res.void_graze.a_rev_mild_final - res.void_graze.a_rev_pinch_final).abs()
+                    / res.void_graze.a_rev_mild_final
+                    < 1e-3,
+            "Part B: reversible mild-brush void drifted from exact LTB: {:.2}%",
+            res.void_graze.err_rev_mild_pct
+        );
+        assert!(
+            res.void_graze.err_irrev_mild_pct > 20.0,
+            "Part B: expected irreversible latch to trap wall-brushed void (got {:.2}%)",
+            res.void_graze.err_irrev_mild_pct
+        );
+        assert!(
+            res.void_graze.rev_pinch_unlatch_count >= 1 && !res.void_graze.rev_pinch_final_virialized,
+            "Part B: severely pinched LTB void failed to unlatch once expansion resumed"
+        );
+        assert!(
+            res.void_graze.err_rev_pinch_pct < 7.0
+                && res.void_graze.err_rev_pinch_pct < 0.15 * res.void_graze.err_irrev_pinch_pct,
+            "Part B: reversible pinch recovery failed to match exact LTB: rev={:.2}% vs irrev={:.2}%",
+            res.void_graze.err_rev_pinch_pct,
+            res.void_graze.err_irrev_pinch_pct
+        );
+
+        // Part C: Void-in-cloud pocket starts expanding (r_gyr > r_lag) then gets gravitationally
+        // crushed by its enclosing overdense cloud -> must latch and remain virialized.
+        assert!(
+            res.void_in_cloud.peak_rgyr_early > 1.0,
+            "Part C: void-in-cloud pocket should initially expand (peak_rgyr_early={:.3})",
+            res.void_in_cloud.peak_rgyr_early
+        );
+        assert!(
+            res.void_in_cloud.latched_step > 0 && res.void_in_cloud.final_virialized,
+            "Part C: crushed void-in-cloud failed to remain virialized (min_rgyr={:.3})",
+            res.void_in_cloud.min_rgyr_late
+        );
+        assert_eq!(
+            res.void_in_cloud.post_crush_unlatches, 0,
+            "Part C: crushed void-in-cloud falsely unlatched after gravitational crushing"
+        );
+
+        // Part D: Multi-basin nonlinear sensitivity sweep -> calibrated default has 0 FP halo
+        // unlatches and perturbed deadbands keep global H_D invariant to < 1%.
+        let def = res
+            .sweep
+            .iter()
+            .find(|e| e.name == "calibrated_default")
+            .expect("calibrated_default missing");
+        assert_eq!(
+            def.fp_halo_unlatches, 0,
+            "Part D: calibrated_default produced false-positive halo unlatches"
+        );
+        for name in ["tighter_deadband", "wider_deadband", "strict_energy"] {
+            let entry = res
+                .sweep
+                .iter()
+                .find(|e| e.name == name)
+                .expect("sweep entry missing");
+            assert!(
+                entry.rel_dh_vs_default_pct < 1.0,
+                "Part D: global H_D overly sensitive to threshold perturbation '{}': dH={:.3}%",
+                name,
+                entry.rel_dh_vs_default_pct
+            );
+            assert_eq!(
+                entry.fp_halo_unlatches, 0,
+                "Part D: perturbed config '{}' produced FP halo unlatches",
+                name
+            );
+        }
+
+        // Part E: Direct hysteresis chatter stress test: zero_hysteresis chatters violently on
+        // boundary oscillations while calibrated_default suppresses chatter completely.
+        assert!(
+            res.chatter_stress.zero_hyst_chatter_events >= 10,
+            "Part E: expected zero_hysteresis to chatter heavily (got {})",
+            res.chatter_stress.zero_hyst_chatter_events
+        );
+        assert_eq!(
+            res.chatter_stress.calibrated_chatter_events, 0,
+            "Part E: calibrated_default must completely eliminate hysteresis chatter"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
