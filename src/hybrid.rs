@@ -6100,14 +6100,34 @@ mod tests {
                 for iz in 0..ng {
                     let z = (iz as f64) * dx;
                     let idx = crate::poisson::idx3d(ix, iy, iz, ng);
-                    pos.push([x, y, z]);
-                    let rx = x - center[0];
-                    let ry = y - center[1];
-                    let rz = z - center[2];
-                    let r2 = rx * rx + ry * ry + rz * rz + 0.25 * dx * dx;
-                    // Strong attractive halo potential well centered on host basin 0 (phi_0 < phi_face < phi_1)
+                    // Physically contract overdense halo basins 0 & 1 around the host potential
+                    // center (factor 0.35 -> Delta_eff ~ 23 > Delta_ta = 5.55, matching rho_ratio=50)
+                    // Physically contract vertices of the overdense halo pair (basins 0 & 1,
+                    // including their shared & outer boundary nodes) around the host center
+                    // (factor 0.35 -> Delta_eff ~ 23 > Delta_ta = 5.55, matching rho_ratio=50).
+                    let in_halo_hull = (2..=6).contains(&ix)
+                        && (3..=5).contains(&iy)
+                        && (3..=5).contains(&iz);
+                    let (px, py, pz) = if in_halo_hull {
+                        (
+                            center[0] + 0.35 * (x - center[0]),
+                            center[1] + 0.35 * (y - center[1]),
+                            center[2] + 0.35 * (z - center[2]),
+                        )
+                    } else {
+                        (x, y, z)
+                    };
+                    pos.push([px, py, pz]);
+                    let gx = x - center[0];
+                    let gy = y - center[1];
+                    let gz = z - center[2];
+                    let r2_grid = gx * gx + gy * gy + gz * gz + 0.25 * dx * dx;
+                    let rx = px - center[0];
+                    let ry = py - center[1];
+                    let rz = pz - center[2];
+                    // Strong attractive halo potential well on Eulerian grid centered on host basin 0
                     let k_well = 5.0 * h_box * h_box * a_box * a_box;
-                    phi_grid[idx] = -k_well * 6.0 / r2.sqrt();
+                    phi_grid[idx] = -k_well * 6.0 / r2_grid.sqrt();
                     forces[idx] = [-k_well * rx, -k_well * ry, -k_well * rz];
                     // Over-cancel Hubble expansion inside basins 0 & 1 so satellite 1 infalls into host 0 (2K/|W| << 1)
                     if bmesh_e2e.vertex_basin_id[idx] < 2 {

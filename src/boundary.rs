@@ -1455,9 +1455,19 @@ impl LagrangianBoundaryMesh {
             x
         }
 
-        let max_sep_sq = (0.25 * l) * (0.25 * l);
-        let max_rgyr_sq = (0.22 * l) * (0.22 * l);
+        // Physical, box-size-independent Gunn-Gott (1972) / B&C08 turnaround compactness
+        // threshold: a merged multi-stream domain C = A U B must enclose an effective
+        // spherical Eulerian overdensity Delta_eff = (r_gyr_sph_lag / r_gyr_eul)^3 >= Delta_ta,
+        // where Delta_ta = 9*pi^2 / 16 = 5.55165 (zero free parameters, independent of L_box).
+        // Combined with true pairwise mutual gravitational binding (no internal-well subsidy),
+        // this prevents unphysical 1D filament percolation without any box-fraction volume cap.
+        const DELTA_TURNAROUND_EDS: f64 = 9.0 * std::f64::consts::PI * std::f64::consts::PI / 16.0;
+        let compact_ratio_sq_max = DELTA_TURNAROUND_EDS.powf(-2.0 / 3.0); // ~0.3191
+        let box_vol = l * l * l;
+        // Pure periodic-torus wraparound guard so min_image_vec remains unambiguous (never active for physical halos).
+        let max_sep_sq = (0.40 * l) * (0.40 * l);
         let q_bound_cap = q_merge_max.min(2.0);
+        let _ = max_cluster_w_lag; // deprecated box-fraction cap replaced by physical turnaround compactness
         let mut n_merges = 0usize;
 
         for edge in candidates {
@@ -1469,7 +1479,7 @@ impl LagrangianBoundaryMesh {
             let ma = moments[ra];
             let mb = moments[rb];
             let m_c = ma.w_lag + mb.w_lag;
-            if m_c <= 0.0 || m_c > max_cluster_w_lag {
+            if m_c <= 0.0 || m_c >= 0.99 {
                 continue;
             }
             let dx = min_image_vec(mb.x_cm, ma.x_cm, l, inv_l);
@@ -1482,7 +1492,12 @@ impl LagrangianBoundaryMesh {
             let mu = frac_a * frac_b;
 
             let r_gyr_sq_c = frac_a * ma.r_gyr_sq + frac_b * mb.r_gyr_sq + mu * dx2;
-            if r_gyr_sq_c > max_rgyr_sq {
+            // Physical Lagrangian volume V_lag_C = m_C * L_box^3 is independent of L_box;
+            // equivalent uniform-sphere gyration radius squared is (3/5) * (3*V_lag_C / (4*pi))^(2/3).
+            let v_lag_c = m_c * box_vol;
+            let r_eq_lag_c = (3.0 * v_lag_c / (4.0 * std::f64::consts::PI)).cbrt();
+            let r_gyr_sph_lag_sq_c = 0.6 * r_eq_lag_c * r_eq_lag_c;
+            if r_gyr_sq_c > compact_ratio_sq_max * r_gyr_sph_lag_sq_c {
                 continue;
             }
 
@@ -1491,15 +1506,25 @@ impl LagrangianBoundaryMesh {
                 h_a * dx[1] + (ma.u_cm[1] - mb.u_cm[1]) / a_safe,
                 h_a * dx[2] + (ma.u_cm[2] - mb.u_cm[2]) / a_safe,
             ];
-            let k_c = frac_a * ma.k_spec + frac_b * mb.k_spec + 0.5 * mu * dot(v_rel, v_rel);
+            let k_pair = 0.5 * mu * dot(v_rel, v_rel);
             let dg = [
                 ma.g_cm[0] - mb.g_cm[0],
                 ma.g_cm[1] - mb.g_cm[1],
                 ma.g_cm[2] - mb.g_cm[2],
             ];
             let w_pair = mu * (dot(dx, dg) / a2 - 0.5 * h02_om_inv_a * dx2);
-            let w_c = frac_a * ma.w_spec + frac_b * mb.w_spec + w_pair;
+            // Pairwise mutual gravitational binding: K_pair + W_pair <= 0 (i.e. 2*K_pair/|W_pair| <= q_bound_cap).
+            // Prevents deeply virialized internal wells (W_a, W_b) from subsidizing unbound filament bridges.
+            if w_pair >= -1e-24 {
+                continue;
+            }
+            let q_pair = 2.0 * k_pair / (-w_pair);
+            if q_pair > q_bound_cap {
+                continue;
+            }
 
+            let k_c = frac_a * ma.k_spec + frac_b * mb.k_spec + k_pair;
+            let w_c = frac_a * ma.w_spec + frac_b * mb.w_spec + w_pair;
             if w_c >= -1e-24 {
                 continue;
             }
@@ -2284,5 +2309,131 @@ mod tests {
             20,
             "BoundaryFace must stay 20 bytes (compact u32 indices) for 512^3 memory efficiency"
         );
+    }
+
+    #[test]
+    fn test_hierarchical_merge_physical_compactness_no_subsidy_and_no_box_cap() {
+        let ng = 8usize;
+        let l = 16.0_f64;
+        let nt = ng * ng * ng;
+        let dx = l / (ng as f64);
+        let h0 = 0.0385_f64;
+        let a_box = 0.6_f64;
+        let h_box = h0 / a_box.powf(1.5);
+        let poisson = PoissonSolver3D::new(
+            ng,
+            l,
+            crate::poisson::GravityUnits::Cosmological {
+                h0_inv_gyr: h0,
+                omega_m: 1.0,
+            },
+        );
+
+        // Two adjacent 2x2x4 blocks (16 cells each -> m_c = 32/512 = 0.0625 > legacy 0.05 cap!)
+        let mut c_bid = vec![2usize; nt];
+        let mut cnt = [0usize; 3];
+        for ix in 0..ng {
+            for iy in 0..ng {
+                for iz in 0..ng {
+                    let idx = idx3d(ix, iy, iz, ng);
+                    let b = if (2..4).contains(&ix) && (2..6).contains(&iy) && (3..5).contains(&iz) {
+                        0
+                    } else if (4..6).contains(&ix) && (2..6).contains(&iy) && (3..5).contains(&iz) {
+                        1
+                    } else {
+                        2
+                    };
+                    c_bid[idx] = b;
+                    cnt[b] += 1;
+                }
+            }
+        }
+        let w_lag: Vec<f64> = cnt.iter().map(|&c| (c as f64) / (nt as f64)).collect();
+        assert!(w_lag[0] + w_lag[1] > 0.06, "Combined mass exceeds legacy 5% cap");
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            ng,
+            l,
+            3,
+            c_bid,
+            w_lag,
+            vec![false, false, true],
+        );
+        let center = [3.0 * dx, 4.0 * dx, 4.0 * dx];
+        let k_well = 5.0 * h_box * h_box * a_box * a_box;
+        let build_state = |shrink: f64, kick_unbound: bool| {
+            let mut pos = Vec::with_capacity(nt);
+            let mut vel = vec![[0.0_f64; 3]; nt];
+            let mut forces = vec![[0.0_f64; 3]; nt];
+            let mut phi_grid = vec![0.0_f64; nt];
+            for ix in 0..ng {
+                let x = (ix as f64) * dx;
+                for iy in 0..ng {
+                    let y = (iy as f64) * dx;
+                    for iz in 0..ng {
+                        let z = (iz as f64) * dx;
+                        let idx = idx3d(ix, iy, iz, ng);
+                        let in_hull = (2..=6).contains(&ix) && (2..=6).contains(&iy) && (3..=5).contains(&iz);
+                        let (px, py, pz) = if in_hull {
+                            (
+                                center[0] + shrink * (x - center[0]),
+                                center[1] + shrink * (y - center[1]),
+                                center[2] + shrink * (z - center[2]),
+                            )
+                        } else {
+                            (x, y, z)
+                        };
+                        pos.push([px, py, pz]);
+                        let gx = x - center[0];
+                        let gy = y - center[1];
+                        let gz = z - center[2];
+                        let r2_g = gx * gx + gy * gy + gz * gz + 0.25 * dx * dx;
+                        phi_grid[idx] = -k_well * 8.0 / r2_g.sqrt();
+                        let rx = px - center[0];
+                        let ry = py - center[1];
+                        let rz = pz - center[2];
+                        forces[idx] = [-k_well * rx, -k_well * ry, -k_well * rz];
+                        let bid = bmesh.vertex_basin_id[idx];
+                        if bid < 2 {
+                            if kick_unbound {
+                                // Fast opposite relative velocity so K_pair + W_pair > 0 (unbound!)
+                                // even though internal wells are deeply bound.
+                                let sign = if bid == 0 { -1.0 } else { 1.0 };
+                                vel[idx] = [sign * 20.0 * h_box * a_box * a_box * dx, 0.0, 0.0];
+                            } else {
+                                vel[idx] = [
+                                    -1.2 * h_box * a_box * a_box * rx,
+                                    -1.2 * h_box * a_box * a_box * ry,
+                                    -1.2 * h_box * a_box * a_box * rz,
+                                ];
+                            }
+                        }
+                    }
+                }
+            }
+            (pos, vel, forces, phi_grid)
+        };
+
+        let eligible = [true, true, false];
+
+        // Case A: Compact (shrink=0.35 -> Delta_eff > Delta_ta) & mutually bound with m_c=6.25% > 5% -> MUST MERGE
+        let (pos_a, vel_a, f_a, phi_a) = build_state(0.35, false);
+        let res_a = bmesh.compute_hierarchical_merge_map(
+            &pos_a, &vel_a, &f_a, &phi_a, &poisson, a_box, h_box, h0, 1.0, &eligible, 2.0, 0.05,
+        );
+        assert!(res_a.is_some(), "Compact mutually bound pair with m_c=6.25% must merge without legacy 5% cap");
+
+        // Case B: Uncontracted/extended filament (shrink=1.0 -> Delta_eff < Delta_ta) -> MUST NOT MERGE
+        let (pos_b, vel_b, f_b, phi_b) = build_state(1.0, false);
+        let res_b = bmesh.compute_hierarchical_merge_map(
+            &pos_b, &vel_b, &f_b, &phi_b, &poisson, a_box, h_box, h0, 1.0, &eligible, 2.0, 0.05,
+        );
+        assert!(res_b.is_none(), "Uncompact filamentary pair below Gunn-Gott turnaround overdensity must not merge");
+
+        // Case C: Compact but mutually unbound pair (K_pair + W_pair > 0) -> MUST NOT MERGE (no internal-well subsidy)
+        let (pos_c, vel_c, f_c, phi_c) = build_state(0.35, true);
+        let res_c = bmesh.compute_hierarchical_merge_map(
+            &pos_c, &vel_c, &f_c, &phi_c, &poisson, a_box, h_box, h0, 1.0, &eligible, 2.0, 0.05,
+        );
+        assert!(res_c.is_none(), "Mutually unbound pair must not merge via internal-well subsidy");
     }
 }
