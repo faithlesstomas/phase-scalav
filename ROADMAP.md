@@ -152,5 +152,59 @@ In `v0.10.2`, `TetPM` evolves the 6D phase-space sheet on a flat Euclidean perio
 - [x] **9.5 Conformal-Flatness Geodesic Kick–Drift Coupling (`src/integrator.rs`)**:
   - Incorporate the conservative conformal metric factor $\psi^{-4}$ and metric-gradient terms consistently into the symplectic Kick–Drift–Kick particle integrator (following the CFC / post-Newtonian relativistic $N$-body formalism rather than ad-hoc Poisson curvature terms), and evaluate discrete Buchert–Carfora (2002/2003) volume-matching / Ricci-flow dressing diagnostics on domain boundaries.
 - [x] **9.6 Stokes-Preserving Late-Time Hierarchical Domain Merging (`src/boundary.rs`, `src/watershed.rs`)**:
-  - Contract adjacent gravitationally bound sub-domains at $z < 2$ so shared boundary faces cancel identically in the Gauss–Stokes 2-form integrals (preserving global $a_{\mathcal{D}}, H_{\mathcal{D}}, Q_{\mathcal{D}}$ continuously across mergers) to track hierarchical group formation dynamically beyond a single static $z = 50$ filter scale $R_G$.
+  - Contract adjacent gravitationally bound sub-domains (`--merge-z-max auto`, enabled by default in `v0.11.0`) so shared boundary faces cancel identically in the Gauss–Stokes 2-form integrals (preserving global $a_{\mathcal{D}}, H_{\mathcal{D}}, Q_{\mathcal{D}}$ continuously via exact energy-conserving $a_{\mathrm{vir},C}$ closure).
+  - Upgraded in `v0.11.0` (`43608f0`) to a **box-size-independent physical merge criterion** combining true pairwise mutual binding ($K_{\mathrm{pair}} + W_{\mathrm{pair}} \le 0$) and Gunn–Gott / Ostrowski–Delgado Gaspar turnaround compactness ($\Delta_{\mathrm{eff},C} \ge \Delta_{\mathrm{ta}}^{\mathrm{GG}} = 9\pi^2/16$), eliminating artificial box-fraction percolation caps and reconstructing identical Coma-class clusters across an $85\times$ change in initial basin count ($R_G = 0.00\text{--}1.09\,\mathrm{Mpc}$).
+
+---
+
+## Stage 10 (P10): Higher-Order Vlasov–Buchert Kinetic Moments (`BOB26`, `arXiv:2611.06787`) — Multi-Stream Vorticity $\omega^2$ & Anisotropic Dispersion Stress $\Pi_{ij}$
+
+The `v0.11.0` Stage 9 verification demonstrated that in irrotational collisionless dust ($\Lambda \equiv 0$), even after enabling local B&C08 3-Ricci curvature (Tiers 1–3), calibrated reversible virial latching, and physical hierarchical merging down to galactic scales ($R_G = 0.12\,\mathrm{Mpc}$), kinematical backreaction hits a **fundamental saturation ceiling** ($|\Omega_{\mathcal{Q}}^{\mathcal{D}}| \lesssim 0.13$, $w_{\mathrm{eff}}(0) \ge -0.505$) once $f_{\mathrm{void}} \to 99.4\%$, forcing a persistent trade-off between late-time acceleration and intermediate-$z$ DESI/Gaia constraints.
+
+In the full Vlasov–Buchert kinetic averaging framework (`BOB26`, Buchert, Ostrowski & Barberi 2026, `arXiv:2611.06787`), multi-stream shell-crossing generates two physically positive, non-vanishing higher-order moments absent from single-stream irrotational dust:
+1. **Effective multi-stream vorticity** $\boldsymbol{\omega} = \frac{1}{2}\nabla \times \bar{\mathbf{v}}_{\mathrm{Eul}}$ entering the averaged Raychaudhuri equation as $+2\langle\omega^2\rangle_{\mathcal{D}} > 0$,
+2. **Anisotropic velocity-dispersion stress tensor** $\Pi_{ij}(\mathbf{x}) = \rho(\mathbf{x})\bigl(\langle v_i v_j\rangle_{\mathrm{streams}} - \bar{v}_i\bar{v}_j\bigr)$ entering through the effective stress acceleration $\mathbf{a}_{\Pi} \equiv -\rho^{-1}\nabla\cdot\mathbf{\Pi}$ and its divergence $\mathcal{P}_{\mathcal{D}}^{\Pi} \equiv \langle\nabla\cdot\mathbf{a}_{\Pi}\rangle_{\mathcal{D}}$.
+
+Together these generalize kinematical backreaction to
+$$\mathcal{Q}_{\mathcal{D}}^{\mathrm{Vlasov}} = \frac{2}{3}\left(\langle\theta^2\rangle_{\mathcal{D}} - \langle\theta\rangle_{\mathcal{D}}^2\right) - 2\langle\sigma^2\rangle_{\mathcal{D}} + 2\langle\omega^2\rangle_{\mathcal{D}} + \mathcal{P}_{\mathcal{D}}^{\Pi},$$
+which can simultaneously **delay early halo collapse/virialisation at $z \sim 2\text{–}5$** (protecting intermediate-$z$ DESI $D_H$ and Gaia ages) and **boost positive repulsive backreaction at $z < 1$** without requiring premature collapse at $z \sim 10$.
+
+### Tier A — Eulerian Multi-Stream Phase-Space Sheet Moment Deposition (`src/deposit.rs`, `src/vlasov.rs`)
+*Estimated effort: 1–2 weeks | Runtime overhead: ~15–25% | Extra RAM: +7–10 $N^3$ `f32`/`f64` grids (reusing scratch buffers).*
+
+- [ ] **10.1 Mass-Weighted Sheet-Projected Velocity & Stress Tensor Deposition (0th, 1st & 2nd Vlasov Moments)**:
+  - Extend `src/deposit.rs` (reusing lock-free `AtomicU64` deposition from Stage 4.3 and directly fulfilling Stage 6.3) to deposit from the 6D Kuhn tetrahedral phase-space sheet onto the Eulerian mesh:
+    - 0th moment: mass density $\rho(\mathbf{x})$,
+    - 1st moment: momentum density $\mathbf{J}(\mathbf{x}) = \rho(\mathbf{x})\,\bar{\mathbf{v}}(\mathbf{x})$,
+    - 2nd moment: symmetric kinetic stress tensor $T_{ij}(\mathbf{x}) = \rho(\mathbf{x})\langle v_i v_j\rangle_{\mathrm{streams}}$ (6 unique components), yielding the exact local multi-stream velocity-dispersion tensor $\Pi_{ij}(\mathbf{x}) = T_{ij}(\mathbf{x}) - \rho(\mathbf{x})\bar{v}_i(\mathbf{x})\bar{v}_j(\mathbf{x})$.
+  - Use consistent simplex quadrature so single-stream regions prior to shell-crossing satisfy $|\Pi_{ij}|/(\rho \bar{v}^2) < 10^{-10}$ and $|\boldsymbol{\omega}| \equiv 0$ cleanly.
+- [ ] **10.2 Spectral Multi-Stream Vorticity $\boldsymbol{\omega}(\mathbf{x})$ & Stress-Divergence $\nabla\cdot\mathbf{\Pi}$ Operators (`src/vlasov.rs`, `src/poisson.rs`)**:
+  - Reuse the tiled, real-pair-packed 3D FFT engine (`src/poisson.rs`) to compute the Eulerian velocity gradient tensor $\partial_j \bar{v}_i$ and decompose it into expansion $\theta = \partial_i \bar{v}_i$, shear $\sigma_{ij}$, and **multi-stream vorticity** $\omega_k = \frac{1}{2}\epsilon_{ijk}\partial_i \bar{v}_j$ (scalar enstrophy $2\omega^2$).
+  - Evaluate the stress divergence $(\nabla\cdot\mathbf{\Pi})_i = \partial_j \Pi_{ij}$, the specific stress acceleration $\mathbf{a}_{\Pi} = -\rho_{\mathrm{reg}}^{-1}\nabla\cdot\mathbf{\Pi}$ (with mass-weighted / density-floor regularization in single-stream voids where $\Pi_{ij} \equiv 0$), and its scalar divergence $\mathcal{P}_{\mathrm{loc}} = \nabla\cdot\mathbf{a}_{\Pi}$ alongside the Gauss–Stokes boundary flux $\oint_{\partial\mathcal{D}_k}\mathbf{a}_{\Pi}\cdot\mathrm{d}\mathbf{S}$.
+
+### Tier B — Subdomain & Global Vlasov–Buchert Closure Coupling (`src/boundary.rs`, `src/hybrid.rs`)
+*Estimated effort: 2–3 weeks | Runtime overhead: ~25–40%.*
+
+- [ ] **10.3 Subdomain Vorticity & Anisotropic Stress Integration (`BasinBoundaryState`, `DomainTracker`)**:
+  - Accumulate per-basin volume-weighted $\langle 2\omega^2\rangle_k$, $\langle\mathcal{P}_{\Pi}\rangle_k$, and $\langle\Pi_{ij}\rangle_k$ directly from the live multi-stream `TetPM` state alongside Clausius virial diagnostics (`2K/|W|`, `pi_aniso`).
+  - Enforce and unit-test the **exact pre-caustic null identity**: for $z > z_{\mathrm{caustic}}$, $\langle 2\omega^2\rangle_k \equiv 0$ and $\langle\mathcal{P}_{\Pi}\rangle_k \equiv 0$ to quadrature precision, preserving periodic $\mathbb{T}^3$ Stokes cancellation (Benchmark 11).
+- [ ] **10.4 Generalized $\mathcal{Q}_{\mathcal{D}}^{\mathrm{Vlasov}}$ Feedback & Self-Consistent Post-Caustic Virial Support**:
+  - Expose CLI flag `--vlasov-moments <none|diagnostic|vorticity|full>` (default `none` during validation for clean A/B comparison against `v0.11.0`):
+    - `diagnostic`: compute and export `om_omega_eff`, `om_pi_eff`, `q_vorticity_gyr2`, `q_stress_gyr2` in CSV/HDF5 without altering dynamics,
+    - `vorticity`: couple $+2\langle\omega^2\rangle_{\mathcal{D}}$ into subdomain and global $Q_{\mathcal{D}}$,
+    - `full`: couple both $+2\langle\omega^2\rangle_{\mathcal{D}}$ and $\mathcal{P}_{\mathcal{D}}^{\Pi}$ into the generalized Vlasov–Buchert Raychaudhuri and integrability equations, progressively replacing phenomenological `DirectPostCollapseVirial` latching with direct kinetic dispersion/vorticity support.
+  - Extend the step-by-step Buchert integrability audit (`box_buchert_audit.csv`) with the non-dust kinetic source balance so Hamiltonian closure remains verified ($< 1\%$).
+
+### Tier C — Benchmarks, Continuum Audits & Observational Confrontation (`src/benchmarks.rs`, `src/snapshot.rs`)
+*Estimated effort: 1–2 weeks.*
+
+- [ ] **10.5 Benchmark 14 (`bench-vlasov-moments`): Multi-Stream Pancake, Crossed Waves & Spinning Halo**:
+  - *(A) Pre-caustic null test*: verify $\omega^2 = 0$ and $\Pi_{ij} = 0$ identically before shell-crossing in 1D/3D Zel'dovich waves.
+  - *(B) Post-caustic 1D/2D crossed Zel'dovich waves (`HAA15` / `BOB26`)*: verify sharp onset of $\Pi_{xx} > 0$ at 3-stream folding and physical multi-stream vorticity generation ($P_{\omega\omega}(k) \propto k^{5/2}$ on large scales, tying directly into Task 7.5).
+  - *(C) Spinning / dispersion-supported halo equilibrium*: verify that $+2\omega^2 + \mathcal{P}_{\Pi}$ balances $4\pi G\rho$ to halt collapse self-consistently without an external virial latch.
+- [ ] **10.6 Cosmological A/B Verification (`box64_n256` & `box128_n512`) & DESI / $q^{\mathcal{D}}(z)$ Test**:
+  - Run paired `none` vs `diagnostic` vs `vorticity` vs `full` simulations on `box64_n256` ($R_G \in \{0.00, 0.50, 0.74, 1.09\}\,\mathrm{Mpc}$) and flagship `box128_n512` ($\hat{R}_G = 0.79\,\mathrm{Mpc}$).
+  - Test directly whether $+2\langle\omega^2\rangle_{\mathcal{D}} + \mathcal{P}_{\mathcal{D}}^{\Pi}$: (i) breaks the irrotational-dust saturation ceiling ($|\Omega_{\mathcal{Q}}| > 0.13$, $w_{\mathrm{eff}}(0) < -0.50$, deeper $q_0^{\mathcal{D}} < -0.05$), (ii) delays early $z \sim 2\text{–}5$ halo virialisation to ease the DESI DR2 $D_M$–$D_H$ tension, and (iii) regulates the unsmoothed $R_G = 0$ UV limit as $\Delta x \to 0$.
+  - Export 3D $\omega^2(\mathbf{x})$ and $\mathrm{Tr}\,\Pi(\mathbf{x})$ fields to HDF5 snapshots/slices for joint analysis with Stage 5 curved-space optical ray-tracing.
+
 
