@@ -46,15 +46,6 @@ impl Default for GravityUnits {
     }
 }
 
-/// Local domain-averaged metric scale and spatial curvature fields on the 3D Eulerian grid.
-#[derive(Clone, Copy, Debug)]
-pub struct LocalCurvatureField<'a> {
-    /// Smoothed local scale ratio `a_loc(x) / a_d` on the 3D Eulerian grid (mean ~ 1.0).
-    pub scale_ratio: &'a [f64],
-    /// Smoothed local spatial curvature `<R>_loc(x)` [Gyr^-2] on the 3D Eulerian grid.
-    pub r_curv_gyr2: &'a [f64],
-}
-
 /// High-performance 3D periodic Poisson solver for cosmological grids.
 pub struct PoissonSolver3D {
     pub n_grid: usize,
@@ -96,6 +87,132 @@ impl PoissonSolver3D {
         data.par_iter_mut().for_each(|v| *v *= norm);
     }
 
+    /// Computes forward 3D FFTs of two real-valued `n_grid^3` fields simultaneously in ONE complex
+    /// 3D FFT via conjugate symmetry (`H(k) = F(k) + i G(k)`), cutting FFT cost by 2x with exact
+    /// machine-precision equivalence.
+    pub fn fft_3d_forward_real_pair(
+        &self,
+        f: &[f64],
+        g: &[f64],
+    ) -> (Vec<Complex64>, Vec<Complex64>) {
+        let n = self.n_grid;
+        let n_tot = n * n * n;
+        assert_eq!(f.len(), n_tot);
+        assert_eq!(g.len(), n_tot);
+
+        let mut h: Vec<Complex64> = f
+            .par_iter()
+            .zip(g.par_iter())
+            .map(|(&fr, &gr)| Complex64::new(fr, gr))
+            .collect();
+        self.fft_3d_forward(&mut h);
+
+        let plane = n * n;
+        let mut f_hat = vec![Complex64::default(); n_tot];
+        let mut g_hat = vec![Complex64::default(); n_tot];
+
+        f_hat
+            .par_chunks_exact_mut(plane)
+            .zip(g_hat.par_chunks_exact_mut(plane))
+            .enumerate()
+            .for_each(|(ix, (fp, gp))| {
+                let mx = if ix == 0 { 0 } else { n - ix };
+                let base_p = ix * plane;
+                let base_m = mx * plane;
+                for iy in 0..n {
+                    let my = if iy == 0 { 0 } else { n - iy };
+                    let row_p = iy * n;
+                    let row_m = my * n;
+                    for iz in 0..n {
+                        let mz = if iz == 0 { 0 } else { n - iz };
+                        let hp = h[base_p + row_p + iz];
+                        let hm_conj = h[base_m + row_m + mz].conj();
+                        // F(k) = 0.5 * (H(k) + H*(-k))
+                        // G(k) = -0.5i * (H(k) - H*(-k))
+                        let sum = hp + hm_conj;
+                        let diff = hp - hm_conj;
+                        fp[row_p + iz] = Complex64::new(0.5 * sum.re, 0.5 * sum.im);
+                        gp[row_p + iz] = Complex64::new(0.5 * diff.im, -0.5 * diff.re);
+                    }
+                }
+            });
+
+        (f_hat, g_hat)
+    }
+
+    /// Computes inverse 3D FFTs of two Hermitian spectra packed as `buf = F(k) + i * G(k)` in ONE
+    /// complex 3D inverse FFT, returning `(Re(IFFT(buf)), Im(IFFT(buf))) = (f(x), g(x))`.
+    pub fn fft_3d_inverse_real_pair_in_place(&self, buf: &mut [Complex64]) -> (Vec<f64>, Vec<f64>) {
+        let n_tot = self.n_grid * self.n_grid * self.n_grid;
+        assert_eq!(buf.len(), n_tot);
+        self.fft_3d_inverse(buf);
+        let mut f = vec![0.0_f64; n_tot];
+        let mut g = vec![0.0_f64; n_tot];
+        f.par_iter_mut()
+            .zip(g.par_iter_mut())
+            .zip(buf.par_iter())
+            .for_each(|((fr, gr), c)| {
+                *fr = c.re;
+                *gr = c.im;
+            });
+        (f, g)
+    }
+
+    /// Applies a periodic 3D Gaussian low-pass filter `W_G(k) = exp(-0.5 * k^2 * R_G^2)`
+    /// to two real fields simultaneously using ONE forward + ONE inverse 3D FFT (2x faster).
+    pub fn smooth_field_gaussian_pair(
+        &self,
+        f: &[f64],
+        g: &[f64],
+        r_smooth_mpc: f64,
+    ) -> (Vec<f64>, Vec<f64>) {
+        if r_smooth_mpc <= 0.0 {
+            return (f.to_vec(), g.to_vec());
+        }
+        let n = self.n_grid;
+        let n_tot = n * n * n;
+        assert_eq!(f.len(), n_tot);
+        assert_eq!(g.len(), n_tot);
+
+        // Since W_G(k) is real and even (W_G(-k) == W_G(k)), multiplying H(k) = F(k) + i G(k)
+        // directly by W_G(k) commutes with real/imaginary separation!
+        let mut buf: Vec<Complex64> = f
+            .par_iter()
+            .zip(g.par_iter())
+            .map(|(&fr, &gr)| Complex64::new(fr, gr))
+            .collect();
+        self.fft_3d_forward(&mut buf);
+
+        let dk = 2.0 * PI / self.box_size;
+        let half_r2 = 0.5 * r_smooth_mpc * r_smooth_mpc;
+        let half_n = (n / 2) as isize;
+        let n_i = n as isize;
+        let k2_1d: Vec<f64> = (0..n)
+            .map(|i| {
+                let ii = i as isize;
+                let ki = if ii <= half_n { ii } else { ii - n_i } as f64;
+                let k = ki * dk;
+                k * k
+            })
+            .collect();
+        let plane = n * n;
+        buf.par_chunks_exact_mut(plane)
+            .enumerate()
+            .for_each(|(ix, pl)| {
+                let kx2 = k2_1d[ix];
+                for iy in 0..n {
+                    let kxy2 = kx2 + k2_1d[iy];
+                    let row = iy * n;
+                    for iz in 0..n {
+                        let w = (-half_r2 * (kxy2 + k2_1d[iz])).exp();
+                        pl[row + iz] *= w;
+                    }
+                }
+            });
+
+        self.fft_3d_inverse_real_pair_in_place(&mut buf)
+    }
+
     /// Applies a periodic 3D Gaussian low-pass filter W_G(k) = exp(-0.5 * k^2 * R_G^2)
     /// in Fourier space to a scalar field of length `n_grid^3`.
     pub fn smooth_field_gaussian(&self, field: &[f64], r_smooth_mpc: f64) -> Vec<f64> {
@@ -112,68 +229,110 @@ impl PoissonSolver3D {
         let half_r2 = 0.5 * r_smooth_mpc * r_smooth_mpc;
         let half_n = (n / 2) as isize;
         let n_i = n as isize;
-        buf.par_iter_mut().enumerate().for_each(|(idx, val)| {
-            let ix = (idx / (n * n)) as isize;
-            let rem = idx % (n * n);
-            let iy = (rem / n) as isize;
-            let iz = (rem % n) as isize;
-            let kx_i = if ix <= half_n { ix } else { ix - n_i };
-            let ky_i = if iy <= half_n { iy } else { iy - n_i };
-            let kz_i = if iz <= half_n { iz } else { iz - n_i };
-            let k2 = ((kx_i * kx_i + ky_i * ky_i + kz_i * kz_i) as f64) * dk * dk;
-            *val *= (-half_r2 * k2).exp();
-        });
+        let k2_1d: Vec<f64> = (0..n)
+            .map(|i| {
+                let ii = i as isize;
+                let ki = if ii <= half_n { ii } else { ii - n_i } as f64;
+                let k = ki * dk;
+                k * k
+            })
+            .collect();
+        let plane = n * n;
+        buf.par_chunks_exact_mut(plane)
+            .enumerate()
+            .for_each(|(ix, pl)| {
+                let kx2 = k2_1d[ix];
+                for iy in 0..n {
+                    let kxy2 = kx2 + k2_1d[iy];
+                    let row = iy * n;
+                    for iz in 0..n {
+                        pl[row + iz] *= (-half_r2 * (kxy2 + k2_1d[iz])).exp();
+                    }
+                }
+            });
 
         self.fft_3d_inverse(&mut buf);
         buf.into_par_iter().map(|c| c.re).collect()
     }
 
-    /// Internal 3-pass parallel 3D FFT executor.
+    /// Internal 3-pass cache-tiled, scratch-reusing parallel 3D FFT executor.
+    ///
+    /// Uses `process_with_scratch` to avoid per-line heap allocations and tiles contiguous `z`
+    /// strips (`TILE = 8` = 128 B = 2 cache lines) in Pass 2 (Y) and Pass 3 (X) to eliminate
+    /// power-of-2 stride cache-set thrashing on large grids (`256^3`, `512^3`).
     fn fft_3d_execute(&self, data: &mut [Complex64], inverse: bool) {
+        const TILE: usize = 8;
         let n = self.n_grid;
+        let n_sq = n * n;
         let fft = if inverse {
             Arc::clone(&self.fft_inv)
         } else {
             Arc::clone(&self.fft_fwd)
         };
+        let scratch_len = fft.get_inplace_scratch_len();
 
-        // Pass 1: 1D FFT along Z (contiguous slices of length n)
-        data.par_chunks_exact_mut(n).for_each(|chunk| {
-            fft.process(chunk);
-        });
-
-        // Pass 2: 1D FFT along Y (for each fixed x and z)
-        // Extract column, transform, put back. We parallelize across x.
-        let n_sq = n * n;
+        // Pass 1: 1D FFT along Z (contiguous slices of length n), one scratch buffer per plane
         data.par_chunks_exact_mut(n_sq).for_each(|x_plane| {
-            let mut col = vec![Complex64::default(); n];
-            for z in 0..n {
-                for y in 0..n {
-                    col[y] = x_plane[y * n + z];
-                }
-                fft.process(&mut col);
-                for y in 0..n {
-                    x_plane[y * n + z] = col[y];
-                }
+            let mut scratch = vec![Complex64::default(); scratch_len];
+            for y in 0..n {
+                let off = y * n;
+                fft.process_with_scratch(&mut x_plane[off..off + n], &mut scratch);
             }
         });
 
-        // Pass 3: 1D FFT along X (for each fixed y and z)
-        // Data strided across planes. Parallelize across y.
-        // We use an auxiliary transposed buffer strategy or thread-safe chunk indexing.
-        (0..n).into_par_iter().for_each(|y| {
-            // Unsafe aliasing avoided by disjoint (y, z) strides
-            // For thread safety, each task handles a block of z for a single y
-            let mut line = vec![Complex64::default(); n];
-            let ptr = data.as_ptr() as *mut Complex64;
-            for z in 0..n {
-                unsafe {
-                    for x in 0..n {
-                        line[x] = *ptr.add(idx3d(x, y, z, n));
+        // Pass 2: 1D FFT along Y, tiled in blocks of TILE contiguous z elements for full cache-line use
+        data.par_chunks_exact_mut(n_sq).for_each(|x_plane| {
+            let mut tile_buf = vec![Complex64::default(); TILE * n];
+            let mut scratch = vec![Complex64::default(); scratch_len];
+            let mut z0 = 0usize;
+            while z0 < n {
+                let tlen = (n - z0).min(TILE);
+                for y in 0..n {
+                    let src_row = &x_plane[y * n + z0..y * n + z0 + tlen];
+                    for dz in 0..tlen {
+                        tile_buf[dz * n + y] = src_row[dz];
                     }
-                    fft.process(&mut line);
-                    for x in 0..n {
-                        *ptr.add(idx3d(x, y, z, n)) = line[x];
+                }
+                for dz in 0..tlen {
+                    let off = dz * n;
+                    fft.process_with_scratch(&mut tile_buf[off..off + n], &mut scratch);
+                }
+                for y in 0..n {
+                    let dst_row = &mut x_plane[y * n + z0..y * n + z0 + tlen];
+                    for dz in 0..tlen {
+                        dst_row[dz] = tile_buf[dz * n + y];
+                    }
+                }
+                z0 += TILE;
+            }
+        });
+
+        // Pass 3: 1D FFT along X, parallelized over (y, z_tile) with TILE contiguous z loads/stores
+        let n_z_tiles = (n + TILE - 1) / TILE;
+        let base_addr = data.as_mut_ptr() as usize;
+        (0..(n * n_z_tiles)).into_par_iter().for_each(|task_idx| {
+            let y = task_idx / n_z_tiles;
+            let z0 = (task_idx % n_z_tiles) * TILE;
+            let tlen = (n - z0).min(TILE);
+            let mut tile_buf = vec![Complex64::default(); tlen * n];
+            let mut scratch = vec![Complex64::default(); scratch_len];
+            let y_z0 = y * n + z0;
+            let ptr = base_addr as *mut Complex64;
+            unsafe {
+                for x in 0..n {
+                    let row_ptr = ptr.add(x * n_sq + y_z0);
+                    for dz in 0..tlen {
+                        tile_buf[dz * n + x] = *row_ptr.add(dz);
+                    }
+                }
+                for dz in 0..tlen {
+                    let off = dz * n;
+                    fft.process_with_scratch(&mut tile_buf[off..off + n], &mut scratch);
+                }
+                for x in 0..n {
+                    let row_ptr = ptr.add(x * n_sq + y_z0);
+                    for dz in 0..tlen {
+                        *row_ptr.add(dz) = tile_buf[dz * n + x];
                     }
                 }
             }
@@ -182,6 +341,11 @@ impl PoissonSolver3D {
 
     /// Solves the Buchert-closed-loop Poisson equation:
     /// Returns (potential \phi, force_x, force_y, force_z) on the 3D grid.
+    ///
+    /// Parameters:
+    /// Solves the Buchert-closed-loop periodic Poisson equation on flat T^3:
+    ///   \nabla^2 \phi = 4\pi G \bar{\rho}_0 a_D \delta(x)
+    /// Zeroing the k = 0 mode in Fourier space enforces exact periodic T^3 zero-mean force.
     ///
     /// Parameters:
     /// - `rho`: Real density field on the grid of size n_grid^3.
@@ -194,28 +358,9 @@ impl PoissonSolver3D {
         a_d: f64,
         use_discrete_greens: bool,
     ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
-        self.solve_poisson_and_forces_with_local_curvature(rho, a_d, use_discrete_greens, None)
-    }
-
-    /// Solves the Buchert-closed-loop Poisson equation with optional local domain scale & curvature:
-    ///   \nabla^2 \phi = 4\pi G \bar{\rho}_0 a_D [ s(x)\delta(x) - <s\delta> ]
-    ///                 + (1/6) a_D^4 [ R_loc(x) - <R_loc> ]
-    /// where `s(x) = a_loc(x) / a_D` and `R_loc(x)` are smooth Eulerian domain fields.
-    /// Zeroing the k = 0 mode in Fourier space enforces exact periodic T^3 zero-mean force.
-    pub fn solve_poisson_and_forces_with_local_curvature(
-        &self,
-        rho: &[f64],
-        a_d: f64,
-        use_discrete_greens: bool,
-        local_curv: Option<LocalCurvatureField<'_>>,
-    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
         let n = self.n_grid;
         let total_cells = n * n * n;
         assert_eq!(rho.len(), total_cells);
-        if let Some(lc) = local_curv {
-            assert_eq!(lc.scale_ratio.len(), total_cells);
-            assert_eq!(lc.r_curv_gyr2.len(), total_cells);
-        }
 
         // 1. Mean density subtraction to satisfy periodic torus T^3 constraint: <delta_rho> = 0
         let sum_rho: f64 = rho.par_iter().sum();
@@ -232,36 +377,20 @@ impl PoissonSolver3D {
 
         // Source prefactor in supercomoving time d\tau = dt / a_D^2: (3/2) H_0^2 \Omega_m0 * a_D
         let source_scale = factor_4pi_g * a_d;
-        let curv_scale = (1.0 / 6.0) * a_d.powi(4);
 
-        // Convert combined density + local curvature source to complex grid.
+        // Convert density contrast source to complex grid.
         // Note: k = 0 mode is zeroed in Fourier space below, subtracting the T^3 mean identically.
-        let mut fourier_grid: Vec<Complex64> = if let Some(lc) = local_curv {
-            rho.par_iter()
-                .zip(lc.scale_ratio.par_iter().zip(lc.r_curv_gyr2.par_iter()))
-                .map(|(&r, (&s_loc, &r_loc))| {
-                    let d = if normalize_by_mean {
-                        (r - rho_mean) * inv_mean
-                    } else {
-                        r - rho_mean
-                    };
-                    let s_clamped = s_loc.clamp(0.2, 5.0);
-                    let src = source_scale * (s_clamped * d) + curv_scale * r_loc;
-                    Complex64::new(src, 0.0)
-                })
-                .collect()
-        } else {
-            rho.par_iter()
-                .map(|&r| {
-                    let d = if normalize_by_mean {
-                        (r - rho_mean) * inv_mean
-                    } else {
-                        r - rho_mean
-                    };
-                    Complex64::new(source_scale * d, 0.0)
-                })
-                .collect()
-        };
+        let mut fourier_grid: Vec<Complex64> = rho
+            .par_iter()
+            .map(|&r| {
+                let d = if normalize_by_mean {
+                    (r - rho_mean) * inv_mean
+                } else {
+                    r - rho_mean
+                };
+                Complex64::new(source_scale * d, 0.0)
+            })
+            .collect();
 
         // 2. Forward 3D FFT: source(x) -> source(k)
         self.fft_3d_forward(&mut fourier_grid);
@@ -303,122 +432,52 @@ impl PoissonSolver3D {
                 }
             });
 
-        // 4. Sequentially compute gx, gy, gz using ONE reused Complex64 scratch buffer
-        let mut work_buf = vec![Complex64::default(); total_cells];
-        let i_unit = Complex64::new(0.0, 1.0);
+        // 4. Compute (gx, gy) and (gz, phi) via 2 packed real-pair inverse 3D FFTs (instead of 4)
+        let eff_k_table: Vec<f64> = (0..n)
+            .map(|i| {
+                if n % 2 == 0 && i == n / 2 {
+                    0.0
+                } else {
+                    let k_idx = if i <= n / 2 { i as f64 } else { i as f64 - n as f64 };
+                    (k_idx * two_pi_over_l * dx).sin() / dx
+                }
+            })
+            .collect();
 
-        // 4a. gx(k) = -i * eff_kx * phi(k) -> gx(x)
+        // 4a. Pack gx(k) + i * gy(k) = (eff_ky - i * eff_kx) * phi(k) -> (gx(x), gy(x))
+        let mut work_buf = vec![Complex64::default(); total_cells];
         work_buf
             .par_chunks_exact_mut(plane_size)
             .zip(fourier_grid.par_chunks_exact(plane_size))
             .enumerate()
             .for_each(|(x, (dst_plane, phi_plane))| {
-                let kx_idx = if x <= n / 2 { x as f64 } else { x as f64 - n as f64 };
-                let eff_kx = (kx_idx * two_pi_over_l * dx).sin() / dx;
-                let factor = -i_unit * eff_kx;
-                for i in 0..plane_size {
-                    dst_plane[i] = factor * phi_plane[i];
-                }
-            });
-        self.fft_3d_inverse(&mut work_buf);
-        let gx_real: Vec<f64> = work_buf.par_iter().map(|c| c.re).collect();
-
-        // 4b. gy(k) = -i * eff_ky * phi(k) -> gy(x)
-        work_buf
-            .par_chunks_exact_mut(plane_size)
-            .zip(fourier_grid.par_chunks_exact(plane_size))
-            .for_each(|(dst_plane, phi_plane)| {
+                let eff_kx = eff_k_table[x];
                 for y in 0..n {
-                    let ky_idx = if y <= n / 2 { y as f64 } else { y as f64 - n as f64 };
-                    let eff_ky = (ky_idx * two_pi_over_l * dx).sin() / dx;
-                    let factor = -i_unit * eff_ky;
+                    let factor = Complex64::new(eff_k_table[y], -eff_kx);
                     let row_off = y * n;
                     for z in 0..n {
                         dst_plane[row_off + z] = factor * phi_plane[row_off + z];
                     }
                 }
             });
-        self.fft_3d_inverse(&mut work_buf);
-        let gy_real: Vec<f64> = work_buf.par_iter().map(|c| c.re).collect();
+        let (gx_real, gy_real) = self.fft_3d_inverse_real_pair_in_place(&mut work_buf);
+        drop(work_buf);
 
-        // 4c. gz(k) = -i * eff_kz * phi(k) -> gz(x)
-        let eff_kz_table: Vec<f64> = (0..n)
-            .map(|z| {
-                let kz_idx = if z <= n / 2 { z as f64 } else { z as f64 - n as f64 };
-                (kz_idx * two_pi_over_l * dx).sin() / dx
-            })
-            .collect();
-        work_buf
+        // 4b. Pack gz(k) + i * phi(k) = i * (1 - eff_kz) * phi(k) IN-PLACE -> (gz(x), phi(x))
+        fourier_grid
             .par_chunks_exact_mut(plane_size)
-            .zip(fourier_grid.par_chunks_exact(plane_size))
-            .for_each(|(dst_plane, phi_plane)| {
+            .for_each(|phi_plane| {
                 for y in 0..n {
                     let row_off = y * n;
                     for z in 0..n {
-                        dst_plane[row_off + z] = (-i_unit * eff_kz_table[z]) * phi_plane[row_off + z];
+                        let factor = Complex64::new(0.0, 1.0 - eff_k_table[z]);
+                        phi_plane[row_off + z] *= factor;
                     }
                 }
             });
-        self.fft_3d_inverse(&mut work_buf);
-        let gz_real: Vec<f64> = work_buf.par_iter().map(|c| c.re).collect();
-        drop(work_buf);
-
-        // 4d. phi(k) -> phi(x) IN-PLACE inside fourier_grid
-        self.fft_3d_inverse(&mut fourier_grid);
-        let phi_real: Vec<f64> = fourier_grid.into_par_iter().map(|c| c.re).collect();
+        let (gz_real, phi_real) = self.fft_3d_inverse_real_pair_in_place(&mut fourier_grid);
 
         (phi_real, gx_real, gy_real, gz_real)
-    }
-
-    /// Projects per-domain scale factor ratio `a_k / a_d` and spatial curvature `<R>_k`
-    /// from Lagrangian vertices onto the 3D Eulerian grid via CIC trilinear deposition
-    /// followed by normalized Gaussian convolution (`smooth(num) / smooth(weight)`).
-    /// This avoids sharp inter-domain jumps and empty-void division-by-zero artifacts.
-    pub fn deposit_smoothed_domain_fields(
-        &self,
-        pos: &[[f64; 3]],
-        vertex_basin_id: &[usize],
-        a_sub: &[f64],
-        r_curv_sub_gyr2: &[f64],
-        a_d: f64,
-        r_smooth_mpc: f64,
-    ) -> (Vec<f64>, Vec<f64>) {
-        let n_cells = self.n_grid * self.n_grid * self.n_grid;
-        assert_eq!(pos.len(), vertex_basin_id.len());
-        let inv_ad = 1.0 / a_d.max(1e-8);
-
-        let mut w_grid = vec![0.0_f64; n_cells];
-        let mut s_num = vec![0.0_f64; n_cells];
-        let mut r_num = vec![0.0_f64; n_cells];
-
-        for (p, &bid) in pos.iter().zip(vertex_basin_id.iter()) {
-            let s_val = (a_sub[bid] * inv_ad).clamp(0.2, 5.0);
-            let r_val = r_curv_sub_gyr2[bid];
-            let (indices, weights) = self.trilinear_stencil(*p);
-            for c in 0..8 {
-                let idx = indices[c];
-                let w = weights[c];
-                w_grid[idx] += w;
-                s_num[idx] += w * s_val;
-                r_num[idx] += w * r_val;
-            }
-        }
-
-        let r_eff = r_smooth_mpc.max(1.5 * self.dx);
-        let w_smooth = self.smooth_field_gaussian(&w_grid, r_eff);
-        let s_smooth = self.smooth_field_gaussian(&s_num, r_eff);
-        let r_smooth = self.smooth_field_gaussian(&r_num, r_eff);
-
-        let mut scale_grid = vec![1.0_f64; n_cells];
-        let mut r_curv_grid = vec![0.0_f64; n_cells];
-        for i in 0..n_cells {
-            let w = w_smooth[i];
-            if w > 1e-12 {
-                scale_grid[i] = (s_smooth[i] / w).clamp(0.2, 5.0);
-                r_curv_grid[i] = r_smooth[i] / w;
-            }
-        }
-        (scale_grid, r_curv_grid)
     }
 
     /// Computes periodic 8-corner trilinear (CIC) grid indices and weights for `pos \in [0, box_size)^3`.

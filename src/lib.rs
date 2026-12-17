@@ -18,4 +18,5 @@ pub mod apsd;
 pub mod benchmarks;
 pub mod hybrid;
 pub mod boundary;
+pub mod curvature;
 pub mod snapshot;

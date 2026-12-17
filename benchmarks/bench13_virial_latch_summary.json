@@ -1,0 +1,8 @@
+{
+  "n_grid": 24,
+  "part_a_bound_halo_bounce": {"latched_step": 17, "unlatch_count": 0, "final_virialized": true, "max_rgyr_post_latch": 0.779463, "max_2k_w_post_latch": 22.665847, "max_a_diff_vs_irrev": 0.000000e0},
+  "part_b_ltb_void_wall_graze": {"a_exact_final": 0.777233, "err_irrev_mild_pct": 72.8584, "err_rev_mild_pct": 2.5736, "rev_mild_latched": false, "err_irrev_pinch_pct": 72.8584, "err_rev_pinch_pct": 2.5736, "rev_pinch_unlatch_count": 1, "rev_pinch_final_virialized": false},
+  "part_c_void_in_cloud": {"peak_rgyr_early": 1.028116, "min_rgyr_late": 0.060995, "latched_step": 54, "post_crush_unlatches": 0, "final_virialized": true, "final_2k_w": 4.247944},
+  "part_e_hysteresis_chatter": {"zero_hyst_transitions": 39, "zero_hyst_chatter": 19, "calibrated_transitions": 0, "calibrated_chatter": 0},
+  "part_d_sweep_csv": "bench13_virial_latch_sweep.csv"
+}

@@ -127,6 +127,46 @@ pub fn eval_tetrahedron(
     }
 }
 
+/// Evaluates division-free extensive tetrahedral fluxes weighted by the Riemannian conformal
+/// 3-volume element `\sqrt{\det g_{ij}} / a_D^3 = \psi^6(\mathbf{x})` (Stage 9, Task 9.2):
+/// `(vol_riem, vol_riem * inv_I, vol_riem * inv_II, vol_riem * inv_III)`.
+///
+/// Uses the midpoint-exact 4-vertex simplex average `\bar{\psi}^6_T = (1/4) \sum_{a=0}^3 \psi^6_a`
+/// (exact for any affine `\psi^6` over tetrahedron `T`). Reduces identically to
+/// `eval_tetrahedron_fluxes` when `\psi_a^6 == 1.0`.
+#[inline]
+pub fn eval_tetrahedron_fluxes_riemannian(
+    pos: &[[f64; 3]; 4],
+    vel: &[[f64; 3]; 4],
+    psi6_verts: &[f64; 4],
+    box_size: f64,
+    inv_box: f64,
+) -> (f64, f64, f64, f64) {
+    let (vol, f_i, f_ii, f_iii) = eval_tetrahedron_fluxes(pos, vel, box_size, inv_box);
+    let psi6_avg = 0.25 * (psi6_verts[0] + psi6_verts[1] + psi6_verts[2] + psi6_verts[3]);
+    (
+        vol * psi6_avg,
+        f_i * psi6_avg,
+        f_ii * psi6_avg,
+        f_iii * psi6_avg,
+    )
+}
+
+/// Evaluates a single tetrahedron with Riemannian conformal volume weighting `\psi^6(\mathbf{x})`.
+/// Returns `(vol_riem_signed, inv_I, inv_II, inv_III)`.
+#[inline]
+pub fn eval_tetrahedron_riemannian(
+    pos: &[[f64; 3]; 4],
+    vel: &[[f64; 3]; 4],
+    psi6_verts: &[f64; 4],
+    box_size: f64,
+    inv_box: f64,
+) -> (f64, f64, f64, f64) {
+    let (vol_eucl, inv_i, inv_ii, inv_iii) = eval_tetrahedron(pos, vel, box_size, inv_box);
+    let psi6_avg = 0.25 * (psi6_verts[0] + psi6_verts[1] + psi6_verts[2] + psi6_verts[3]);
+    (vol_eucl * psi6_avg, inv_i, inv_ii, inv_iii)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +288,48 @@ mod tests {
                 assert!((v2 * i2 - f_ii).abs() < 1e-12);
             }
         }
+    }
+
+    #[test]
+    fn test_riemannian_tetrahedron_volume_weighting_and_flat_identity() {
+        let box_size = 10.0_f64;
+        let inv_box = 0.1_f64;
+        let ones = [1.0_f64; 4];
+
+        // 1. Exact flat-metric identity (psi^6 == 1)
+        let mut total_vol_flat = 0.0;
+        let mut total_vol_linear = 0.0;
+        // Affine conformal weight: psi^6(x,y,z) = 1.0 + 0.1*x - 0.05*y + 0.08*z
+        // Exact integral over [0,1]^3 is 1.0 + 0.05 - 0.025 + 0.04 = 1.065
+        let psi6_fn = |p: [f64; 3]| 1.0 + 0.1 * p[0] - 0.05 * p[1] + 0.08 * p[2];
+
+        for tet in &KUHN_TETS {
+            let mut pos = [[0.0; 3]; 4];
+            let mut vel = [[0.0; 3]; 4];
+            let mut psi6_v = [0.0; 4];
+            for (k, &(ix, iy, iz)) in tet.iter().enumerate() {
+                pos[k] = [ix as f64, iy as f64, iz as f64];
+                vel[k] = [0.2 * pos[k][0], -0.1 * pos[k][1], 0.3 * pos[k][2]];
+                psi6_v[k] = psi6_fn(pos[k]);
+            }
+            let f_eucl = eval_tetrahedron_fluxes(&pos, &vel, box_size, inv_box);
+            let f_flat = eval_tetrahedron_fluxes_riemannian(&pos, &vel, &ones, box_size, inv_box);
+            assert_eq!(f_eucl, f_flat);
+            total_vol_flat += f_flat.0;
+
+            let (v_riem, _, _, _) =
+                eval_tetrahedron_fluxes_riemannian(&pos, &vel, &psi6_v, box_size, inv_box);
+            let (v_r2, _, _, _) =
+                eval_tetrahedron_riemannian(&pos, &vel, &psi6_v, box_size, inv_box);
+            assert!((v_riem - v_r2).abs() < 1e-15);
+            total_vol_linear += v_riem;
+        }
+
+        assert!((total_vol_flat - 1.0).abs() < 1e-14);
+        assert!(
+            (total_vol_linear - 1.065).abs() < 1e-14,
+            "Exact affine psi^6 integral over Kuhn cube failed: got {}, expected 1.065",
+            total_vol_linear
+        );
     }
 }

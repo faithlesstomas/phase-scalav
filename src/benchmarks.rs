@@ -14,11 +14,14 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::boundary::LagrangianBoundaryMesh;
+#[cfg(test)]
+use crate::curvature::{CurvatureCouplingTier, HamiltonianSlicing, C2_MPC2_PER_GYR2};
 use crate::deposit::generate_kuhn_mesh;
 use crate::grafic::read_grafic_header;
 use crate::hybrid::{
     commit_tracker_step, prepare_virial_and_triggers, preview_backreaction_q_from_prepared,
-    BackreactionEstimator, DomainEvolutionMode, DomainTracker,
+    BackreactionEstimator, DomainEvolutionMode, DomainTracker, ReversibleLatchParams,
+    VirialLatchMode,
 };
 use crate::integrator::{CosmologyMode, TetPmSimulation};
 use crate::kuhn::eval_tetrahedron_fluxes;
@@ -1511,7 +1514,6 @@ pub fn eval_exact_ltb_state(t_gyr: f64, h0_inv_gyr: f64, k_curv_gyr2: f64) -> (f
 #[derive(Clone, Debug)]
 pub struct LtbCaseMetrics {
     pub label: String,
-    pub local_curv_enabled: bool,
     pub a_core_final: f64,
     pub a_core_exact: f64,
     pub a_core_max_rel_err: f64,
@@ -1524,9 +1526,7 @@ pub struct LtbCaseMetrics {
 #[derive(Clone, Debug)]
 pub struct LtbBenchmarkResults {
     pub void_flat: LtbCaseMetrics,
-    pub void_curv: LtbCaseMetrics,
     pub over_flat: LtbCaseMetrics,
-    pub over_curv: LtbCaseMetrics,
 }
 
 fn run_single_ltb_case(
@@ -1535,7 +1535,6 @@ fn run_single_ltb_case(
     n_grid: usize,
     a_init: f64,
     a_end: f64,
-    enable_local_curv: bool,
     csv_writer: &mut BufWriter<File>,
 ) -> LtbCaseMetrics {
     let box_size = 64.0_f64;
@@ -1659,14 +1658,7 @@ fn run_single_ltb_case(
         CosmologyMode::Backreaction,
         crate::apsd::ApsdConfig::disabled(),
     );
-    if enable_local_curv {
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
-        );
-        sim.recompute_forces();
-    }
+    sim.recompute_forces();
 
     let mut a_core_max_err = 0.0_f64;
     let mut a_core_final_err = 0.0_f64;
@@ -1735,13 +1727,6 @@ fn run_single_ltb_case(
         );
         let q_final = tr.history.last().unwrap().q_total_gyr2;
         sim.refine_backreaction_step(q_final);
-        if enable_local_curv {
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
-        }
 
         let (a_ex, adot_ex, r_ex) = eval_exact_ltb_state(diag.t_cosmic_gyr, h0, k0);
         let h_ex = adot_ex / a_ex;
@@ -1764,9 +1749,8 @@ fn run_single_ltb_case(
 
         writeln!(
             csv_writer,
-            "{},{},{},{:.6e},{:.6},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.6e},{:.6e},{:.4e}",
+            "{},false,{},{:.6e},{:.6},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.6e},{:.6e},{:.4e}",
             label,
-            enable_local_curv,
             step,
             diag.t_cosmic_gyr,
             diag.a_d,
@@ -1785,7 +1769,6 @@ fn run_single_ltb_case(
 
     LtbCaseMetrics {
         label: label.to_string(),
-        local_curv_enabled: enable_local_curv,
         a_core_final,
         a_core_exact: a_core_exact_final,
         a_core_max_rel_err: a_core_max_err,
@@ -1797,8 +1780,7 @@ fn run_single_ltb_case(
 }
 
 /// Runs Benchmark 8: Compensated LTB (Swiss-Cheese) spherical void and closed overdensity
-/// in an EdS periodic 3-torus, comparing `local_curv = false` vs `true` against the exact
-/// parametric LTB dust solution.
+/// in an EdS periodic 3-torus against the exact parametric LTB dust solution.
 pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchmarkResults {
     fs::create_dir_all(out_dir).expect("Failed to create out_dir");
     println!("------------------------------------------------------------");
@@ -1814,18 +1796,15 @@ pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchm
     .unwrap();
 
     // 1. Open void: k0 = -3.0 * H0^2 from a_init=0.05 to a_end=0.45 (delta_void ~ -0.49)
-    let void_flat = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, false, &mut w);
-    let void_curv = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, true, &mut w);
+    let void_flat = run_single_ltb_case("void", -3.0, n_grid, 0.05, 0.45, &mut w);
 
     // 2. Closed overdensity: k0 = +2.95 * H0^2 (turnaround at a_bg ~ 0.60, evolve to a_end=0.45)
-    let over_flat = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, false, &mut w);
-    let over_curv = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, true, &mut w);
+    let over_flat = run_single_ltb_case("overdensity", 2.95, n_grid, 0.05, 0.45, &mut w);
 
-    for m in [&void_flat, &void_curv, &over_flat, &over_curv] {
+    for m in [&void_flat, &over_flat] {
         println!(
-            "  [{:11} | curv={:5}] a_core={:.5} (exact={:.5}) | max_a_err={:.3e} | H_err={:.3e} | R_err={:.3e} | ext_err={:.3e}",
+            "  [{:11}] a_core={:.5} (exact={:.5}) | max_a_err={:.3e} | H_err={:.3e} | R_err={:.3e} | ext_err={:.3e}",
             m.label,
-            m.local_curv_enabled,
             m.a_core_final,
             m.a_core_exact,
             m.a_core_max_rel_err,
@@ -1837,9 +1816,7 @@ pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchm
 
     LtbBenchmarkResults {
         void_flat,
-        void_curv,
         over_flat,
-        over_curv,
     }
 }
 
@@ -1849,7 +1826,6 @@ pub fn run_benchmark_ltb_compensated(out_dir: &Path, n_grid: usize) -> LtbBenchm
 
 #[derive(Clone, Debug)]
 pub struct Szekeres2Metrics {
-    pub local_curv_enabled: bool,
     pub a_final: f64,
     pub x_l2_rel_err: f64,
     pub v_l2_rel_err: f64,
@@ -1861,12 +1837,10 @@ pub struct Szekeres2Metrics {
 #[derive(Clone, Debug)]
 pub struct Szekeres2BenchmarkResults {
     pub flat: Szekeres2Metrics,
-    pub curv: Szekeres2Metrics,
 }
 
 fn run_single_szekeres2_case(
     n_grid: usize,
-    enable_local_curv: bool,
     csv_writer: &mut BufWriter<File>,
 ) -> Szekeres2Metrics {
     let box_size = 64.0_f64;
@@ -1974,14 +1948,7 @@ fn run_single_szekeres2_case(
         CosmologyMode::Backreaction,
         crate::apsd::ApsdConfig::disabled(),
     );
-    if enable_local_curv {
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
-        );
-        sim.recompute_forces();
-    }
+    sim.recompute_forces();
 
     let inv_box = 1.0 / box_size;
     let mut x_l2_rel_err = 0.0_f64;
@@ -2049,13 +2016,6 @@ fn run_single_szekeres2_case(
         );
         let q_final = tr.history.last().unwrap().q_total_gyr2;
         sim.refine_backreaction_step(q_final);
-        if enable_local_curv {
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
-        }
 
         // Exact Szekeres Class II / EdS 1D Zel'dovich profiles at a_eds
         let dx_amp_ex = (a_eds / a_cross) / k;
@@ -2087,8 +2047,7 @@ fn run_single_szekeres2_case(
 
         writeln!(
             csv_writer,
-            "{},{},{:.6e},{:.6},{:.4e},{:.4e},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.4e}",
-            enable_local_curv,
+            "false,{},{:.6e},{:.6},{:.4e},{:.4e},{:.6},{:.6},{:.4e},{:.6},{:.6},{:.4e},{:.4e}",
             step,
             diag.t_cosmic_gyr,
             diag.a_d,
@@ -2106,7 +2065,6 @@ fn run_single_szekeres2_case(
     }
 
     Szekeres2Metrics {
-        local_curv_enabled: enable_local_curv,
         a_final: sim.a_d,
         x_l2_rel_err,
         v_l2_rel_err,
@@ -2117,7 +2075,7 @@ fn run_single_szekeres2_case(
 }
 
 /// Runs Benchmark 9: Nonlinear 1D Zel'dovich plane wave in EdS (Szekeres Class II)
-/// up to `a / a_cross = 0.84` (`delta_max = 5.25`), comparing `local_curv = false` vs `true`.
+/// up to `a / a_cross = 0.84` (`delta_max = 5.25`).
 pub fn run_benchmark_szekeres2_zeldovich(
     out_dir: &Path,
     n_grid: usize,
@@ -2135,23 +2093,19 @@ pub fn run_benchmark_szekeres2_zeldovich(
     )
     .unwrap();
 
-    let flat = run_single_szekeres2_case(n_grid, false, &mut w);
-    let curv = run_single_szekeres2_case(n_grid, true, &mut w);
+    let flat = run_single_szekeres2_case(n_grid, &mut w);
 
-    for m in [&flat, &curv] {
-        println!(
-            "  [curv={:5}] a={:.4} | x_L2={:.3e} | v_L2={:.3e} | a_over_err={:.3e} | a_void_err={:.3e} | max|Q_T3|={:.3e}",
-            m.local_curv_enabled,
-            m.a_final,
-            m.x_l2_rel_err,
-            m.v_l2_rel_err,
-            m.a_over_rel_err,
-            m.a_void_rel_err,
-            m.q_torus_max_abs
-        );
-    }
+    println!(
+        "  a={:.4} | x_L2={:.3e} | v_L2={:.3e} | a_over_err={:.3e} | a_void_err={:.3e} | max|Q_T3|={:.3e}",
+        flat.a_final,
+        flat.x_l2_rel_err,
+        flat.v_l2_rel_err,
+        flat.a_over_rel_err,
+        flat.a_void_rel_err,
+        flat.q_torus_max_abs
+    );
 
-    Szekeres2BenchmarkResults { flat, curv }
+    Szekeres2BenchmarkResults { flat }
 }
 
 // ==============================================================================
@@ -2160,7 +2114,6 @@ pub fn run_benchmark_szekeres2_zeldovich(
 
 #[derive(Clone, Debug)]
 pub struct Szekeres1Metrics {
-    pub local_curv_enabled: bool,
     pub n_basins: usize,
     pub max_hamiltonian_err: f64,
     pub median_integrability_err: f64,
@@ -2175,12 +2128,10 @@ pub struct Szekeres1Metrics {
 #[derive(Clone, Debug)]
 pub struct Szekeres1BenchmarkResults {
     pub flat: Szekeres1Metrics,
-    pub curv: Szekeres1Metrics,
 }
 
 fn run_single_szekeres1_case(
     n_grid: usize,
-    enable_local_curv: bool,
     csv_writer: &mut BufWriter<File>,
 ) -> Szekeres1Metrics {
     let box_size = 64.0_f64;
@@ -2304,13 +2255,6 @@ fn run_single_szekeres1_case(
         CosmologyMode::Backreaction,
         crate::apsd::ApsdConfig::disabled(),
     );
-    if enable_local_curv {
-        sim.update_local_curvature_fields(
-            &tr.boundary_mesh.vertex_basin_id,
-            &tr.a_sub,
-            &tr.r_curv_sub_gyr2,
-        );
-    }
     sim.recompute_forces();
 
     let mut max_ham_err = 0.0_f64;
@@ -2393,8 +2337,7 @@ fn run_single_szekeres1_case(
 
         writeln!(
             csv_writer,
-            "{},{},{:.6e},{:.6},{:.4},{:.6},{:+.6},{:+.6},{:.3e},{:.3e}",
-            enable_local_curv,
+            "false,{},{:.6e},{:.6},{:.4},{:.6},{:+.6},{:+.6},{:.3e},{:.3e}",
             step,
             rec.t_gyr,
             rec.a_eff,
@@ -2408,13 +2351,6 @@ fn run_single_szekeres1_case(
         .unwrap();
 
         sim.refine_backreaction_step(rec.q_total_gyr2);
-        if enable_local_curv {
-            sim.update_local_curvature_fields(
-                &tr.boundary_mesh.vertex_basin_id,
-                &tr.a_sub,
-                &tr.r_curv_sub_gyr2,
-            );
-        }
     }
 
     let mut integ_errs = Vec::new();
@@ -2438,7 +2374,6 @@ fn run_single_szekeres1_case(
     let last = tr.history.last().unwrap();
 
     Szekeres1Metrics {
-        local_curv_enabled: enable_local_curv,
         n_basins,
         max_hamiltonian_err: max_ham_err,
         median_integrability_err: median_integ,
@@ -2471,25 +2406,21 @@ pub fn run_benchmark_szekeres1_integrability(
     )
     .unwrap();
 
-    let flat = run_single_szekeres1_case(n_grid, false, &mut w);
-    let curv = run_single_szekeres1_case(n_grid, true, &mut w);
+    let flat = run_single_szekeres1_case(n_grid, &mut w);
 
-    for m in [&flat, &curv] {
-        println!(
-            "  [curv={:5}] basins={} | max|II|={:.2e} max|III|={:.2e} | ham_err={:.2e} | integ(med/max)={:.2e}/{:.2e} | Om_R={:+.4} Om_Q={:+.4}",
-            m.local_curv_enabled,
-            m.n_basins,
-            m.max_abs_ii,
-            m.max_abs_iii,
-            m.max_hamiltonian_err,
-            m.median_integrability_err,
-            m.max_integrability_err,
-            m.final_om_r,
-            m.final_om_q
-        );
-    }
+    println!(
+        "  basins={} | max|II|={:.2e} max|III|={:.2e} | ham_err={:.2e} | integ(med/max)={:.2e}/{:.2e} | Om_R={:+.4} Om_Q={:+.4}",
+        flat.n_basins,
+        flat.max_abs_ii,
+        flat.max_abs_iii,
+        flat.max_hamiltonian_err,
+        flat.median_integrability_err,
+        flat.max_integrability_err,
+        flat.final_om_r,
+        flat.final_om_q
+    );
 
-    Szekeres1BenchmarkResults { flat, curv }
+    Szekeres1BenchmarkResults { flat }
 }
 
 // ==============================================================================
@@ -3149,6 +3080,1423 @@ pub fn run_benchmark_etk_3dsin(out_dir: &Path, n_grid: usize) -> Etk3dSinResults
     }
 }
 
+// ==============================================================================
+// BENCHMARK 13: REVERSIBLE VIRIAL-LATCH CALIBRATION & PHYSICAL ROBUSTNESS AUDIT
+// ==============================================================================
+
+#[derive(Clone, Debug)]
+pub struct LatchHaloBounceResult {
+    pub latched_step: usize,
+    pub unlatch_count: usize,
+    pub final_virialized: bool,
+    pub max_rgyr_post_latch: f64,
+    pub max_2k_w_post_latch: f64,
+    pub max_a_diff_vs_irrev: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchVoidGrazeResult {
+    pub a_exact_final: f64,
+    pub a_irrev_mild_final: f64,
+    pub a_rev_mild_final: f64,
+    pub a_irrev_pinch_final: f64,
+    pub a_rev_pinch_final: f64,
+    pub err_irrev_mild_pct: f64,
+    pub err_rev_mild_pct: f64,
+    pub err_irrev_pinch_pct: f64,
+    pub err_rev_pinch_pct: f64,
+    pub rev_mild_latched: bool,
+    pub rev_pinch_unlatch_count: usize,
+    pub rev_pinch_final_virialized: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchVoidInCloudResult {
+    pub peak_rgyr_early: f64,
+    pub min_rgyr_late: f64,
+    pub latched_step: usize,
+    pub post_crush_unlatches: usize,
+    pub final_virialized: bool,
+    pub final_2k_w: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchSweepEntry {
+    pub name: String,
+    pub n_basins: usize,
+    pub final_virialized: usize,
+    pub unlatch_total: usize,
+    pub chatter_events: usize,
+    pub fp_halo_unlatches: usize,
+    pub i_med_pct: f64,
+    pub i_max_pct: f64,
+    pub a_d_final: f64,
+    pub h_d_final: f64,
+    pub om_r_final: f64,
+    pub om_q_final: f64,
+    pub rel_dh_vs_default_pct: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct LatchChatterStressResult {
+    pub zero_hyst_transitions: usize,
+    pub calibrated_transitions: usize,
+    pub zero_hyst_chatter_events: usize,
+    pub calibrated_chatter_events: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct VirialLatchCalibrationResults {
+    pub halo_bounce: LatchHaloBounceResult,
+    pub void_graze: LatchVoidGrazeResult,
+    pub void_in_cloud: LatchVoidInCloudResult,
+    pub sweep: Vec<LatchSweepEntry>,
+    pub chatter_stress: LatchChatterStressResult,
+}
+
+/// Helper: builds an exact compensated 3-zone LTB initial condition (`core`, `shell`, `exterior`).
+fn build_ltb_3zone_ic(
+    n_grid: usize,
+    box_size: f64,
+    h0: f64,
+    a_init: f64,
+    t_init: f64,
+    r1: f64,
+    r2: f64,
+    k_profile: &dyn Fn(f64) -> f64,
+    core_is_void: bool,
+) -> (
+    Vec<[f64; 3]>,
+    Vec<[f64; 3]>,
+    LagrangianBoundaryMesh,
+    Vec<DomainInput>,
+) {
+    let half_l = 0.5 * box_size;
+    let dx = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+    let h_init = h0 / a_init.powf(1.5);
+
+    let mut pos_init = Vec::with_capacity(n_tot);
+    let mut vel_init = Vec::with_capacity(n_tot);
+    let mut cell_basin_id = vec![2usize; n_tot];
+    let mut counts = [0usize; 3];
+    let mut i_sums = [0.0_f64; 3];
+
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = (ix * n_grid + iy) * n_grid + iz;
+                let mut dq = [qx - half_l, qy - half_l, qz - half_l];
+                for c in 0..3 {
+                    dq[c] -= box_size * (dq[c] / box_size).round();
+                }
+                let q = (dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2]).sqrt();
+                let k_q = k_profile(q);
+                let (a_q, adot_q, _) = eval_exact_ltb_state(t_init, h0, k_q);
+                let ratio = a_q / a_init;
+                pos_init.push([
+                    (half_l + ratio * dq[0]).rem_euclid(box_size),
+                    (half_l + ratio * dq[1]).rem_euclid(box_size),
+                    (half_l + ratio * dq[2]).rem_euclid(box_size),
+                ]);
+                let u_fac = a_init * (adot_q - h_init * a_q);
+                vel_init.push([u_fac * dq[0], u_fac * dq[1], u_fac * dq[2]]);
+
+                let i_loc = 3.0 * (ratio - 1.0);
+                let bid = if q <= r1 {
+                    0usize
+                } else if q < r2 {
+                    1usize
+                } else {
+                    2usize
+                };
+                cell_basin_id[idx] = bid;
+                counts[bid] += 1;
+                i_sums[bid] += i_loc;
+            }
+        }
+    }
+
+    assert!(counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+    let w: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+    let i_av: Vec<f64> = (0..3).map(|b| i_sums[b] / (counts[b] as f64)).collect();
+    let is_void_vec = vec![core_is_void, !core_is_void, false];
+
+    let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+        n_grid,
+        box_size,
+        3,
+        cell_basin_id,
+        w.clone(),
+        is_void_vec,
+    );
+    let dom_inputs: Vec<DomainInput> = (0..3)
+        .map(|b| {
+            let ib = i_av[b];
+            DomainInput {
+                w_lagrangian: w[b],
+                i_av: ib,
+                ii_av: (ib * ib) / 3.0,
+                iii_av: (ib * ib * ib) / 27.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: (w[b] * box_size.powi(3)).cbrt(),
+            }
+        })
+        .collect();
+    (pos_init, vel_init, bmesh, dom_inputs)
+}
+
+/// Part A: Bound spherical top-hat/LTB overdensity collapse through turnaround, caustic crossing,
+/// and multi-stream virial bounce. Verifies 0% false-positive halo unlatching under reversible mode.
+fn bench13_part_a_bound_halo_bounce(n_grid: usize) -> LatchHaloBounceResult {
+    let box_size = 64.0_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.90_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let r1 = 0.24 * box_size;
+    let r2 = 0.42 * box_size;
+    // Strong positive curvature -> turnaround at a ~ 0.16, shell-crossing & virial bounce by a ~ 0.30
+    let k0 = 12.0 * h0 * h0;
+    let k_prof = |q: f64| -> f64 {
+        if q <= r1 {
+            k0
+        } else if q >= r2 {
+            0.0
+        } else {
+            let s = (q - r1) / (r2 - r1);
+            k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+        }
+    };
+
+    let (pos0, vel0, bmesh, dom_inputs) =
+        build_ltb_3zone_ic(n_grid, box_size, h0, a_init, t_init, r1, r2, &k_prof, false);
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos0,
+        vel0,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::EdS,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    sim.recompute_forces();
+
+    let mut tr_irrev = DomainTracker::new(
+        "halo_irrev".to_string(),
+        0,
+        bmesh.clone(),
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    tr_irrev.virial_latch_mode = VirialLatchMode::Irreversible;
+
+    let mut tr_rev = DomainTracker::new(
+        "halo_rev".to_string(),
+        0,
+        bmesh,
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    tr_rev.virial_latch_mode = VirialLatchMode::ReversibleRiemannianDispersion;
+    tr_rev.virial_latch_params = ReversibleLatchParams::default();
+
+    let r_gyr0 = tr_rev.boundary_mesh.r_gyr_lagrangian[0];
+
+    let mut latched_step = 0usize;
+    let mut max_rgyr_post_latch = 0.0_f64;
+    let mut max_2k_w_post_latch = 0.0_f64;
+    let mut max_a_diff_vs_irrev = 0.0_f64;
+    let mut step = 0usize;
+
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let coord_vel = sim.coordinate_velocities_supercomoving();
+        let b_states = tr_rev.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &coord_vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start = tr_rev.prev_t_gyr;
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+
+        let use_irrev = prepare_virial_and_triggers(
+            &mut tr_irrev,
+            Some(&b_states),
+            t_start,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        commit_tracker_step(
+            &mut tr_irrev,
+            Some(&b_states),
+            &use_irrev,
+            "Phase2_TetPM",
+            step,
+            t_start,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+
+        let use_rev = prepare_virial_and_triggers(
+            &mut tr_rev,
+            Some(&b_states),
+            t_start,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        commit_tracker_step(
+            &mut tr_rev,
+            Some(&b_states),
+            &use_rev,
+            "Phase2_TetPM",
+            step,
+            t_start,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+
+        if tr_rev.is_virialised[0] && latched_step == 0 {
+            latched_step = step;
+        }
+        if latched_step > 0 {
+            let r_ratio = b_states[0].r_gyr_comoving / r_gyr0;
+            max_rgyr_post_latch = max_rgyr_post_latch.max(r_ratio);
+            if b_states[0].virial_ratio_2k_w.is_finite() {
+                max_2k_w_post_latch = max_2k_w_post_latch.max(b_states[0].virial_ratio_2k_w);
+            }
+        }
+        let a_diff = (tr_rev.a_sub[0] - tr_irrev.a_sub[0]).abs() / tr_irrev.a_sub[0].max(1e-12);
+        max_a_diff_vs_irrev = max_a_diff_vs_irrev.max(a_diff);
+    }
+
+    LatchHaloBounceResult {
+        latched_step,
+        unlatch_count: tr_rev.virial_unlatch_count,
+        final_virialized: tr_rev.is_virialised[0],
+        max_rgyr_post_latch,
+        max_2k_w_post_latch,
+        max_a_diff_vs_irrev,
+    }
+}
+
+/// Part B: Compensated LTB void subjected to transient wall-grazing (mild face folding) and
+/// transient severe pinch, compared directly against the exact analytical LTB void trajectory.
+fn bench13_part_b_ltb_void_wall_graze(n_grid: usize) -> LatchVoidGrazeResult {
+    let box_size = 64.0_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.55_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let r1 = 0.24 * box_size;
+    let r2 = 0.42 * box_size;
+    let k0 = -4.0 * h0 * h0;
+    let k_prof = |q: f64| -> f64 {
+        if q <= r1 {
+            k0
+        } else if q >= r2 {
+            0.0
+        } else {
+            let s = (q - r1) / (r2 - r1);
+            k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+        }
+    };
+
+    let (pos0, vel0, bmesh, dom_inputs) =
+        build_ltb_3zone_ic(n_grid, box_size, h0, a_init, t_init, r1, r2, &k_prof, true);
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos0,
+        vel0,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::EdS,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    sim.recompute_forces();
+
+    let make_tracker = |name: &str, mode: VirialLatchMode| -> DomainTracker {
+        let mut tr = DomainTracker::new(
+            name.to_string(),
+            0,
+            bmesh.clone(),
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        tr.virial_latch_mode = mode;
+        tr.virial_latch_params = ReversibleLatchParams::default();
+        tr
+    };
+
+    // Two scenarios tracked in parallel on the exact same 3D N-body void evolution:
+    // 1) Mild wall-brush at a ~ 0.14: surface face folding = 0.32 & v_raw = 0.35 v_lag while 3D cloud is expanding
+    // 2) Severe transient pinch at a ~ 0.14: folded_area_frac = 0.50 (forces initial latch in both modes),
+    //    then returns to live 3D N-body geometry so reversible latch must recover the exact LTB void.
+    let mut tr_irrev_mild = make_tracker("void_irrev_mild", VirialLatchMode::Irreversible);
+    let mut tr_rev_mild = make_tracker(
+        "void_rev_mild",
+        VirialLatchMode::ReversibleRiemannianDispersion,
+    );
+    let mut tr_irrev_pinch = make_tracker("void_irrev_pinch", VirialLatchMode::Irreversible);
+    let mut tr_rev_pinch = make_tracker(
+        "void_rev_pinch",
+        VirialLatchMode::ReversibleRiemannianDispersion,
+    );
+
+    let v_lag0 = bmesh.w_lagrangian[0] * box_size.powi(3);
+    let mut injected = false;
+    let mut rev_mild_latched = false;
+    let mut step = 0usize;
+
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let coord_vel = sim.coordinate_velocities_supercomoving();
+        let b_live = bmesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &coord_vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let mut b_mild = b_live.clone();
+        let mut b_pinch = b_live.clone();
+
+        if !injected && diag.a_d >= 0.14 {
+            injected = true;
+            // Mild wall brush on the expanding void boundary (3D cloud r_gyr_comoving stays untouched!)
+            b_mild[0].v_raw_signed = 0.35 * v_lag0;
+            b_mild[0].folded_area_frac = 0.32;
+            // Severe 1-step transient pinch on the boundary (exceeds 0.45 severe-fold threshold)
+            b_pinch[0].v_raw_signed = 0.35 * v_lag0;
+            b_pinch[0].folded_area_frac = 0.50;
+        }
+
+        let t_start = tr_rev_mild.prev_t_gyr;
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+
+        for (tr, bs) in [
+            (&mut tr_irrev_mild, &b_mild),
+            (&mut tr_rev_mild, &b_mild),
+            (&mut tr_irrev_pinch, &b_pinch),
+            (&mut tr_rev_pinch, &b_pinch),
+        ] {
+            let use_v = prepare_virial_and_triggers(
+                tr,
+                Some(bs),
+                t_start,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+            );
+            commit_tracker_step(
+                tr,
+                Some(bs),
+                &use_v,
+                "Phase2_TetPM",
+                step,
+                t_start,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                diag.max_velocity_kms,
+                0,
+                0,
+                diag.inverted_tets,
+            );
+        }
+        if tr_rev_mild.is_virialised[0] {
+            rev_mild_latched = true;
+        }
+    }
+
+    let (a_exact_final, _, _) = eval_exact_ltb_state(sim.t_cosmic_gyr, h0, k0);
+    let rel_pct = |a_num: f64| 100.0 * (a_num - a_exact_final).abs() / a_exact_final;
+
+    LatchVoidGrazeResult {
+        a_exact_final,
+        a_irrev_mild_final: tr_irrev_mild.a_sub[0],
+        a_rev_mild_final: tr_rev_mild.a_sub[0],
+        a_irrev_pinch_final: tr_irrev_pinch.a_sub[0],
+        a_rev_pinch_final: tr_rev_pinch.a_sub[0],
+        err_irrev_mild_pct: rel_pct(tr_irrev_mild.a_sub[0]),
+        err_rev_mild_pct: rel_pct(tr_rev_mild.a_sub[0]),
+        err_irrev_pinch_pct: rel_pct(tr_irrev_pinch.a_sub[0]),
+        err_rev_pinch_pct: rel_pct(tr_rev_pinch.a_sub[0]),
+        rev_mild_latched,
+        rev_pinch_unlatch_count: tr_rev_pinch.virial_unlatch_count,
+        rev_pinch_final_virialized: tr_rev_pinch.is_virialised[0],
+    }
+}
+
+/// Part C: Sheth & van de Weygaert (2004) void-in-cloud gravitational crushing.
+/// A small mildly underdense pocket (`r <= r_inner`) embedded inside a much stronger collapsing
+/// overdense cloud (`r_inner < r <= r_cloud`). The pocket initially expands (`r_gyr > r_lag`)
+/// before the collapsing enclosing shell overtakes and crushes it into a bound virialized object.
+fn bench13_part_c_void_in_cloud(n_grid: usize) -> LatchVoidInCloudResult {
+    let box_size = 64.0_f64;
+    let half_l = 0.5 * box_size;
+    let dx = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 0.90_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init = h0 / a_init.powf(1.5);
+
+    let r_inner = 0.14 * box_size;
+    let r_cloud = 0.30 * box_size;
+    let r_comp = 0.45 * box_size;
+
+    // Construct a smooth compensated radial overdensity profile:
+    //   delta_init(q) = -0.05 for q < r_inner (mild underdense void pocket)
+    //                 = +0.42 for r_inner < q < r_cloud (massive collapsing enclosing cloud)
+    //                 = compensated negative rim for r_cloud < q < r_comp so total M_excess = 0.
+    // Integrate M_excess(q) = 3/q^3 \int_0^q delta(r) r^2 dr on a fine 1D radial grid to obtain
+    // the exact spherical Zel'dovich displacement Psi_r(q) = -(q/3) * bar_delta(q).
+    let n_rad = 4096usize;
+    let r_max = r_comp;
+    let dr = r_max / (n_rad as f64);
+    let smooth_step = |x: f64| -> f64 {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let delta_raw = |r: f64| -> f64 {
+        if r >= r_comp {
+            return 0.0;
+        }
+        let w_in = 1.0 - smooth_step((r - r_inner) / (0.25 * r_inner));
+        let w_cloud = smooth_step((r - r_inner) / (0.25 * r_inner))
+            * (1.0 - smooth_step((r - 0.88 * r_cloud) / (0.24 * r_cloud)));
+        -0.05 * w_in + 0.42 * w_cloud
+    };
+    let rim_window = |r: f64| -> f64 {
+        if r <= r_cloud || r >= r_comp {
+            0.0
+        } else {
+            let s = (r - r_cloud) / (r_comp - r_cloud);
+            (PI * s).sin().powi(2)
+        }
+    };
+    // Solve compensation amplitude c_rim so \int_0^{r_comp} (delta_raw + c_rim * rim_window) r^2 dr = 0
+    let mut num = 0.0_f64;
+    let mut den = 0.0_f64;
+    for i in 0..n_rad {
+        let r = (i as f64 + 0.5) * dr;
+        num += delta_raw(r) * r * r * dr;
+        den += rim_window(r) * r * r * dr;
+    }
+    let c_rim = -num / den.max(1e-30);
+
+    let mut bar_delta_tab = vec![0.0_f64; n_rad + 1];
+    let mut cum_m = 0.0_f64;
+    bar_delta_tab[0] = delta_raw(0.0);
+    for i in 1..=n_rad {
+        let r_mid = (i as f64 - 0.5) * dr;
+        let d_mid = delta_raw(r_mid) + c_rim * rim_window(r_mid);
+        cum_m += d_mid * r_mid * r_mid * dr;
+        let r_hi = (i as f64) * dr;
+        bar_delta_tab[i] = 3.0 * cum_m / (r_hi * r_hi * r_hi);
+    }
+    let lookup_bar_delta = |q: f64| -> f64 {
+        if q >= r_max {
+            return 0.0;
+        }
+        let u = (q / dr).clamp(0.0, (n_rad - 1) as f64);
+        let i0 = u.floor() as usize;
+        let frac = u - (i0 as f64);
+        bar_delta_tab[i0] * (1.0 - frac) + bar_delta_tab[i0 + 1] * frac
+    };
+
+    let mut pos_init = Vec::with_capacity(n_tot);
+    let mut vel_init = Vec::with_capacity(n_tot);
+    let mut cell_basin_id = vec![2usize; n_tot];
+    let mut counts = [0usize; 3];
+    let mut i_sums = [0.0_f64; 3];
+
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = (ix * n_grid + iy) * n_grid + iz;
+                let mut dq = [qx - half_l, qy - half_l, qz - half_l];
+                for c in 0..3 {
+                    dq[c] -= box_size * (dq[c] / box_size).round();
+                }
+                let q = (dq[0] * dq[0] + dq[1] * dq[1] + dq[2] * dq[2]).sqrt();
+                let bd = lookup_bar_delta(q);
+                // Linear growing-mode Zel'dovich displacement Psi = -(bd / 3) * dq
+                let disp_fac = -bd / 3.0;
+                let px = disp_fac * dq[0];
+                let py = disp_fac * dq[1];
+                let pz = disp_fac * dq[2];
+                pos_init.push([
+                    (qx + px).rem_euclid(box_size),
+                    (qy + py).rem_euclid(box_size),
+                    (qz + pz).rem_euclid(box_size),
+                ]);
+                // Supercomoving velocity u = a^2 * (dx/dt) = a^2 * H * Psi
+                let u_fac = a_init * a_init * h_init;
+                vel_init.push([u_fac * px, u_fac * py, u_fac * pz]);
+
+                let d_loc = delta_raw(q) + c_rim * rim_window(q);
+                let bid = if q <= r_inner {
+                    0usize
+                } else if q <= r_comp {
+                    1usize
+                } else {
+                    2usize
+                };
+                cell_basin_id[idx] = bid;
+                counts[bid] += 1;
+                i_sums[bid] += -d_loc; // I = div_q Psi = -delta
+            }
+        }
+    }
+
+    assert!(counts[0] > 0 && counts[1] > 0 && counts[2] > 0);
+    let w: Vec<f64> = counts.iter().map(|&c| (c as f64) / (n_tot as f64)).collect();
+    let i_av: Vec<f64> = (0..3).map(|b| i_sums[b] / (counts[b] as f64)).collect();
+    // Basin 0 starts out genuinely underdense (void-in-cloud)!
+    assert!(
+        i_av[0] > 0.0,
+        "Expected void-in-cloud inner pocket to start underdense (I > 0), got {}",
+        i_av[0]
+    );
+
+    let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+        n_grid,
+        box_size,
+        3,
+        cell_basin_id,
+        w.clone(),
+        vec![true, false, false],
+    );
+    let dom_inputs: Vec<DomainInput> = (0..3)
+        .map(|b| {
+            let ib = i_av[b];
+            DomainInput {
+                w_lagrangian: w[b],
+                i_av: ib,
+                ii_av: (ib * ib) / 3.0,
+                iii_av: (ib * ib * ib) / 27.0,
+                sigma_v_kms: 0.0,
+                l_eff_mpc: (w[b] * box_size.powi(3)).cbrt(),
+            }
+        })
+        .collect();
+
+    let mut tr = DomainTracker::new(
+        "void_in_cloud".to_string(),
+        0,
+        bmesh,
+        &dom_inputs,
+        a_init,
+        h0,
+        box_size,
+    );
+    tr.virial_latch_mode = VirialLatchMode::ReversibleRiemannianDispersion;
+    tr.virial_latch_params = ReversibleLatchParams::default();
+
+    let mut sim = TetPmSimulation::new_with_params(
+        n_grid,
+        box_size,
+        1.0e14,
+        pos_init,
+        vel_init,
+        Vec::new(),
+        h0,
+        1.0,
+        a_init,
+        t_init,
+        CosmologyMode::EdS,
+        crate::apsd::ApsdConfig::disabled(),
+    );
+    sim.recompute_forces();
+
+    let r_gyr0 = tr.boundary_mesh.r_gyr_lagrangian[0];
+
+    let mut peak_rgyr_early = 0.0_f64;
+    let mut min_rgyr_late = f64::INFINITY;
+    let mut latched_step = 0usize;
+    let mut unlatches_at_latch = 0usize;
+    let mut final_2k_w = 0.0_f64;
+    let mut step = 0usize;
+
+    while sim.a_d < a_end && step < 400 {
+        step += 1;
+        let diag = sim.step(None);
+        let h_box = sim.hubble_inv_gyr();
+        let coord_vel = sim.coordinate_velocities_supercomoving();
+        let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+            &sim.pos,
+            &coord_vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            diag.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+        );
+        let t_start = tr.prev_t_gyr;
+        let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+        let use_v = prepare_virial_and_triggers(
+            &mut tr,
+            Some(&b_states),
+            t_start,
+            diag.t_cosmic_gyr,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+        );
+        commit_tracker_step(
+            &mut tr,
+            Some(&b_states),
+            &use_v,
+            "Phase2_TetPM",
+            step,
+            t_start,
+            diag.t_cosmic_gyr,
+            1.0 / diag.a_d - 1.0,
+            a_eds,
+            diag.a_d,
+            h_box,
+            DomainEvolutionMode::TetpmDirect,
+            diag.max_velocity_kms,
+            0,
+            0,
+            diag.inverted_tets,
+        );
+
+        let r_ratio = b_states[0].r_gyr_comoving / r_gyr0;
+        if diag.a_d <= 0.16 {
+            peak_rgyr_early = peak_rgyr_early.max(r_ratio);
+        }
+        min_rgyr_late = min_rgyr_late.min(r_ratio);
+        final_2k_w = b_states[0].virial_ratio_2k_w;
+
+        if tr.is_virialised[0] && latched_step == 0 {
+            latched_step = step;
+            unlatches_at_latch = tr.virial_unlatch_count;
+        }
+    }
+
+    LatchVoidInCloudResult {
+        peak_rgyr_early,
+        min_rgyr_late,
+        latched_step,
+        post_crush_unlatches: tr.virial_unlatch_count.saturating_sub(unlatches_at_latch),
+        final_virialized: tr.is_virialised[0],
+        final_2k_w,
+    }
+}
+
+/// Part D: Deterministic 3D Gaussian cosmic-web multi-basin nonlinear sweep across irreversible,
+/// zero-hysteresis, calibrated default, and perturbed deadband variants.
+fn bench13_part_d_multibasin_sensitivity_sweep(n_grid: usize) -> Vec<LatchSweepEntry> {
+    let box_size = 32.0_f64;
+    let dx = box_size / (n_grid as f64);
+    let n_tot = n_grid * n_grid * n_grid;
+    let h0_kmsmpc = 70.0_f64;
+    let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+    let t1_gyr = (2.0 / 3.0) / h0;
+    let a_init = 0.05_f64;
+    let a_end = 1.00_f64;
+    let t_init = t1_gyr * a_init.powf(1.5);
+    let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+
+    // Deterministic SplitMix64 + Box-Muller 3D Gaussian random density field smoothed at 1.0 dx,
+    // then solved via exact periodic FFT Poisson (nabla^2 phi = delta => Psi = -nabla phi).
+    // Produces a realistic multi-scale cosmic web of halos, walls, filaments, and sandwiched
+    // proto-voids (~80-300+ basins across n_grid = 16..24) where genuine wall-grazing & unlatching occur.
+    let mut rng_state: u64 = 0x5CA1_AB13_9E37_79B9;
+    let mut next_u01 = || -> f64 {
+        rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        ((z >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+    };
+    let mut delta_raw = vec![0.0_f64; n_tot];
+    for i in 0..n_tot {
+        let u1 = next_u01().max(1e-12);
+        let u2 = next_u01();
+        delta_raw[i] = (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos();
+    }
+
+    let solver = crate::poisson::PoissonSolver3D::new(
+        n_grid,
+        box_size,
+        crate::poisson::GravityUnits::DirectFactor(1.0),
+    );
+    let delta_smooth = solver.smooth_field_gaussian(&delta_raw, 0.85 * dx);
+    let mean_d = delta_smooth.iter().sum::<f64>() / (n_tot as f64);
+    let var_d = delta_smooth
+        .iter()
+        .map(|&d| (d - mean_d).powi(2))
+        .sum::<f64>()
+        / (n_tot as f64);
+    let std_d = var_d.sqrt().max(1e-12);
+    // Target sigma(delta_init) = 0.28 at a_init = 0.05 -> linear sigma(a=1.0) = 5.6
+    // (galaxy-to-group nonlinear cosmic web where ~60% of basins collapse and walls pinch proto-voids).
+    let delta_ic: Vec<f64> = delta_smooth
+        .iter()
+        .map(|&d| 0.28 * (d - mean_d) / std_d)
+        .collect();
+    let (_phi, raw_px, raw_py, raw_pz) = solver.solve_poisson_and_forces(&delta_ic, 1.0, false);
+
+    let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+    for ix in 0..n_grid {
+        let qx = (ix as f64) * dx;
+        for iy in 0..n_grid {
+            let qy = (iy as f64) * dx;
+            for iz in 0..n_grid {
+                let qz = (iz as f64) * dx;
+                let idx = sheet.idx(ix, iy, iz);
+                let px = raw_px[idx];
+                let py = raw_py[idx];
+                let pz = raw_pz[idx];
+                sheet.psi_x[idx] = px;
+                sheet.psi_y[idx] = py;
+                sheet.psi_z[idx] = pz;
+                sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                sheet.vx[idx] = a_init * h_init_kmsmpc * px;
+                sheet.vy[idx] = a_init * h_init_kmsmpc * py;
+                sheet.vz[idx] = a_init * h_init_kmsmpc * pz;
+            }
+        }
+    }
+
+    let cells = crate::watershed::compute_cell_quantities(&sheet, a_init.sqrt() / h0_kmsmpc);
+    let ws_p = crate::watershed::compute_watershed_partition_full(&sheet, &cells, 2);
+    let n_basins = ws_p.basins.len();
+    let ws_bmesh = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &ws_p);
+    let ws_inputs: Vec<DomainInput> = ws_p
+        .basins
+        .iter()
+        .map(|b| DomainInput {
+            w_lagrangian: b.w_lagrangian,
+            i_av: b.i_av,
+            ii_av: b.ii_av,
+            iii_av: b.iii_av,
+            sigma_v_kms: b.sigma_v,
+            l_eff_mpc: b.l_eff_mpch / crate::watershed::H_EFF_REF,
+        })
+        .collect();
+    let ws_w_spatial: Vec<f64> = ws_p.basins.iter().map(|b| b.w_spatial_initial).collect();
+
+    let (mut pos0, tets0) = generate_kuhn_mesh(n_grid);
+    for i in 0..n_tot {
+        pos0[i] = [sheet.x[i], sheet.y[i], sheet.z[i]];
+    }
+    let u_scale = a_init / KMS_PER_MPCGYR;
+    let vel0: Vec<[f64; 3]> = (0..n_tot)
+        .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+        .collect();
+
+    let configs: [(&str, VirialLatchMode, ReversibleLatchParams); 6] = [
+        (
+            "irreversible",
+            VirialLatchMode::Irreversible,
+            ReversibleLatchParams::default(),
+        ),
+        (
+            "zero_hysteresis",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.01,
+                rgyr_latch_ratio: 0.95,
+                rgyr_unlatch_ratio: 0.95,
+                fold_latch_max: 0.45,
+                fold_unlatch_max: 0.45,
+                virial_q_unlatch: 1.75,
+            },
+        ),
+        (
+            "calibrated_default",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams::default(),
+        ),
+        (
+            "tighter_deadband",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.10,
+                rgyr_latch_ratio: 0.97,
+                rgyr_unlatch_ratio: 1.03,
+                fold_latch_max: 0.45,
+                fold_unlatch_max: 0.42,
+                virial_q_unlatch: 1.90,
+            },
+        ),
+        (
+            "wider_deadband",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.22,
+                rgyr_latch_ratio: 0.92,
+                rgyr_unlatch_ratio: 1.08,
+                fold_latch_max: 0.50,
+                fold_unlatch_max: 0.35,
+                virial_q_unlatch: 2.20,
+            },
+        ),
+        (
+            "strict_energy",
+            VirialLatchMode::ReversibleRiemannianDispersion,
+            ReversibleLatchParams {
+                v_unlatch_frac: 0.20,
+                rgyr_latch_ratio: 0.95,
+                rgyr_unlatch_ratio: 1.10,
+                fold_latch_max: 0.45,
+                fold_unlatch_max: 0.38,
+                virial_q_unlatch: 2.50,
+            },
+        ),
+    ];
+
+    let box_vol = box_size.powi(3);
+    let r_gyr_refs: Vec<f64> = (0..n_basins)
+        .map(|k| {
+            let rg = ws_bmesh.r_gyr_lagrangian[k];
+            if rg > 0.0 {
+                rg
+            } else {
+                let r_lag = (3.0 * ws_bmesh.w_lagrangian[k] * box_vol / (4.0 * PI))
+                    .cbrt()
+                    .max(1e-12);
+                (0.6_f64).sqrt() * r_lag
+            }
+        })
+        .collect();
+
+    let mut entries = Vec::with_capacity(configs.len());
+
+    for &(name, mode, params) in &configs {
+        let mut tr = DomainTracker::new_with_spatial_weights(
+            name.to_string(),
+            0,
+            ws_bmesh.clone(),
+            &ws_inputs,
+            Some(&ws_w_spatial),
+            a_init,
+            h0,
+            box_size,
+        );
+        tr.virial_latch_mode = mode;
+        tr.virial_latch_params = params;
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos0.clone(),
+            vel0.clone(),
+            tets0.clone(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::Backreaction,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.recompute_forces();
+
+        let mut last_unlatch_step = vec![0usize; n_basins];
+        let mut ever_unlatched = vec![false; n_basins];
+        let mut chatter_events = 0usize;
+        let mut final_b_states = Vec::new();
+        let mut step = 0usize;
+
+        while sim.a_d < a_end && step < 300 {
+            step += 1;
+            let diag = sim.step(None);
+            let h_box = sim.hubble_inv_gyr();
+            let coord_vel = sim.coordinate_velocities_supercomoving();
+            let b_states = tr.boundary_mesh.evaluate_basins_tetpm_with_virial(
+                &sim.pos,
+                &coord_vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                diag.a_d,
+                h_box,
+                sim.h0_inv_gyr,
+                sim.omega_m,
+            );
+            let prev_vir = tr.is_virialised.clone();
+            let t_start = tr.prev_t_gyr;
+            let use_v = prepare_virial_and_triggers(
+                &mut tr,
+                Some(&b_states),
+                t_start,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+            );
+
+            for k in 0..n_basins {
+                if prev_vir[k] && !tr.is_virialised[k] {
+                    ever_unlatched[k] = true;
+                    last_unlatch_step[k] = step;
+                } else if !prev_vir[k]
+                    && tr.is_virialised[k]
+                    && last_unlatch_step[k] > 0
+                    && step.saturating_sub(last_unlatch_step[k]) <= 3
+                {
+                    chatter_events += 1;
+                }
+            }
+
+            let q_pred = preview_backreaction_q_from_prepared(
+                &tr,
+                Some(&b_states),
+                &use_v,
+                t_start,
+                diag.t_cosmic_gyr,
+                diag.a_d,
+                h_box,
+                DomainEvolutionMode::TetpmDirect,
+                BackreactionEstimator::Total,
+            );
+            let (h_r, _, _, _, _) = sim.refine_backreaction_step(q_pred);
+            let a_eds = (diag.t_cosmic_gyr / t1_gyr).powf(2.0 / 3.0);
+            commit_tracker_step(
+                &mut tr,
+                Some(&b_states),
+                &use_v,
+                "Phase2_TetPM",
+                step,
+                t_start,
+                diag.t_cosmic_gyr,
+                1.0 / diag.a_d - 1.0,
+                a_eds,
+                diag.a_d,
+                h_r,
+                DomainEvolutionMode::TetpmDirect,
+                diag.max_velocity_kms,
+                0,
+                0,
+                diag.inverted_tets,
+            );
+            let rec = tr.history.last().unwrap();
+            sim.refine_backreaction_step(rec.q_total_gyr2);
+            final_b_states = b_states;
+        }
+
+        // Count false-positive halo unlatches: basins unlatched during the run that end up
+        // genuinely collapsed & gravitationally bound (r_gyr < 0.80 r_lag && 2K/|W| < 1.5).
+        let mut fp_halo_unlatches = 0usize;
+        for k in 0..n_basins {
+            if ever_unlatched[k] && k < final_b_states.len() {
+                let st = &final_b_states[k];
+                let r_ratio = st.r_gyr_comoving / r_gyr_refs[k];
+                if r_ratio < 0.80
+                    && st.potential_energy_spec < 0.0
+                    && st.virial_ratio_2k_w < 1.5
+                {
+                    fp_halo_unlatches += 1;
+                }
+            }
+        }
+
+        let n_hist = tr.history.len();
+        let mut integ_errs: Vec<f64> = Vec::with_capacity(n_hist);
+        for i in 1..n_hist.saturating_sub(1) {
+            let r_prev = &tr.history[i - 1];
+            let r_curr = &tr.history[i];
+            let r_next = &tr.history[i + 1];
+            let dt = r_next.t_gyr - r_prev.t_gyr;
+            if dt <= 1e-12 {
+                continue;
+            }
+            let h_prev = r_prev.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let h_curr = r_curr.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let h_next = r_next.h_eff_kmsmpc / KMS_PER_MPCGYR;
+            let q_prev = -6.0 * h_prev * h_prev * r_prev.om_q_eff;
+            let q_next = -6.0 * h_next * h_next * r_next.om_q_eff;
+            let rc_prev = -6.0 * h_prev * h_prev * r_prev.om_r_eff;
+            let rc_next = -6.0 * h_next * h_next * r_next.om_r_eff;
+            let d_a6q = (r_next.a_eff.powi(6) * q_next - r_prev.a_eff.powi(6) * q_prev) / dt;
+            let d_a2r = (r_next.a_eff.powi(2) * rc_next - r_prev.a_eff.powi(2) * rc_prev) / dt;
+            let lhs = (d_a6q + r_curr.a_eff.powi(4) * d_a2r).abs();
+            let norm = (6.0 * r_curr.a_eff.powi(6) * h_curr.powi(3)).max(1e-30);
+            let val = 100.0 * lhs / norm;
+            if val.is_finite() {
+                integ_errs.push(val);
+            }
+        }
+        integ_errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let i_med_pct = if integ_errs.is_empty() {
+            0.0
+        } else {
+            integ_errs[integ_errs.len() / 2]
+        };
+        let i_max_pct = integ_errs.last().copied().unwrap_or(0.0);
+        let last = tr.history.last().unwrap();
+
+        entries.push(LatchSweepEntry {
+            name: name.to_string(),
+            n_basins,
+            final_virialized: tr.is_virialised.iter().filter(|&&v| v).count(),
+            unlatch_total: tr.virial_unlatch_count,
+            chatter_events,
+            fp_halo_unlatches,
+            i_med_pct,
+            i_max_pct,
+            a_d_final: last.a_eff,
+            h_d_final: last.h_eff_kmsmpc,
+            om_r_final: last.om_r_eff,
+            om_q_final: last.om_q_eff,
+            rel_dh_vs_default_pct: 0.0,
+        });
+    }
+
+    let h_default = entries
+        .iter()
+        .find(|e| e.name == "calibrated_default")
+        .map(|e| e.h_d_final)
+        .unwrap_or(1.0);
+    for e in &mut entries {
+        e.rel_dh_vs_default_pct = 100.0 * (e.h_d_final - h_default).abs() / h_default.max(1e-12);
+    }
+    entries
+}
+
+/// Part E: Direct hysteresis anti-chatter stress test on an oscillating caustic-margin boundary.
+/// Feeds a 40-step noisy oscillation crossing the exact single-threshold fold/gyration boundary
+/// (`folded_area_frac` oscillating in `[0.41, 0.46]`, `r_gyr / r_gyr_0` in `[0.97, 1.03]`,
+/// `2K/|W|` in `[1.80, 2.05]`), contrasting `zero_hysteresis` vs `calibrated_default`.
+fn bench13_part_e_hysteresis_chatter_stress() -> LatchChatterStressResult {
+    let n_grid = 8usize;
+    let box_size = 32.0_f64;
+    let box_vol = box_size.powi(3);
+    let a_init = 0.05_f64;
+    let h0 = 70.0 * COSM_H_0_INV_GYR;
+    let bmesh = LagrangianBoundaryMesh::from_cubic_partition(n_grid, box_size, 2, &[0.02; 8]);
+    let dom_inputs: Vec<DomainInput> = (0..8)
+        .map(|_| DomainInput {
+            w_lagrangian: 0.125,
+            i_av: 0.02,
+            ii_av: 0.0,
+            iii_av: 0.0,
+            sigma_v_kms: 0.0,
+            l_eff_mpc: 16.0,
+        })
+        .collect();
+
+    let run_osc = |params: ReversibleLatchParams| -> (usize, usize) {
+        let mut tr = DomainTracker::new(
+            "chatter".to_string(),
+            2,
+            bmesh.clone(),
+            &dom_inputs,
+            a_init,
+            h0,
+            box_size,
+        );
+        tr.virial_latch_mode = VirialLatchMode::ReversibleRiemannianDispersion;
+        tr.virial_latch_params = params;
+        tr.is_virialised[0] = true;
+
+        let v_lag = 0.125 * box_vol;
+        let r_gyr0 = tr.boundary_mesh.r_gyr_lagrangian[0];
+        let mut transitions = 0usize;
+        let mut chatter_events = 0usize;
+        let mut last_unlatch_step = 0usize;
+
+        for step in 1..=40usize {
+            let mut b_states = vec![crate::boundary::BasinBoundaryState::default(); 8];
+            let hi = step % 2 == 0;
+            for (k, st) in b_states.iter_mut().enumerate() {
+                st.volume = v_lag;
+                st.v_raw_signed = v_lag;
+                st.r_gyr_comoving = r_gyr0;
+                st.i_av = 0.05;
+                if k == 0 {
+                    // Oscillate directly across the folding (0.45) and gyration/energy margin
+                    st.volume = 0.35 * v_lag;
+                    st.v_raw_signed = 0.35 * v_lag;
+                    st.r_gyr_comoving = if hi { 1.03 * r_gyr0 } else { 0.97 * r_gyr0 };
+                    st.folded_area_frac = if hi { 0.41 } else { 0.46 };
+                    st.potential_energy_spec = -10.0;
+                    st.kinetic_energy_spec = if hi { 10.5 } else { 9.0 };
+                    st.virial_ratio_2k_w = if hi { 2.10 } else { 1.80 };
+                    st.phi_well_depth = -10.0;
+                    st.i_av = 0.2;
+                }
+            }
+            let prev = tr.is_virialised[0];
+            let t0 = 1.0 + 0.1 * (step as f64);
+            let use_v = prepare_virial_and_triggers(
+                &mut tr,
+                Some(&b_states),
+                t0,
+                t0 + 0.1,
+                0.5,
+                h0,
+                DomainEvolutionMode::TetpmDirect,
+            );
+            // Mirror `commit_tracker_step`: latching persists onto `tr.is_virialised`.
+            tr.is_virialised[0] = use_v[0];
+            let now = tr.is_virialised[0];
+            if now != prev {
+                transitions += 1;
+                if prev && !now {
+                    last_unlatch_step = step;
+                } else if !prev && now && last_unlatch_step > 0 && step - last_unlatch_step <= 3 {
+                    chatter_events += 1;
+                }
+            }
+        }
+        (transitions, chatter_events)
+    };
+
+    let (zero_t, zero_c) = run_osc(ReversibleLatchParams {
+        v_unlatch_frac: 0.01,
+        rgyr_latch_ratio: 0.95,
+        rgyr_unlatch_ratio: 0.95,
+        fold_latch_max: 0.45,
+        fold_unlatch_max: 0.45,
+        virial_q_unlatch: 1.75,
+    });
+    let (cal_t, cal_c) = run_osc(ReversibleLatchParams::default());
+
+    LatchChatterStressResult {
+        zero_hyst_transitions: zero_t,
+        calibrated_transitions: cal_t,
+        zero_hyst_chatter_events: zero_c,
+        calibrated_chatter_events: cal_c,
+    }
+}
+
+/// Runs Benchmark 13: Physical validation and calibration robustness audit for Stage 9 Task 9.2
+/// (`--reversible-virial-latch`).
+pub fn run_benchmark_virial_latch_calibration(
+    out_dir: &Path,
+    n_grid: usize,
+) -> VirialLatchCalibrationResults {
+    fs::create_dir_all(out_dir).expect("Failed to create out_dir");
+    println!("------------------------------------------------------------");
+    println!(" Benchmark 13: Reversible Virial-Latch Calibration ({}^3)  ", n_grid);
+    println!("------------------------------------------------------------");
+
+    let halo_bounce = bench13_part_a_bound_halo_bounce(n_grid);
+    println!(
+        "  [Part A: Bound Halo Bounce] latched_step={} | unlatches={} | final_vir={} | max_rgyr_post={:.3} | max_2K/|W|_post={:.3} | max_da_vs_irrev={:.2e}",
+        halo_bounce.latched_step,
+        halo_bounce.unlatch_count,
+        halo_bounce.final_virialized,
+        halo_bounce.max_rgyr_post_latch,
+        halo_bounce.max_2k_w_post_latch,
+        halo_bounce.max_a_diff_vs_irrev
+    );
+
+    let void_graze = bench13_part_b_ltb_void_wall_graze(n_grid);
+    println!(
+        "  [Part B: LTB Void Wall-Graze] a_exact={:.4} | mild_brush err: irrev={:.2}% vs rev={:.2}% (rev_latched={}) | severe_pinch err: irrev={:.2}% vs rev={:.2}% (unlatches={}, final_vir={})",
+        void_graze.a_exact_final,
+        void_graze.err_irrev_mild_pct,
+        void_graze.err_rev_mild_pct,
+        void_graze.rev_mild_latched,
+        void_graze.err_irrev_pinch_pct,
+        void_graze.err_rev_pinch_pct,
+        void_graze.rev_pinch_unlatch_count,
+        void_graze.rev_pinch_final_virialized
+    );
+
+    let void_in_cloud = bench13_part_c_void_in_cloud(n_grid);
+    println!(
+        "  [Part C: Void-in-Cloud Crush] peak_rgyr_early={:.3} -> min_rgyr_late={:.3} | latched_step={} | post_crush_unlatches={} | final_vir={} | final_2K/|W|={:.3}",
+        void_in_cloud.peak_rgyr_early,
+        void_in_cloud.min_rgyr_late,
+        void_in_cloud.latched_step,
+        void_in_cloud.post_crush_unlatches,
+        void_in_cloud.final_virialized,
+        void_in_cloud.final_2k_w
+    );
+
+    let sweep = bench13_part_d_multibasin_sensitivity_sweep(n_grid);
+    let csv_path = out_dir.join("bench13_virial_latch_sweep.csv");
+    let mut w = BufWriter::new(File::create(&csv_path).expect("Failed to create bench13 CSV"));
+    writeln!(
+        w,
+        "config,n_basins,final_vir,unlatch_total,chatter_events,fp_halo_unlatches,i_med_pct,i_max_pct,a_d_final,h_d_final,om_r_final,om_q_final,rel_dh_vs_default_pct"
+    )
+    .unwrap();
+    println!("  [Part D: 3D Multi-Basin Calibration Sensitivity Sweep]");
+    for e in &sweep {
+        println!(
+            "    {:18} | basins={:2} vir={:2} | unlatch={:2} chatter={:2} fp_halo={} | i_med={:.3}% i_max={:.3}% | H_D={:.2} (dH={:.3}%) OmR={:+.4}",
+            e.name,
+            e.n_basins,
+            e.final_virialized,
+            e.unlatch_total,
+            e.chatter_events,
+            e.fp_halo_unlatches,
+            e.i_med_pct,
+            e.i_max_pct,
+            e.h_d_final,
+            e.rel_dh_vs_default_pct,
+            e.om_r_final
+        );
+        writeln!(
+            w,
+            "{},{},{},{},{},{},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
+            e.name,
+            e.n_basins,
+            e.final_virialized,
+            e.unlatch_total,
+            e.chatter_events,
+            e.fp_halo_unlatches,
+            e.i_med_pct,
+            e.i_max_pct,
+            e.a_d_final,
+            e.h_d_final,
+            e.om_r_final,
+            e.om_q_final,
+            e.rel_dh_vs_default_pct
+        )
+        .unwrap();
+    }
+
+    let chatter_stress = bench13_part_e_hysteresis_chatter_stress();
+    println!(
+        "  [Part E: Hysteresis Chatter Stress] zero_hyst: transitions={} chatter={} | calibrated_default: transitions={} chatter={}",
+        chatter_stress.zero_hyst_transitions,
+        chatter_stress.zero_hyst_chatter_events,
+        chatter_stress.calibrated_transitions,
+        chatter_stress.calibrated_chatter_events
+    );
+
+    let json_path = out_dir.join("bench13_virial_latch_summary.json");
+    let mut wj = BufWriter::new(File::create(&json_path).expect("Failed to create bench13 JSON"));
+    writeln!(wj, "{{").unwrap();
+    writeln!(wj, "  \"n_grid\": {},", n_grid).unwrap();
+    writeln!(
+        wj,
+        "  \"part_a_bound_halo_bounce\": {{\"latched_step\": {}, \"unlatch_count\": {}, \"final_virialized\": {}, \"max_rgyr_post_latch\": {:.6}, \"max_2k_w_post_latch\": {:.6}, \"max_a_diff_vs_irrev\": {:.6e}}},",
+        halo_bounce.latched_step,
+        halo_bounce.unlatch_count,
+        halo_bounce.final_virialized,
+        halo_bounce.max_rgyr_post_latch,
+        halo_bounce.max_2k_w_post_latch,
+        halo_bounce.max_a_diff_vs_irrev
+    )
+    .unwrap();
+    writeln!(
+        wj,
+        "  \"part_b_ltb_void_wall_graze\": {{\"a_exact_final\": {:.6}, \"err_irrev_mild_pct\": {:.4}, \"err_rev_mild_pct\": {:.4}, \"rev_mild_latched\": {}, \"err_irrev_pinch_pct\": {:.4}, \"err_rev_pinch_pct\": {:.4}, \"rev_pinch_unlatch_count\": {}, \"rev_pinch_final_virialized\": {}}},",
+        void_graze.a_exact_final,
+        void_graze.err_irrev_mild_pct,
+        void_graze.err_rev_mild_pct,
+        void_graze.rev_mild_latched,
+        void_graze.err_irrev_pinch_pct,
+        void_graze.err_rev_pinch_pct,
+        void_graze.rev_pinch_unlatch_count,
+        void_graze.rev_pinch_final_virialized
+    )
+    .unwrap();
+    writeln!(
+        wj,
+        "  \"part_c_void_in_cloud\": {{\"peak_rgyr_early\": {:.6}, \"min_rgyr_late\": {:.6}, \"latched_step\": {}, \"post_crush_unlatches\": {}, \"final_virialized\": {}, \"final_2k_w\": {:.6}}},",
+        void_in_cloud.peak_rgyr_early,
+        void_in_cloud.min_rgyr_late,
+        void_in_cloud.latched_step,
+        void_in_cloud.post_crush_unlatches,
+        void_in_cloud.final_virialized,
+        void_in_cloud.final_2k_w
+    )
+    .unwrap();
+    writeln!(
+        wj,
+        "  \"part_e_hysteresis_chatter\": {{\"zero_hyst_transitions\": {}, \"zero_hyst_chatter\": {}, \"calibrated_transitions\": {}, \"calibrated_chatter\": {}}},",
+        chatter_stress.zero_hyst_transitions,
+        chatter_stress.zero_hyst_chatter_events,
+        chatter_stress.calibrated_transitions,
+        chatter_stress.calibrated_chatter_events
+    )
+    .unwrap();
+    writeln!(wj, "  \"part_d_sweep_csv\": \"bench13_virial_latch_sweep.csv\"").unwrap();
+    writeln!(wj, "}}").unwrap();
+
+    VirialLatchCalibrationResults {
+        halo_bounce,
+        void_graze,
+        void_in_cloud,
+        sweep,
+        chatter_stress,
+    }
+}
+
 #[cfg(test)]
 mod analytic_tests {
     use super::*;
@@ -3201,26 +4549,25 @@ mod analytic_tests {
     fn test_bench10_szekeres1_anisotropic_and_tetpm_integrability() {
         let dir = std::env::temp_dir().join("phase_scalav_test_bench10");
         let res = run_benchmark_szekeres1_integrability(&dir, 16);
-        for m in [&res.flat, &res.curv] {
-            assert!(m.n_basins >= 2, "Expected >=2 TWD basins in Szekeres I dipole");
-            assert!(m.max_abs_ii > 1e-4, "Expected non-zero shear invariant II");
-            assert!(m.max_abs_iii > 1e-6, "Expected non-zero triaxial invariant III");
-            assert!(
-                m.max_hamiltonian_err < 1e-12,
-                "Buchert Hamiltonian closure violated: {:.3e}",
-                m.max_hamiltonian_err
-            );
-            assert!(
-                m.max_q_torus_abs < 1e-15,
-                "T^3 signed Stokes Q_D should vanish: {:.3e}",
-                m.max_q_torus_abs
-            );
-            assert!(
-                m.median_integrability_err < 5e-3,
-                "TetpmDirect Buchert integrability median err too large: {:.3e}",
-                m.median_integrability_err
-            );
-        }
+        let m = &res.flat;
+        assert!(m.n_basins >= 2, "Expected >=2 TWD basins in Szekeres I dipole");
+        assert!(m.max_abs_ii > 1e-4, "Expected non-zero shear invariant II");
+        assert!(m.max_abs_iii > 1e-6, "Expected non-zero triaxial invariant III");
+        assert!(
+            m.max_hamiltonian_err < 1e-12,
+            "Buchert Hamiltonian closure violated: {:.3e}",
+            m.max_hamiltonian_err
+        );
+        assert!(
+            m.max_q_torus_abs < 1e-15,
+            "T^3 signed Stokes Q_D should vanish: {:.3e}",
+            m.max_q_torus_abs
+        );
+        assert!(
+            m.median_integrability_err < 5e-3,
+            "TetpmDirect Buchert integrability median err too large: {:.3e}",
+            m.median_integrability_err
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3476,5 +4823,900 @@ mod analytic_tests {
             "Post-collapse Buchert integrability max err too large: {:.3e}",
             max_integ
         );
+    }
+
+    #[test]
+    fn test_stage9_bench12_etk_flrwsolver_psi6_to_1e5() {
+        // Stage 9 Task 9.2 & 9.4 validation against Benchmark 12 (Einstein Toolkit FLRWSolver 3D sinusoid):
+        // Verifies that nonlinear Lichnerowicz psi^6(x) matches FLRWSolver weak-field (1 - Phi/(2c^2))^6
+        // to < 1e-5 across all N^3 cells, and that Tier 2 coupled (psi, w) converges to < 1e-8.
+        let n_grid = 12usize;
+        let box_size = 100.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.01_f64;
+        let a_end = 0.25_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+        let k = 2.0 * PI / box_size;
+        let dx = box_size / (n_grid as f64);
+        let amp_axis = 0.008_f64;
+
+        let n_tot = n_grid * n_grid * n_grid;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let mut vel = vec![[0.0; 3]; n_tot];
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    let px = -(amp_axis / k) * (k * qx).sin();
+                    let py = -(amp_axis / k) * (k * qy).sin();
+                    let pz = -(amp_axis / k) * (k * qz).sin();
+                    pos[idx] = [
+                        (qx + px).rem_euclid(box_size),
+                        (qy + py).rem_euclid(box_size),
+                        (qz + pz).rem_euclid(box_size),
+                    ];
+                    vel[idx] = [
+                        a_init * h_init_kmsmpc * px * u_scale,
+                        a_init * h_init_kmsmpc * py * u_scale,
+                        a_init * h_init_kmsmpc * pz * u_scale,
+                    ];
+                }
+            }
+        }
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::ClosedLoopBuchert,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::ConformalNewtonian,
+        );
+
+        let mut max_psi6_diff = 0.0_f64;
+        let mut steps = 0usize;
+        while sim.a_d < a_end && steps < 250 {
+            steps += 1;
+            sim.step(None);
+            let curv = sim.last_curvature_state.as_ref().unwrap();
+            assert!(
+                curv.diagnostics.coupled_residual < 1e-8,
+                "Lichnerowicz residual exceeded 1e-8 at step {}: {:.3e}",
+                steps,
+                curv.diagnostics.coupled_residual
+            );
+            // Compare nonlinear Lichnerowicz psi^6(x) against FLRWSolver weak-field (1 - Phi/(2c^2))^6
+            // using continuum spectral Poisson potential (matching Lichnerowicz continuum k^2).
+            let (phi_cont, _, _, _) = sim
+                .poisson
+                .solve_poisson_and_forces(&sim.last_rho_grid, sim.a_d, false);
+            let inv_a2_c2 = 1.0 / (sim.a_d * sim.a_d * C2_MPC2_PER_GYR2);
+            for i in 0..n_tot {
+                let psi_wf = 1.0 - 0.5 * phi_cont[i] * inv_a2_c2;
+                let diff = (curv.psi6_grid[i] - psi_wf.powi(6)).abs();
+                if diff > max_psi6_diff {
+                    max_psi6_diff = diff;
+                }
+            }
+        }
+        assert!(sim.a_d >= a_end);
+        assert!(
+            max_psi6_diff < 1e-5,
+            "Stage 9 Lichnerowicz psi^6 disagreed with FLRWSolver weak-field beyond 1e-5: {:.3e}",
+            max_psi6_diff
+        );
+
+        // Also validate Tier 2 synchronous-comoving coupled (psi, w) on the evolved 3D sinusoid
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        let curv2 = sim.last_curvature_state.as_ref().unwrap();
+        assert!(
+            curv2.diagnostics.coupled_residual < 1e-8,
+            "Bench 12 Tier 2 coupled residual too large: {:.3e}",
+            curv2.diagnostics.coupled_residual
+        );
+        assert!(
+            curv2.diagnostics.hamiltonian_closure_residual < 1e-8,
+            "Bench 12 B&C08 Hamiltonian closure residual too large: {:.3e}",
+            curv2.diagnostics.hamiltonian_closure_residual
+        );
+    }
+
+    #[test]
+    fn test_stage9_bench8_ltb_and_bench10_szekeres1_riemannian_codazzi() {
+        // 1. Compensated LTB void with Stage 9 Tier 1 Riemannian Kuhn-Stokes weighting
+        let n_grid = 12usize;
+        let box_size = 100.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.05_f64;
+        let a_end = 0.35_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let dx = box_size / (n_grid as f64);
+        let center = 0.5 * box_size;
+        let r_core = 0.22 * box_size;
+        let r_comp = 0.42 * box_size;
+        let k0 = -3.0 * h0 * h0;
+        let h_bg_i = h0 / a_init.powf(1.5);
+        let k_profile = |q: f64| -> f64 {
+            if q <= r_core {
+                k0
+            } else if q >= r_comp {
+                0.0
+            } else {
+                let s = (q - r_core) / (r_comp - r_core);
+                k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+            }
+        };
+
+        let n_tot = n_grid * n_grid * n_grid;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let mut vel = vec![[0.0; 3]; n_tot];
+        let mut cell_basin_id = vec![1usize; n_tot];
+        let mut core_cnt = 0usize;
+
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    let rx = qx - center;
+                    let ry = qy - center;
+                    let rz = qz - center;
+                    let r = (rx * rx + ry * ry + rz * rz).sqrt();
+                    if r < r_core {
+                        cell_basin_id[idx] = 0;
+                        core_cnt += 1;
+                    }
+                    let (a_q, adot_q, _) = eval_exact_ltb_state(t_init, h0, k_profile(r));
+                    let ratio = a_q / a_init;
+                    let u_fac = a_init * (adot_q - h_bg_i * a_q);
+                    pos[idx] = [
+                        (center + rx * ratio).rem_euclid(box_size),
+                        (center + ry * ratio).rem_euclid(box_size),
+                        (center + rz * ratio).rem_euclid(box_size),
+                    ];
+                    vel[idx] = [rx * u_fac, ry * u_fac, rz * u_fac];
+                }
+            }
+        }
+        let w_core = (core_cnt as f64) / (n_tot as f64);
+        let bmesh = LagrangianBoundaryMesh::from_cell_partition(
+            n_grid,
+            box_size,
+            2,
+            cell_basin_id,
+            vec![w_core, 1.0 - w_core],
+            vec![true, false],
+        );
+
+        let mut sim = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim.set_curvature_coupling(
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+
+        let mut steps = 0usize;
+        while sim.a_d < a_end && steps < 150 {
+            steps += 1;
+            sim.step(None);
+        }
+        let h_box = sim.hubble_inv_gyr();
+        let b_states = bmesh.evaluate_basins_tetpm_with_virial_and_curvature(
+            &sim.pos,
+            &sim.vel,
+            &sim.forces,
+            &sim.last_phi_grid,
+            &sim.poisson,
+            sim.a_d,
+            h_box,
+            sim.h0_inv_gyr,
+            sim.omega_m,
+            sim.curvature_metric_eval(),
+        );
+        // Verify exact periodic T^3 Riemannian volume accounting
+        let (vol_riem_torus, _) = sim.audit_torus_riemannian_volume();
+        let sum_basin_riem: f64 = b_states.iter().map(|s| s.v_raw_signed).sum();
+        assert!(
+            ((sum_basin_riem - vol_riem_torus) / vol_riem_torus).abs() < 1e-12,
+            "LTB Riemannian partition volume mismatch: {} vs {}",
+            sum_basin_riem,
+            vol_riem_torus
+        );
+        // Verify negative local 3-Ricci scalar in the LTB void core
+        assert!(
+            b_states[0].mean_ricci_gyr2 < 0.0,
+            "Expected negative 3-Ricci scalar in LTB void core, got {:+.3e}",
+            b_states[0].mean_ricci_gyr2
+        );
+        // Verify LTB core scale factor tracks exact parametric LTB solution within 5%
+        let (a_ex, _, _) = eval_exact_ltb_state(sim.t_cosmic_gyr, h0, k0);
+        let v_lag_core = w_core * box_size.powi(3);
+        let a_core_num = sim.a_d * (b_states[0].volume / v_lag_core).cbrt();
+        assert!(
+            (a_core_num - a_ex).abs() / a_ex < 0.05,
+            "LTB Riemannian a_core drifted from exact: num={:.5} vs exact={:.5}",
+            a_core_num,
+            a_ex
+        );
+
+        // 2. Anisotropic 3D Szekeres I dipole under Tier 3 CFC Geodesics + Codazzi shear
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        let k1 = 2.0 * PI / box_size;
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        let h_i_kms = h0_kmsmpc / a_init.powf(1.5);
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    let px = -(0.04 / k1) * (k1 * qx).sin();
+                    let py = -(0.025 / k1) * (k1 * qy + 0.5 * (k1 * qx).sin()).sin();
+                    let pz = -(0.015 / k1) * (k1 * qz).sin();
+                    sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                    sheet.vx[idx] = a_init * h_i_kms * px;
+                    sheet.vy[idx] = a_init * h_i_kms * py;
+                    sheet.vz[idx] = a_init * h_i_kms * pz;
+                }
+            }
+        }
+        let pos_s: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel_s: Vec<[f64; 3]> = (0..n_tot)
+            .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+            .collect();
+        let mut sim_t3 = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos_s,
+            vel_s,
+            Vec::new(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::ClosedLoopBuchert,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_t3.set_curvature_coupling(
+            CurvatureCouplingTier::Tier3CfcGeodesic,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        for _ in 0..5 {
+            let d = sim_t3.step(Some(0.05));
+            assert!(d.q_torus_signed_gyr2.abs() < 1e-12);
+        }
+        let curv3 = sim_t3.last_curvature_state.as_ref().unwrap();
+        assert!(curv3.diagnostics.coupled_residual < 1e-8);
+        assert!(curv3.diagnostics.mean_sigma2_codazzi_gyr2 > 0.0);
+        assert!(curv3.diagnostics.l_grad_theta_mpc > 0.0 && curv3.diagnostics.l_delta_h_mpc > 0.0);
+    }
+
+    #[test]
+    fn test_stage9_post_collapse_multistream_tier1_tier2_tier3_integrability() {
+        // Genuine post-shell-crossing, multi-stream, virializing 3D triaxial collapse across
+        // None, Tier 1, Tier 2, and Tier 3 (with CFC+lapse geodesics & coordinate velocity
+        // consistency) in closed-loop Backreaction mode.
+        let n_grid = 12usize;
+        let box_size = 64.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let a_init = 0.05_f64;
+        let a_end = 0.35_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let dx = box_size / (n_grid as f64);
+        let k1 = 2.0 * PI / box_size;
+        let n_tot = n_grid * n_grid * n_grid;
+        let h_i_kms = h0_kmsmpc / a_init.powf(1.5);
+        let u_scale = a_init / KMS_PER_MPCGYR;
+
+        // Triaxial growing-mode Zel'dovich IC strong enough to shell-cross well before a_end = 0.35
+        // (amp_x = 0.28 => shell crossing at a_sc ~ a_init / 0.28 ~ 0.18, deep multi-stream by 0.35)
+        let mut sheet = PhaseSpaceSheet::new_unperturbed(n_grid, box_size);
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = sheet.idx(ix, iy, iz);
+                    let px = -(0.28 / k1) * (k1 * qx).sin();
+                    let py = -(0.20 / k1) * (k1 * qy).sin();
+                    let pz = -(0.14 / k1) * (k1 * qz).sin();
+                    sheet.x[idx] = (qx + px).rem_euclid(box_size);
+                    sheet.y[idx] = (qy + py).rem_euclid(box_size);
+                    sheet.z[idx] = (qz + pz).rem_euclid(box_size);
+                    sheet.vx[idx] = a_init * h_i_kms * px;
+                    sheet.vy[idx] = a_init * h_i_kms * py;
+                    sheet.vz[idx] = a_init * h_i_kms * pz;
+                }
+            }
+        }
+        let pos_0: Vec<[f64; 3]> = (0..n_tot).map(|i| [sheet.x[i], sheet.y[i], sheet.z[i]]).collect();
+        let vel_0: Vec<[f64; 3]> = (0..n_tot)
+            .map(|i| [sheet.vx[i] * u_scale, sheet.vy[i] * u_scale, sheet.vz[i] * u_scale])
+            .collect();
+        let cells_0 = crate::watershed::compute_cell_quantities(&sheet, a_init);
+        let part_0 = crate::watershed::compute_watershed_partition_full(&sheet, &cells_0, 8);
+        let bmesh_0 = LagrangianBoundaryMesh::from_watershed(n_grid, box_size, &part_0);
+
+        let mut final_a_by_tier = Vec::new();
+        for tier in [
+            CurvatureCouplingTier::None,
+            CurvatureCouplingTier::Tier1Riemannian,
+            CurvatureCouplingTier::Tier2Codazzi,
+            CurvatureCouplingTier::Tier3CfcGeodesic,
+        ] {
+            let mut sim = TetPmSimulation::new_with_params(
+                n_grid,
+                box_size,
+                1.0e14,
+                pos_0.clone(),
+                vel_0.clone(),
+                Vec::new(),
+                h0,
+                1.0,
+                a_init,
+                t_init,
+                CosmologyMode::ClosedLoopBuchert,
+                crate::apsd::ApsdConfig::disabled(),
+            );
+            sim.set_curvature_coupling(tier, HamiltonianSlicing::SynchronousComoving);
+
+            let mut steps = 0usize;
+            let mut max_inv_tets = 0usize;
+            let mut last_diag = None;
+            while sim.a_d < a_end && steps < 180 {
+                steps += 1;
+                let diag = sim.step(None);
+                max_inv_tets = max_inv_tets.max(diag.inverted_tets);
+                // Exact torus Stokes cancellation holds even after caustic folding & under Tier 3
+                assert!(
+                    diag.q_torus_signed_gyr2.abs() < 1e-11,
+                    "Tier {:?} step {} violated torus Stokes closure: {:e}",
+                    tier,
+                    steps,
+                    diag.q_torus_signed_gyr2
+                );
+                // Exact Buchert Hamiltonian integrability: Om_m + Om_R + Om_Q == 1
+                let omega_sum = diag.om_m + diag.om_r + diag.om_q;
+                assert!(
+                    (omega_sum - 1.0).abs() < 1e-10,
+                    "Tier {:?} step {} violated Omega closure: sum={:.12}",
+                    tier,
+                    steps,
+                    omega_sum
+                );
+                last_diag = Some(diag);
+            }
+            let diag = last_diag.unwrap();
+            assert!(
+                sim.a_d >= a_end,
+                "Tier {:?} failed to reach a_end={}: stopped at {}",
+                tier,
+                a_end,
+                sim.a_d
+            );
+            assert!(
+                max_inv_tets > 0,
+                "Tier {:?} did not enter post-shell-crossing multi-stream regime (inverted_tets=0)",
+                tier
+            );
+
+            // Evaluate Riemannian watershed basins with synchronized coordinate velocities
+            let coord_vel = sim.coordinate_velocities_supercomoving();
+            let b_states = bmesh_0.evaluate_basins_tetpm_with_virial_and_curvature(
+                &sim.pos,
+                &coord_vel,
+                &sim.forces,
+                &sim.last_phi_grid,
+                &sim.poisson,
+                sim.a_d,
+                sim.hubble_inv_gyr(),
+                sim.h0_inv_gyr,
+                sim.omega_m,
+                sim.curvature_metric_eval(),
+            );
+            let any_collapsed = b_states.iter().any(|s| s.caustic_folded || s.virial_ratio_2k_w < 3.0);
+            assert!(
+                any_collapsed,
+                "Tier {:?}: expected collapsed/virializing overdense basin post shell-crossing",
+                tier
+            );
+
+            if tier.has_lichnerowicz() {
+                let curv = sim.last_curvature_state.as_ref().unwrap();
+                assert!(
+                    curv.psi_grid.iter().all(|&p| p.is_finite() && p > 0.5 && p < 2.0),
+                    "Tier {:?}: non-finite or unphysical psi in post-collapse multi-stream regime",
+                    tier
+                );
+                assert!(
+                    curv.ricci_gyr2_grid.iter().all(|&r| r.is_finite()),
+                    "Tier {:?}: non-finite Ricci scalar post-collapse",
+                    tier
+                );
+                assert!(
+                    curv.diagnostics.coupled_residual < 1e-8,
+                    "Tier {:?}: post-collapse coupled residual exceeded 1e-8: {:.3e}",
+                    tier,
+                    curv.diagnostics.coupled_residual
+                );
+                assert!(
+                    curv.diagnostics.hamiltonian_closure_residual < 1e-7,
+                    "Tier {:?}: post-collapse Hamiltonian closure exceeded 1e-7: {:.3e}",
+                    tier,
+                    curv.diagnostics.hamiltonian_closure_residual
+                );
+                assert!(
+                    curv.diagnostics.max_abs_psi6_minus_1 > 1e-7,
+                    "Tier {:?}: expected measurable GR conformal curvature post-collapse",
+                    tier
+                );
+                // Exact Riemannian volume additivity across all watershed basins on T^3
+                let (vol_riem_torus, _) = sim.audit_torus_riemannian_volume();
+                let sum_basin_riem: f64 = b_states.iter().map(|s| s.v_raw_signed).sum();
+                assert!(
+                    ((sum_basin_riem - vol_riem_torus) / vol_riem_torus).abs() < 1e-12,
+                    "Tier {:?}: post-collapse Riemannian partition volume mismatch: {} vs {}",
+                    tier,
+                    sum_basin_riem,
+                    vol_riem_torus
+                );
+            }
+            final_a_by_tier.push((tier, diag.a_d));
+        }
+
+        // Physical consistency across all tiers: GR relativistic corrections on a 64 Mpc box are
+        // O(Phi/c^2) << 1%, so Tier 1/2/3 must remain closely consistent with flat baseline None.
+        let a_none = final_a_by_tier[0].1;
+        for &(tier, a_val) in &final_a_by_tier[1..] {
+            let rel = (a_val - a_none).abs() / a_none;
+            assert!(
+                rel < 1e-2,
+                "Tier {:?} diverged excessively from flat baseline: a={:.6} vs a_none={:.6}",
+                tier,
+                a_val,
+                a_none
+            );
+        }
+    }
+
+    #[test]
+    fn test_stage9_einstein_toolkit_flrwsolver_and_exact_ltb_gr_comparison() {
+        // Quantitative GR cross-validation against published Einstein Toolkit (FLRWSolver,
+        // Macpherson, Lasky & Price 2017 PRD 95, 064028; Bentivegna & Bruni 2016 PRL 116, 251302)
+        // and the exact analytical Tolman-Bondi (LTB) 3-Ricci scalar R_LTB = 6 k_0 / a_core^2.
+        let n_grid = 16usize;
+        let box_size = 100.0_f64;
+        let h0_kmsmpc = 70.0_f64;
+        let h0 = h0_kmsmpc * COSM_H_0_INV_GYR;
+        let t1_gyr = (2.0 / 3.0) / h0;
+        let k = 2.0 * PI / box_size;
+        let dx = box_size / (n_grid as f64);
+        let n_tot = n_grid * n_grid * n_grid;
+
+        // ------------------------------------------------------------------
+        // 1. Einstein Toolkit FLRWSolver 3D sinusoid (etk_flrwsolver_3dsin.par):
+        //    Exact linear-to-quasilinear GR gauge ratio (5/3), comoving curvature
+        //    conservation, and 2nd-order Bentivegna & Bruni (2016) Riemannian
+        //    torus spatial curvature <R>_{psi^6} = 75 H^2 (H a / (k c))^2 <delta^2>.
+        // ------------------------------------------------------------------
+        let a_init = 0.01_f64;
+        let t_init = t1_gyr * a_init.powf(1.5);
+        let h_init_kmsmpc = h0_kmsmpc / a_init.powf(1.5);
+        // Small linear amplitude (delta_peak = 3 * 0.001 = 0.003 at a=0.01 -> 0.03 at a=0.10)
+        // so linear & exact 2nd-order GR formulas hold cleanly without 3rd-order nonlinear mixing.
+        let amp_axis = 0.001_f64;
+        let u_scale = a_init / KMS_PER_MPCGYR;
+        let (mut pos, tets) = generate_kuhn_mesh(n_grid);
+        let mut vel = vec![[0.0; 3]; n_tot];
+        for ix in 0..n_grid {
+            let qx = (ix as f64) * dx;
+            for iy in 0..n_grid {
+                let qy = (iy as f64) * dx;
+                for iz in 0..n_grid {
+                    let qz = (iz as f64) * dx;
+                    let idx = (ix * n_grid + iy) * n_grid + iz;
+                    let px = -(amp_axis / k) * (k * qx).sin();
+                    let py = -(amp_axis / k) * (k * qy).sin();
+                    let pz = -(amp_axis / k) * (k * qz).sin();
+                    pos[idx] = [
+                        (qx + px).rem_euclid(box_size),
+                        (qy + py).rem_euclid(box_size),
+                        (qz + pz).rem_euclid(box_size),
+                    ];
+                    vel[idx] = [
+                        a_init * h_init_kmsmpc * px * u_scale,
+                        a_init * h_init_kmsmpc * py * u_scale,
+                        a_init * h_init_kmsmpc * pz * u_scale,
+                    ];
+                }
+            }
+        }
+
+        let mut sim_cn = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos.clone(),
+            vel.clone(),
+            tets.clone(),
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_cn.set_curvature_coupling(
+            CurvatureCouplingTier::Tier1Riemannian,
+            HamiltonianSlicing::ConformalNewtonian,
+        );
+
+        let mut sim_sync = TetPmSimulation::new_with_params(
+            n_grid,
+            box_size,
+            1.0e14,
+            pos,
+            vel,
+            tets,
+            h0,
+            1.0,
+            a_init,
+            t_init,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_sync.set_curvature_coupling(
+            CurvatureCouplingTier::Tier2Codazzi,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+
+        // Initial epoch (a = 0.01): check exact 5/3 synchronous-vs-Newtonian gauge ratio
+        let psi_cn_0 = sim_cn.last_curvature_state.as_ref().unwrap().psi_grid[0] - 1.0;
+        let psi_sync_0 = sim_sync.last_curvature_state.as_ref().unwrap().psi_grid[0] - 1.0;
+        let r_cn_0 = sim_cn.last_curvature_state.as_ref().unwrap().ricci_gyr2_grid[0];
+        let r_sync_0 = sim_sync.last_curvature_state.as_ref().unwrap().ricci_gyr2_grid[0];
+        let gauge_ratio_psi_0 = psi_sync_0 / psi_cn_0;
+        let gauge_ratio_r_0 = r_sync_0 / r_cn_0;
+        assert!(
+            (gauge_ratio_psi_0 - 5.0 / 3.0).abs() < 0.02,
+            "ETK linear gauge ratio (psi_sync-1)/(psi_CN-1) must be 5/3 = 1.6667, got {:.5}",
+            gauge_ratio_psi_0
+        );
+        assert!(
+            (gauge_ratio_r_0 - 5.0 / 3.0).abs() < 0.02,
+            "ETK linear gauge ratio R_sync/R_CN must be 5/3 = 1.6667, got {:.5}",
+            gauge_ratio_r_0
+        );
+
+        // Check exact 2nd-order Bentivegna & Bruni (2016) GR torus curvature at a1 ~ 0.04 and a2 ~ 0.08
+        let mut snap1: Option<(f64, f64, f64)> = None; // (a, Om_R_num, Om_R_exact)
+        let mut snap2: Option<(f64, f64, f64)> = None;
+        let mut steps = 0usize;
+        while sim_sync.a_d < 0.09 && steps < 200 {
+            steps += 1;
+            sim_cn.step(None);
+            sim_sync.step(None);
+            let a_now = sim_sync.a_d;
+            let h_now = sim_sync.hubble_inv_gyr();
+            let rho_bar = sim_sync.last_rho_grid.iter().sum::<f64>() / (n_tot as f64);
+            let mean_delta2: f64 = sim_sync
+                .last_rho_grid
+                .iter()
+                .map(|&r| (r / rho_bar - 1.0).powi(2))
+                .sum::<f64>()
+                / (n_tot as f64);
+            let curv = sim_sync.last_curvature_state.as_ref().unwrap();
+            let om_r_num = -curv.diagnostics.mean_ricci_riem_gyr2 / (6.0 * h_now * h_now);
+            // Exact 2nd-order synchronous GR prediction on T^3 (Bentivegna & Bruni 2016):
+            // <R>_{psi^6} = 75 H^2 (H a / (k c))^2 <delta^2>  =>  Om_R = -(25/2) (H a / (k c))^2 <delta^2>
+            let om_r_bb16 =
+                -12.5 * ((h_now * a_now) / (k * crate::curvature::C_MPC_PER_GYR)).powi(2) * mean_delta2;
+            if snap1.is_none() && a_now >= 0.04 {
+                snap1 = Some((a_now, om_r_num, om_r_bb16));
+            }
+            if snap2.is_none() && a_now >= 0.08 {
+                snap2 = Some((a_now, om_r_num, om_r_bb16));
+            }
+        }
+        let (a1, om1, om1_ex) = snap1.expect("Reached a1 = 0.04");
+        let (a2, om2, om2_ex) = snap2.expect("Reached a2 = 0.08");
+
+        // Verify comoving curvature conservation: psi_sync(a2) - 1 == psi_sync(a0) - 1 (constant in EdS)
+        let psi_sync_end = sim_sync.last_curvature_state.as_ref().unwrap().psi_grid[0] - 1.0;
+        let psi_drift = (psi_sync_end - psi_sync_0).abs() / psi_sync_0.abs();
+        assert!(
+            psi_drift < 0.05,
+            "ETK comoving conformal factor psi_sync-1 must remain conserved in linear EdS: init={:.4e}, end={:.4e} (drift={:.2}%)",
+            psi_sync_0,
+            psi_sync_end,
+            100.0 * psi_drift
+        );
+
+        // Verify Bentivegna & Bruni (2016) sign, amplitude, and linear scaling Om_R(a) ~ a
+        assert!(
+            om1 < 0.0 && om2 < 0.0,
+            "Bentivegna & Bruni (2016) GR torus Om_R must be negative (positive <R>_{{psi^6}}): om1={:+.3e}, om2={:+.3e}",
+            om1,
+            om2
+        );
+        let rel_bb1 = (om1 - om1_ex).abs() / om1_ex.abs();
+        let rel_bb2 = (om2 - om2_ex).abs() / om2_ex.abs();
+        assert!(
+            rel_bb1 < 0.02 && rel_bb2 < 0.02,
+            "Bentivegna & Bruni (2016) 2nd-order GR Om_R mismatch: a={:.3} num={:+.4e} vs exact={:+.4e} ({:.1}%); a={:.3} num={:+.4e} vs exact={:+.4e} ({:.1}%)",
+            a1, om1, om1_ex, 100.0 * rel_bb1, a2, om2, om2_ex, 100.0 * rel_bb2
+        );
+        let scale_ratio = (om2 / om1) / (a2 / a1);
+        assert!(
+            (scale_ratio - 1.0).abs() < 0.08,
+            "Bentivegna & Bruni (2016) Om_R linear scaling with a violated: (om2/om1)/(a2/a1) = {:.3}",
+            scale_ratio
+        );
+
+        // ------------------------------------------------------------------
+        // 2. Exact Analytical Tolman-Bondi (LTB) GR 3-Ricci Scalar:
+        //    Inside a uniform-curvature LTB void core (k(r) = k_0 = -3 H0^2),
+        //    the exact GR spatial 3-Ricci scalar is R_LTB(t) = 6 k_0 / a_core(t)^2.
+        // ------------------------------------------------------------------
+        let n_ltb = 16usize;
+        let dx_l = box_size / (n_ltb as f64);
+        let center = 0.5 * box_size;
+        let r_core = 0.24 * box_size;
+        let r_comp = 0.44 * box_size;
+        let k0 = -3.0 * h0 * h0;
+        let a_ltb_i = 0.05_f64;
+        let t_ltb_i = t1_gyr * a_ltb_i.powf(1.5);
+        let h_bg_i = h0 / a_ltb_i.powf(1.5);
+        let k_prof = |q: f64| -> f64 {
+            if q <= r_core {
+                k0
+            } else if q >= r_comp {
+                0.0
+            } else {
+                let s = (q - r_core) / (r_comp - r_core);
+                k0 * (1.0 - s * s * (3.0 - 2.0 * s))
+            }
+        };
+        let n_ltb_tot = n_ltb * n_ltb * n_ltb;
+        let (mut pos_l, tets_l) = generate_kuhn_mesh(n_ltb);
+        let mut vel_l = vec![[0.0; 3]; n_ltb_tot];
+        let mut deep_core_cells = Vec::new();
+        for ix in 0..n_ltb {
+            let qx = (ix as f64) * dx_l;
+            for iy in 0..n_ltb {
+                let qy = (iy as f64) * dx_l;
+                for iz in 0..n_ltb {
+                    let qz = (iz as f64) * dx_l;
+                    let idx = (ix * n_ltb + iy) * n_ltb + iz;
+                    let rx = qx - center;
+                    let ry = qy - center;
+                    let rz = qz - center;
+                    let r = (rx * rx + ry * ry + rz * rz).sqrt();
+                    if r < 0.65 * r_core {
+                        deep_core_cells.push(idx);
+                    }
+                    let (a_q, adot_q, _) = eval_exact_ltb_state(t_ltb_i, h0, k_prof(r));
+                    let ratio = a_q / a_ltb_i;
+                    let u_fac = a_ltb_i * (adot_q - h_bg_i * a_q);
+                    pos_l[idx] = [
+                        (center + rx * ratio).rem_euclid(box_size),
+                        (center + ry * ratio).rem_euclid(box_size),
+                        (center + rz * ratio).rem_euclid(box_size),
+                    ];
+                    vel_l[idx] = [rx * u_fac, ry * u_fac, rz * u_fac];
+                }
+            }
+        }
+        let mut sim_ltb = TetPmSimulation::new_with_params(
+            n_ltb,
+            box_size,
+            1.0e14,
+            pos_l,
+            vel_l,
+            tets_l,
+            h0,
+            1.0,
+            a_ltb_i,
+            t_ltb_i,
+            CosmologyMode::EdS,
+            crate::apsd::ApsdConfig::disabled(),
+        );
+        sim_ltb.set_curvature_coupling(
+            CurvatureCouplingTier::Tier3CfcGeodesic,
+            HamiltonianSlicing::SynchronousComoving,
+        );
+        let mut ltb_steps = 0usize;
+        while sim_ltb.a_d < 0.20 && ltb_steps < 120 {
+            ltb_steps += 1;
+            sim_ltb.step(None);
+        }
+        let (a_core_ex, _, _) = eval_exact_ltb_state(sim_ltb.t_cosmic_gyr, h0, k0);
+        let r_ltb_exact_gyr2 = 6.0 * k0 / (a_core_ex * a_core_ex);
+        let curv_ltb = sim_ltb.last_curvature_state.as_ref().unwrap();
+        // Sample Eulerian 3-Ricci scalar at the deep interior of the LTB core (away from transition shell)
+        let mut r_sum = 0.0_f64;
+        for &c_idx in &deep_core_cells {
+            let p = sim_ltb.pos[c_idx];
+            r_sum += sim_ltb
+                .poisson
+                .interpolate_scalar_at(&curv_ltb.ricci_gyr2_grid, p);
+        }
+        let r_ltb_num_gyr2 = r_sum / (deep_core_cells.len() as f64);
+        let rel_ltb_r = (r_ltb_num_gyr2 - r_ltb_exact_gyr2).abs() / r_ltb_exact_gyr2.abs();
+        println!(
+            "  [ETK/BB16] gauge_ratio(psi)={:.4} (exact 1.6667) | gauge_ratio(R)={:.4} | psi_drift={:.2}%",
+            gauge_ratio_psi_0, gauge_ratio_r_0, 100.0 * psi_drift
+        );
+        println!(
+            "  [ETK/BB16] Om_R(a={:.3}): num={:+.4e} vs BB16={:+.4e} ({:.1}%) | Om_R(a={:.3}): num={:+.4e} vs BB16={:+.4e} ({:.1}%) | scaling={:.3}",
+            a1, om1, om1_ex, 100.0 * rel_bb1, a2, om2, om2_ex, 100.0 * rel_bb2, scale_ratio
+        );
+        println!(
+            "  [EXACT LTB GR Tier3] a_core={:.4} | R_core_num={:+.4e} vs R_LTB_exact=6k0/a^2={:+.4e} Gyr^-2 (rel_err={:.2}%)",
+            a_core_ex, r_ltb_num_gyr2, r_ltb_exact_gyr2, 100.0 * rel_ltb_r
+        );
+        assert!(
+            rel_ltb_r < 0.02,
+            "Exact LTB GR 3-Ricci scalar mismatch in void core: num={:+.4e} vs exact={:+.4e} ({:.1}%)",
+            r_ltb_num_gyr2,
+            r_ltb_exact_gyr2,
+            100.0 * rel_ltb_r
+        );
+    }
+
+    #[test]
+    fn test_bench13_reversible_virial_latch_calibration_physics() {
+        let dir = std::env::temp_dir().join("phase_scalav_test_bench13");
+        let res = run_benchmark_virial_latch_calibration(&dir, 16);
+
+        // Part A: Genuine collapsing & bouncing bound halo must latch and NEVER falsely unlatch.
+        assert!(
+            res.halo_bounce.latched_step > 0 && res.halo_bounce.final_virialized,
+            "Part A: bound LTB overdensity failed to latch into virial branch"
+        );
+        assert_eq!(
+            res.halo_bounce.unlatch_count, 0,
+            "Part A: bound halo falsely unlatched during multi-stream core bounce!"
+        );
+        assert!(
+            res.halo_bounce.max_a_diff_vs_irrev < 1e-12,
+            "Part A: reversible latch perturbed bound halo evolution: max_da={:.3e}",
+            res.halo_bounce.max_a_diff_vs_irrev
+        );
+
+        // Part B: Expanding LTB void grazed by a wall must resist mild-brush false latching,
+        // unlatch cleanly after a severe transient pinch, and track exact analytical LTB far better
+        // than the legacy irreversible latch.
+        assert!(
+            !res.void_graze.rev_mild_latched,
+            "Part B: mild wall brush falsely latched expanding LTB void under reversible mode"
+        );
+        assert!(
+            res.void_graze.err_rev_mild_pct < 7.0
+                && (res.void_graze.a_rev_mild_final - res.void_graze.a_rev_pinch_final).abs()
+                    / res.void_graze.a_rev_mild_final
+                    < 1e-3,
+            "Part B: reversible mild-brush void drifted from exact LTB: {:.2}%",
+            res.void_graze.err_rev_mild_pct
+        );
+        assert!(
+            res.void_graze.err_irrev_mild_pct > 20.0,
+            "Part B: expected irreversible latch to trap wall-brushed void (got {:.2}%)",
+            res.void_graze.err_irrev_mild_pct
+        );
+        assert!(
+            res.void_graze.rev_pinch_unlatch_count >= 1 && !res.void_graze.rev_pinch_final_virialized,
+            "Part B: severely pinched LTB void failed to unlatch once expansion resumed"
+        );
+        assert!(
+            res.void_graze.err_rev_pinch_pct < 7.0
+                && res.void_graze.err_rev_pinch_pct < 0.15 * res.void_graze.err_irrev_pinch_pct,
+            "Part B: reversible pinch recovery failed to match exact LTB: rev={:.2}% vs irrev={:.2}%",
+            res.void_graze.err_rev_pinch_pct,
+            res.void_graze.err_irrev_pinch_pct
+        );
+
+        // Part C: Void-in-cloud pocket starts expanding (r_gyr > r_lag) then gets gravitationally
+        // crushed by its enclosing overdense cloud -> must latch and remain virialized.
+        assert!(
+            res.void_in_cloud.peak_rgyr_early > 1.0,
+            "Part C: void-in-cloud pocket should initially expand (peak_rgyr_early={:.3})",
+            res.void_in_cloud.peak_rgyr_early
+        );
+        assert!(
+            res.void_in_cloud.latched_step > 0 && res.void_in_cloud.final_virialized,
+            "Part C: crushed void-in-cloud failed to remain virialized (min_rgyr={:.3})",
+            res.void_in_cloud.min_rgyr_late
+        );
+        assert_eq!(
+            res.void_in_cloud.post_crush_unlatches, 0,
+            "Part C: crushed void-in-cloud falsely unlatched after gravitational crushing"
+        );
+
+        // Part D: Multi-basin nonlinear sensitivity sweep -> calibrated default has 0 FP halo
+        // unlatches and perturbed deadbands keep global H_D invariant to < 1%.
+        let def = res
+            .sweep
+            .iter()
+            .find(|e| e.name == "calibrated_default")
+            .expect("calibrated_default missing");
+        assert_eq!(
+            def.fp_halo_unlatches, 0,
+            "Part D: calibrated_default produced false-positive halo unlatches"
+        );
+        for name in ["tighter_deadband", "wider_deadband", "strict_energy"] {
+            let entry = res
+                .sweep
+                .iter()
+                .find(|e| e.name == name)
+                .expect("sweep entry missing");
+            assert!(
+                entry.rel_dh_vs_default_pct < 1.0,
+                "Part D: global H_D overly sensitive to threshold perturbation '{}': dH={:.3}%",
+                name,
+                entry.rel_dh_vs_default_pct
+            );
+            assert_eq!(
+                entry.fp_halo_unlatches, 0,
+                "Part D: perturbed config '{}' produced FP halo unlatches",
+                name
+            );
+        }
+
+        // Part E: Direct hysteresis chatter stress test: zero_hysteresis chatters violently on
+        // boundary oscillations while calibrated_default suppresses chatter completely.
+        assert!(
+            res.chatter_stress.zero_hyst_chatter_events >= 10,
+            "Part E: expected zero_hysteresis to chatter heavily (got {})",
+            res.chatter_stress.zero_hyst_chatter_events
+        );
+        assert_eq!(
+            res.chatter_stress.calibrated_chatter_events, 0,
+            "Part E: calibrated_default must completely eliminate hysteresis chatter"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
