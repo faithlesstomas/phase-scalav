@@ -675,7 +675,10 @@ struct SnapshotInvariantFields {
 /// Computes 3D cell-level invariants `I(q)` [Gyr^-1], `II(q)` [Gyr^-2], `III(q)` [Gyr^-3],
 /// signed volume Jacobian `J = V_E / V_L`, and inverted tetrahedron count (`0..6`) using
 /// division-free signed cofactor fluxes (without `vol.abs()`).
-fn compute_snapshot_invariant_fields(sim: &TetPmSimulation) -> SnapshotInvariantFields {
+fn compute_snapshot_invariant_fields(
+    sim: &TetPmSimulation,
+    vel_slice: &[[f64; 3]],
+) -> SnapshotInvariantFields {
     let n = sim.n_grid;
     let n_cells = n * n * n;
     let inv_box = 1.0 / sim.box_size;
@@ -691,9 +694,6 @@ fn compute_snapshot_invariant_fields(sim: &TetPmSimulation) -> SnapshotInvariant
     let mut cell_iii = vec![0.0_f64; n_cells];
     let mut cell_jacobian_j = vec![0.0_f64; n_cells];
     let mut cell_inv_tets = vec![0_u8; n_cells];
-
-    let coord_vel = sim.coordinate_velocities_supercomoving();
-    let vel_slice: &[[f64; 3]] = &coord_vel;
 
     cell_i
         .par_iter_mut()
@@ -759,7 +759,7 @@ fn compute_snapshot_invariant_fields(sim: &TetPmSimulation) -> SnapshotInvariant
 
 /// Computes the 3D Eulerian CIC velocity field `[N, N, N, 3]` [km/s] separately so
 /// invariant arrays can be dropped before allocating velocity buffers.
-fn compute_snapshot_eulerian_velocity(sim: &TetPmSimulation) -> Vec<f64> {
+fn compute_snapshot_eulerian_velocity(sim: &TetPmSimulation, coord_vel: &[[f64; 3]]) -> Vec<f64> {
     let n = sim.n_grid;
     let n_cells = n * n * n;
     let inv_a = 1.0 / sim.a_d.max(1e-8);
@@ -769,7 +769,6 @@ fn compute_snapshot_eulerian_velocity(sim: &TetPmSimulation) -> Vec<f64> {
     let inv_dx = 1.0 / dx;
     let v_kms_scale = inv_a * KMS_PER_MPCGYR;
 
-    let coord_vel = sim.coordinate_velocities_supercomoving();
     for (p, u) in sim.pos.iter().zip(coord_vel.iter()) {
         let gx = p[0].rem_euclid(sim.box_size) * inv_dx;
         let gy = p[1].rem_euclid(sim.box_size) * inv_dx;
@@ -1555,29 +1554,21 @@ fn write_hdf5_internal(
             write_attr_f64(hdr.id, "first_sc_z", -1.0)?;
         }
 
-        // 2. /PhaseSpaceSheet group: 6D canonical phase-space sheet (no redundant forces!)
+        // 2. /PhaseSpaceSheet group: 6D canonical phase-space sheet (zero-copy flattened slices)
         let ps = h5.create_group("PhaseSpaceSheet")?;
-        let mut pos_flat = Vec::with_capacity((n_tot as usize) * 3);
-        let mut u_flat = Vec::with_capacity((n_tot as usize) * 3);
-        for i in 0..(n_tot as usize) {
-            pos_flat.extend_from_slice(&sim.pos[i]);
-            u_flat.extend_from_slice(&sim.vel[i]);
-        }
-        write_dataset_f64(ps.id, "positions_mpc", &[n_tot, 3], &pos_flat)?;
-        write_dataset_f64(ps.id, "canonical_velocities", &[n_tot, 3], &u_flat)?;
+        write_dataset_f64(ps.id, "positions_mpc", &[n_tot, 3], sim.pos.as_flattened())?;
+        write_dataset_f64(
+            ps.id,
+            "canonical_velocities",
+            &[n_tot, 3],
+            sim.vel.as_flattened(),
+        )?;
 
         if include_analysis_fields {
-            let coord_vel = sim.coordinate_velocities_supercomoving();
-            let mut v_pec_flat = Vec::with_capacity((n_tot as usize) * 3);
-            let v_pec_scale = KMS_PER_MPCGYR / sim.a_d.max(1e-8);
-            for i in 0..(n_tot as usize) {
-                v_pec_flat.push(coord_vel[i][0] * v_pec_scale);
-                v_pec_flat.push(coord_vel[i][1] * v_pec_scale);
-                v_pec_flat.push(coord_vel[i][2] * v_pec_scale);
-            }
-            write_dataset_f64(ps.id, "peculiar_velocities_kms", &[n_tot, 3], &v_pec_flat)?;
-
-            // 3. /EulerianFields group: 3D spatial grids for morphological visualization
+            // 3. /EulerianFields group: 3D spatial grids for morphological visualization.
+            // Stream each temporary 3D buffer in its own scope and reuse a single `coord_vel`
+            // allocation across invariants, Eulerian CIC velocity, and in-place peculiar velocity
+            // to avoid >12 GB redundant RAM spikes at N = 512^3.
             let ef = h5.create_group("EulerianFields")?;
             let total_cells = (n * n * n) as usize;
             if sim.last_rho_grid.len() == total_cells {
@@ -1630,20 +1621,36 @@ fn write_hdf5_internal(
             }
 
             {
-                let mf = compute_snapshot_invariant_fields(sim);
-                write_dataset_f64(ef.id, "invariant_i", &[n, n, n], &mf.cell_i)?;
-                write_dataset_f64(ef.id, "invariant_ii", &[n, n, n], &mf.cell_ii)?;
-                write_dataset_f64(ef.id, "invariant_iii", &[n, n, n], &mf.cell_iii)?;
-                write_dataset_f64(ef.id, "volume_jacobian_j", &[n, n, n], &mf.cell_jacobian_j)?;
-                write_dataset_u8(ef.id, "inverted_tet_count", &[n, n, n], &mf.cell_inv_tets)?;
-            }
-            {
-                let v_euler_kms = compute_snapshot_eulerian_velocity(sim);
+                let coord_vel = sim.coordinate_velocities_supercomoving();
+                {
+                    let mf = compute_snapshot_invariant_fields(sim, &coord_vel);
+                    write_dataset_f64(ef.id, "invariant_i", &[n, n, n], &mf.cell_i)?;
+                    write_dataset_f64(ef.id, "invariant_ii", &[n, n, n], &mf.cell_ii)?;
+                    write_dataset_f64(ef.id, "invariant_iii", &[n, n, n], &mf.cell_iii)?;
+                    write_dataset_f64(ef.id, "volume_jacobian_j", &[n, n, n], &mf.cell_jacobian_j)?;
+                    write_dataset_u8(ef.id, "inverted_tet_count", &[n, n, n], &mf.cell_inv_tets)?;
+                }
+                {
+                    let v_euler_kms = compute_snapshot_eulerian_velocity(sim, &coord_vel);
+                    write_dataset_f64(
+                        ef.id,
+                        "eulerian_velocity_field_kms",
+                        &[n, n, n, 3],
+                        &v_euler_kms,
+                    )?;
+                }
+                let v_pec_scale = KMS_PER_MPCGYR / sim.a_d.max(1e-8);
+                let mut v_pec = coord_vel.into_owned();
+                for v in &mut v_pec {
+                    v[0] *= v_pec_scale;
+                    v[1] *= v_pec_scale;
+                    v[2] *= v_pec_scale;
+                }
                 write_dataset_f64(
-                    ef.id,
-                    "eulerian_velocity_field_kms",
-                    &[n, n, n, 3],
-                    &v_euler_kms,
+                    ps.id,
+                    "peculiar_velocities_kms",
+                    &[n_tot, 3],
+                    v_pec.as_flattened(),
                 )?;
             }
 
